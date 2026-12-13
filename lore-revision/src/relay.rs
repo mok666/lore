@@ -11,11 +11,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::event::EventError;
 use crate::event::LoreCompleteEventData;
 use crate::event::LoreEndEventData;
 use crate::event::LoreErrorDetail;
-use crate::event::LoreErrorEventData;
 use crate::event::LoreEvent;
 use crate::event::LoreLogEventData;
 use crate::interface::LoreEventCallback;
@@ -26,9 +24,9 @@ use crate::util;
 /// optional `Bytes` keepalive that pins a buffer referenced by the
 /// event's payload for the duration of the callback invocation.
 ///
-/// The only event that uses the keepalive today is
-/// `LoreEvent::StorageGetData`, whose `LoreBytes` view points into the
-/// carried `Bytes`. The forwarder holds the `Bytes` clone while the
+/// The events that use the keepalive today are `LoreEvent::StorageGetData`
+/// and `LoreEvent::StorageGetFragment`, whose `LoreBytes` views point into
+/// the carried `Bytes`. The forwarder holds the `Bytes` clone while the
 /// callback runs, then drops it. Since `Bytes` is itself refcounted,
 /// the caller's task may drop its own clone as soon as `send_with_bytes`
 /// returns — the buffer stays alive until every registered keepalive
@@ -65,9 +63,11 @@ struct Holds {
 #[lore_macro::test_pub]
 pub struct EventDispatcher {
     pub correlation_id: String,
+    /// Cancelled at construction where there is no callback, once the forwarder has sent `End`, or
+    /// by [`Self::hand_back`] before the channel closes, after which the forwarder sends no `End`.
     pub completed: CancellationToken,
-    pub weak_sender: Option<WeakUnboundedSender<DispatchedEvent>>,
-    pub strong_sender: Mutex<Option<UnboundedSender<DispatchedEvent>>>,
+    weak_sender: Option<WeakUnboundedSender<DispatchedEvent>>,
+    strong_sender: Mutex<Option<UnboundedSender<DispatchedEvent>>>,
     /// The [`KeepOpen`] holds on the channel. Counted here rather than read off
     /// the channel's strong count, which does not tell a hold apart from the
     /// upgrade a `send` takes for the length of its push.
@@ -76,7 +76,10 @@ pub struct EventDispatcher {
     /// than only the token it cancels. A runtime torn down under an in-flight
     /// call drops the task, which leaves the token uncancelled forever, but the
     /// join still resolves.
-    forwarder: Mutex<Option<JoinHandle<()>>>,
+    forwarder: Mutex<Option<JoinHandle<LoreEventCallback>>>,
+    /// The event filter set by [`with_event_filter`](Self::with_event_filter). `None` sends
+    /// every event.
+    pass: Option<fn(&LoreEvent) -> bool>,
 }
 
 impl Default for EventDispatcher {
@@ -88,6 +91,7 @@ impl Default for EventDispatcher {
             strong_sender: Mutex::new(None),
             holds: Arc::default(),
             forwarder: Mutex::new(None),
+            pass: None,
         }
     }
 }
@@ -115,8 +119,12 @@ impl EventDispatcher {
                     // `_keepalive` drops here — the referenced buffer
                     // is released after the callback has finished.
                 }
+                if completed.is_cancelled() {
+                    return Some(callback);
+                }
                 callback(&LoreEvent::End(LoreEndEventData::default()));
                 completed.cancel();
+                None
             }))
         } else {
             completed.cancel();
@@ -130,17 +138,23 @@ impl EventDispatcher {
             strong_sender: Mutex::new(Some(sender)),
             holds: Arc::default(),
             forwarder: Mutex::new(forwarder),
+            pass: None,
         }
     }
 
+    /// A dispatcher without a channel, which drops every event it is sent.
     pub fn no_dispatch() -> Self {
+        Self::default()
+    }
+
+    /// This dispatcher, whose `send` and `send_with_bytes` send only the events for
+    /// which `pass` returns `true`, dropping any other before it reaches the channel. The
+    /// `Complete` that [`complete`](Self::complete) sends and the `End` the forwarder sends always
+    /// reach the callback.
+    pub fn with_event_filter(self, pass: fn(&LoreEvent) -> bool) -> Self {
         Self {
-            correlation_id: String::default(),
-            completed: CancellationToken::new(),
-            weak_sender: None,
-            strong_sender: Mutex::new(None),
-            holds: Arc::default(),
-            forwarder: Mutex::new(None),
+            pass: Some(pass),
+            ..self
         }
     }
 
@@ -195,31 +209,21 @@ impl EventDispatcher {
     }
 
     fn send_inner(&self, event: LoreEvent, keepalive: Option<Bytes>) {
-        if let Some(sender) = self.sender()
-            && let Err(_err) = sender.send((event, keepalive))
-        {
-            /*
-            generate_log(
-                self.correlation_id.as_str(),
-                LoreLogLevel::Trace,
-                format!("Failed to send event: {err}"),
-            );
-            */
+        if self.pass.is_none_or(|pass| pass(&event)) {
+            self.push(event, keepalive);
         }
     }
 
-    pub fn send_error(&self, error: impl EventError) {
-        crate::lore_error!("{}", error.inner());
-        self.send(LoreEvent::Error(LoreErrorEventData::from_inner_error(
-            &error,
-        )));
+    /// Puts `event` in the channel, where one is open, without consulting the filter.
+    fn push(&self, event: LoreEvent, keepalive: Option<Bytes>) {
+        if let Some(sender) = self.sender() {
+            drop(sender.send((event, keepalive)));
+        }
     }
 
     /// Waits for every event sent so far to have been through the callback, so a
-    /// caller reading what its callback collected sees all of it.
-    ///
-    /// Called by [`complete`](Self::complete), and directly by a relayed call,
-    /// which the service completes instead.
+    /// caller reading what its callback collected sees all of it. Returns at once while a
+    /// [`KeepOpen`] holds the channel open.
     pub async fn drain(&self) {
         // Drop this strong reference, let the dispatcher task exit out and signal the end event
         // if this is the only strong reference to the event channel
@@ -241,29 +245,41 @@ impl EventDispatcher {
         }
     }
 
+    /// Closes, without `End`, the channel of a dispatcher no event went through, and answers its
+    /// forwarder's callback for a call run elsewhere; `None` where there is none.
+    pub async fn hand_back(&self) -> LoreEventCallback {
+        self.completed.cancel();
+        drop(self.strong_sender.lock().await.take());
+        let forwarder = self.forwarder.lock().await.take()?;
+        forwarder.await.ok().flatten()
+    }
+
+    /// Sends `Complete` with `error` without consulting the event filter, then drains the channel
+    /// as [`drain`](Self::drain) does. A failing `error` is logged with its trace first. Returns
+    /// `error.error_code`, the status the event carries.
     pub async fn complete(&self, error: LoreErrorDetail) -> i32 {
-        // `status` is the detail's `error_code` so the two agree by
-        // construction: `0` with the empty default detail on success, the
-        // detail's `error_code` with that detail on failure.
         let status = error.error_code;
-        // Log a failing completion so consumers that surface log events (the
-        // CLI, the server) show the message and trace.
         if status != 0 {
             crate::lore_error!("{}", error.message_with_trace());
         }
-        self.send(LoreEvent::Complete(LoreCompleteEventData { status, error }));
+        self.push(
+            LoreEvent::Complete(LoreCompleteEventData { status, error }),
+            None,
+        );
         self.drain().await;
 
         status
     }
 
-    /// Completes a command from its `Result`: builds the detail and returns the
+    /// Completes a command from its `Result`: builds the detail at the call and returns
+    /// [`Self::complete`]'s future, which holds the detail and not `result` and resolves to the
     /// status the `Complete` event carries.
-    pub async fn complete_result<T, E>(&self, result: Result<T, E>) -> i32
+    #[inline]
+    pub fn complete_result<T, E>(&self, result: Result<T, E>) -> impl Future<Output = i32> + '_
     where
         E: lore_error_set::FfiError + std::fmt::Display + lore_error_set::HasTrace,
     {
-        self.complete(LoreErrorDetail::from_result(result)).await
+        self.complete(LoreErrorDetail::from_result(&result))
     }
 
     pub fn make_log(level: LoreLogLevel, message: String) -> LoreLogEventData {

@@ -1,89 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::sync::Arc;
+
 use lore::branch::*;
 use lore::interface::LoreString;
-use lore_revision::interface::LoreArray;
+use lore::revision_graph::locations::local_write_context;
+use lore::storage::store::in_memory_for_tests;
+use lore_base::error::Disconnected;
+use lore_base::error::InvalidArguments;
+use lore_base::error::NotAuthenticated;
+use lore_base::error::NotAuthorized;
+use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::BranchId;
+use lore_error_set::FfiError;
+use lore_revision::branch::BranchError;
+use lore_revision::interface::ExecutionContext;
+use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::relay::EventDispatcher;
+use lore_revision::repository::RemoteState;
+use lore_revision::repository::RepositoryContext;
+use lore_revision::test_util::context_with_state;
+use lore_transport::ProtocolError;
 
-/// An old client's payload is this one without the field it never knew, so
-/// it is built by removing the field rather than by transcribing the shape.
-fn without_inherit_metadata<T: serde::Serialize>(args: &T) -> serde_json::Value {
-    let mut payload = serde_json::to_value(args).expect("args must serialise");
-    payload
-        .as_object_mut()
-        .expect("args serialise to an object")
-        .remove("inherit_metadata")
-        .expect("the field must be present before it is removed");
-    payload
-}
-
-#[test]
-fn merge_start_args_old_payload_missing_inherit_metadata_uses_default() {
-    // Old IPC client payload with no inherit_metadata field. The new field
-    // must be `#[serde(default)]` so old clients keep working.
-    let payload = without_inherit_metadata(&LoreBranchMergeStartArgs {
-        branch: "feature".into(),
-        message: "merge feature".into(),
-        no_commit: 0,
-        link: Default::default(),
-        ignore_links: 0,
-        inherit_metadata: LoreArray::from_vec(vec![LoreString::from("change-request")]),
-    });
-
-    let args: LoreBranchMergeStartArgs =
-        serde_json::from_value(payload).expect("old payload must deserialise");
-
-    assert_eq!(args.branch.as_str(), "feature");
-    assert_eq!(args.message.as_str(), "merge feature");
-    assert!(args.inherit_metadata.as_slice().is_empty());
-}
-
-#[test]
-fn merge_into_args_old_payload_missing_inherit_metadata_uses_default() {
-    let payload = without_inherit_metadata(&LoreBranchMergeIntoArgs {
-        branch: "main".into(),
-        branch_id: Default::default(),
-        message: "merge into main".into(),
-        link: Default::default(),
-        ignore_links: 0,
-        inherit_metadata: LoreArray::from_vec(vec![LoreString::from("*")]),
-    });
-
-    let args: LoreBranchMergeIntoArgs =
-        serde_json::from_value(payload).expect("old payload must deserialise");
-
-    assert_eq!(args.branch.as_str(), "main");
-    assert!(args.inherit_metadata.as_slice().is_empty());
-}
-
-#[test]
-fn archive_args_old_payload_missing_cascade_fields_uses_defaults() {
-    // Old IPC client payload with no layer or link fields. The new fields
-    // must be `#[serde(default)]` so old clients keep working.
-    let payload = r#"{ "branch": "feature" }"#;
-
-    let args: LoreBranchArchiveArgs =
-        serde_json::from_str(payload).expect("old payload must deserialise");
-
-    assert_eq!(args.branch.as_str(), "feature");
-    assert_eq!(args.layer.as_str(), "");
-    assert_eq!(args.include_layers, 0);
-    assert_eq!(args.link.as_str(), "");
-    assert_eq!(args.include_links, 0);
-}
-
-#[test]
-fn archive_args_layer_payload_missing_link_fields_uses_defaults() {
-    // A client that knows the layer fields but not the link ones.
-    let payload = r#"{ "branch": "feature", "layer": "lay", "include_layers": 1 }"#;
-
-    let args: LoreBranchArchiveArgs =
-        serde_json::from_str(payload).expect("layer payload must deserialise");
-
-    assert_eq!(args.layer.as_str(), "lay");
-    assert_eq!(args.include_layers, 1);
-    assert_eq!(args.link.as_str(), "");
-    assert_eq!(args.include_links, 0);
-}
+use crate::revision_graph::support::create_in_store;
+use crate::revision_graph::support::hash;
+use crate::revision_graph::support::new_branch;
+use crate::revision_graph::support::new_repository;
+use crate::revision_graph::support::store_repository_metadata;
+use crate::storage::under_globals;
 
 #[test]
 fn cascade_scope_maps_each_field_combination() {
@@ -110,4 +54,121 @@ fn cascade_scope_rejects_a_path_together_with_include_all() {
         err.to_string().contains("link and include_links"),
         "expected the conflicting fields to be named, got: {err}"
     );
+}
+
+/// Runs `archive_impl` of the branch named `feature`, cascading to the layer `layer` where it isn't
+/// empty, in a repository with no remote, after `setup` has prepared the repository with the
+/// branch's id.
+async fn archive_feature<F: Future<Output = ()>>(
+    layer: &str,
+    setup: impl FnOnce(Arc<RepositoryContext>, BranchId) -> F,
+) -> Result<(), BranchError> {
+    let execution = Arc::new(ExecutionContext::new_client(
+        LoreGlobalArgs::default(),
+        EventDispatcher::no_dispatch(),
+    ));
+    let layer = LoreString::from(layer);
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let store = in_memory_for_tests("archive").await;
+            let repository_id = new_repository();
+            let branch = new_branch();
+            create_in_store(&store, repository_id, branch, "feature", "creator", hash(2)).await;
+            let repository = local_write_context(&store, repository_id);
+            setup(repository.clone(), branch).await;
+            archive_impl(
+                repository,
+                LoreBranchArchiveArgs {
+                    branch: LoreString::from("feature"),
+                    layer,
+                    include_layers: 0,
+                    link: LoreString::from(""),
+                    include_links: 0,
+                },
+            )
+            .await
+        })
+        .await
+}
+
+/// `lore branch archive` of the current branch fails with `DeleteCurrent`.
+#[tokio::test]
+async fn archive_of_the_current_branch_fails_with_delete_current() {
+    let result = archive_feature("", |repository, branch| async move {
+        lore_revision::instance::store_current_anchor_branch(&repository, branch)
+            .await
+            .expect("stores the current branch");
+    })
+    .await;
+
+    assert!(
+        result.as_ref().is_err_and(|err| err.is_delete_current()),
+        "got {result:?}"
+    );
+}
+
+/// `lore branch archive` of the repository's default branch fails with `DeleteDefault`.
+#[tokio::test]
+async fn archive_of_the_default_branch_fails_with_delete_default() {
+    let result = archive_feature("", |repository, branch| async move {
+        store_repository_metadata(&repository, branch).await;
+    })
+    .await;
+
+    assert!(
+        result.as_ref().is_err_and(|err| err.is_delete_default()),
+        "got {result:?}"
+    );
+}
+
+/// `lore branch archive` of the default branch with a layer the repository doesn't have fails
+/// with the local refusal, `DeleteDefault`, rather than with the layer's failure.
+#[tokio::test]
+async fn archive_refusal_takes_precedence_over_a_failed_cascade() {
+    let result = archive_feature("not-a-layer", |repository, branch| async move {
+        store_repository_metadata(&repository, branch).await;
+    })
+    .await;
+
+    assert!(
+        result.as_ref().is_err_and(|err| err.is_delete_default()),
+        "got {result:?}"
+    );
+}
+
+/// `lore branch metadata set --branch` fails with the remote's refusal of the branch lookup, and
+/// with `InvalidArguments` where the remote cannot be reached.
+#[tokio::test]
+async fn metadata_set_fails_with_a_refused_branch_lookup() {
+    let invalid_arguments = InvalidArguments {
+        reason: String::new(),
+    }
+    .ffi_code();
+    let mut differing = Vec::new();
+    for (failure, expected) in [
+        (
+            ProtocolError::from(NotAuthenticated),
+            NotAuthenticated.ffi_code(),
+        ),
+        (ProtocolError::from(NotAuthorized), NotAuthorized.ffi_code()),
+        (ProtocolError::from(Disconnected), invalid_arguments),
+    ] {
+        let described = format!("{failure:?}");
+        let set = under_globals(LoreGlobalArgs::default(), async move {
+            let repository = context_with_state(RemoteState::Failed(failure)).await;
+            metadata_set_impl(
+                repository,
+                LoreBranchMetadataSetArgs {
+                    branch: LoreString::from("refused"),
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await;
+        if set.as_ref().err().map(FfiError::ffi_code) != Some(expected) {
+            differing.push(format!("{described}: got {set:?}"));
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
 }

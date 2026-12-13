@@ -7,11 +7,26 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::FragmentFlags;
+use lore_revision::fs::filesystem_provider::FileInfo;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
+use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
 use lore_revision::fs::os::*;
+use lore_revision::infer::ConflictMarkers;
+use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::util::path::RelativePath;
+
+use crate::fs::filesystem_provider::setup_test_execution;
+use crate::helper::case_insensitive;
+use crate::repository::test_helpers::file_node;
+use crate::repository::test_helpers::store_fragment;
+use crate::repository::test_helpers::stored_as_list;
+use crate::repository::test_helpers::working_tree_repository;
 
 fn temp_dir() -> lore_base::test_util::TempDir {
     lore_base::test_util::TempDir::new("lore-fs-os-test-")
@@ -26,19 +41,6 @@ async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
 
 fn relative(path: &str) -> RelativePath {
     RelativePath::new_from_initial_path(path).expect("relative path")
-}
-
-/// Whether the filesystem under the temporary directory holds one case variation of a name
-/// and answers lookups in any other. Windows and macOS do by default and Linux does not, but a
-/// mount can be either on any of them, so the tests below ask rather than assume — and the
-/// two behaviours are different enough that a test written for one is not a test of the
-/// other.
-fn case_insensitive(dir: &Path) -> bool {
-    let probe = dir.join("CaseProbe");
-    std::fs::write(&probe, b"").expect("write probe");
-    let insensitive = std::fs::metadata(dir.join("caseprobe")).is_ok();
-    std::fs::remove_file(&probe).expect("remove probe");
-    insensitive
 }
 
 /// An empty directory of its own on a filesystem other than the one holding `beside`, or
@@ -89,8 +91,8 @@ async fn list_path_yields_a_directory_listing() {
         panic!("a directory must list");
     };
     let mut names = Vec::new();
-    while let Some(entry) = listing.next().await {
-        if let Some(item) = file_list_item(entry).expect("entry name") {
+    while let Some(item) = listing.next().await {
+        if let Some(item) = item.expect("entry name") {
             names.push(item.name);
         }
     }
@@ -113,8 +115,8 @@ async fn a_listing_skips_a_link_to_a_file_it_would_otherwise_track() {
         panic!("a directory must list");
     };
     let mut names = Vec::new();
-    while let Some(entry) = listing.next().await {
-        if let Some(item) = file_list_item(entry).expect("entry name") {
+    while let Some(item) = listing.next().await {
+        if let Some(item) = item.expect("entry name") {
             names.push(item.name);
         }
     }
@@ -157,7 +159,7 @@ fn a_listed_name_that_is_not_text_is_reported() {
 
     let listed = file_list_item(Ok(lore_io::DirEntry {
         file_name: name_that_is_not_text(),
-        metadata: Some(metadata),
+        metadata: Some(lore_io::Stat::from(&metadata)),
         is_symlink: false,
     }));
 
@@ -180,7 +182,7 @@ async fn list_path_describes_a_file_by_its_own_name() {
         panic!("a file must be described, not listed");
     };
     assert_eq!(item.name, "lonely.txt");
-    assert_eq!(item.metadata.len(), 4);
+    assert_eq!(item.info.size(), 4);
 }
 
 #[tokio::test]
@@ -220,8 +222,8 @@ async fn a_name_is_held_only_in_the_case_variation_on_disk() {
     );
     assert_eq!(
         operation.holds_name_exactly(&relative("Test.file.")).await,
-        verdict(false),
-        "a trailing dot names a file that is not there"
+        Some(false),
+        "no node may be named with a trailing dot, so every platform holds it in no spelling"
     );
     assert_eq!(
         operation
@@ -421,6 +423,93 @@ async fn infer_is_diffable_reports_content_that_is_not_there() {
     );
 }
 
+/// Conflict markers are read from the content the operation names at the path, and a path
+/// holding no file holds none.
+#[tokio::test]
+async fn infer_is_conflicted_reads_the_content_at_the_path() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            std::fs::write(
+                dir.path().join("marked"),
+                b"clean line\n<<<<<<< ours\nmore\n",
+            )
+            .expect("write marked");
+            std::fs::write(dir.path().join("clean"), b"one\ntwo\n").expect("write clean");
+            let operation = os_operation(dir.path()).await;
+
+            assert_eq!(
+                operation
+                    .infer_is_conflicted(&relative("marked"))
+                    .await
+                    .expect("reading the content must succeed"),
+                ConflictMarkers::Present
+            );
+            assert_eq!(
+                operation
+                    .infer_is_conflicted(&relative("clean"))
+                    .await
+                    .expect("reading the content must succeed"),
+                ConflictMarkers::Absent
+            );
+            assert_eq!(
+                operation
+                    .infer_is_conflicted(&relative("absent"))
+                    .await
+                    .expect("a path holding no file is an answer, not a failure"),
+                ConflictMarkers::NoFile
+            );
+        })
+        .await;
+}
+
+/// A file is not moved onto a directory: the rename is refused as unsupported and both keep what
+/// they hold.
+#[tokio::test]
+async fn rename_refuses_a_file_onto_a_directory() {
+    let dir = temp_dir();
+    let file = dir.path().join("file");
+    let directory = dir.path().join("directory");
+    std::fs::write(&file, b"kept").expect("write the file");
+    std::fs::create_dir(&directory).expect("create the directory");
+    std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
+
+    let refused = rename_unifying(&file, &directory, HeldFiles::Kept)
+        .await
+        .expect_err("a file is not moved onto a directory");
+
+    assert_eq!(std::io::ErrorKind::Unsupported, refused.kind());
+    assert_eq!(Some(b"kept".to_vec()), std::fs::read(&file).ok());
+    assert_eq!(
+        Some(b"kept".to_vec()),
+        std::fs::read(directory.join("entry")).ok()
+    );
+}
+
+/// A directory is not moved onto a file on Unix, whose rename refuses it: the rename is refused as
+/// unsupported and both keep what they hold.
+#[tokio::test]
+#[cfg(unix)]
+async fn rename_refuses_a_directory_onto_a_file() {
+    let dir = temp_dir();
+    let file = dir.path().join("file");
+    let directory = dir.path().join("directory");
+    std::fs::write(&file, b"kept").expect("write the file");
+    std::fs::create_dir(&directory).expect("create the directory");
+    std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
+
+    let refused = rename_unifying(&directory, &file, HeldFiles::Kept)
+        .await
+        .expect_err("a directory is not moved onto a file");
+
+    assert_eq!(std::io::ErrorKind::Unsupported, refused.kind());
+    assert_eq!(Some(b"kept".to_vec()), std::fs::read(&file).ok());
+    assert_eq!(
+        Some(b"kept".to_vec()),
+        std::fs::read(directory.join("entry")).ok()
+    );
+}
+
 /// A move between two filesystems is no rename, so the content is copied and the source
 /// unlinked, whether or not the destination is already taken. The source is reached through a
 /// link, the two paths an operation names lying under one root.
@@ -516,6 +605,734 @@ async fn rename_merges_a_directory_into_the_one_at_the_destination() {
     assert!(!from.exists(), "the source must be gone");
 }
 
+/// A directory merged into the one at the destination replaces no file there: a child file
+/// holding the content the destination's file holds is dropped, the destination keeping its own.
+#[tokio::test]
+async fn rename_merging_a_directory_drops_a_file_the_destination_holds_alike() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(from.join("nested")).expect("create source");
+    std::fs::create_dir_all(to.join("nested")).expect("create destination");
+    std::fs::write(from.join("nested").join("same"), b"alike").expect("write child");
+    std::fs::write(to.join("nested").join("same"), b"alike").expect("write held child");
+    std::fs::write(from.join("carried"), b"carried").expect("write carried child");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename(&relative("from"), &relative("to"))
+        .await
+        .expect("the merge must land");
+
+    assert_eq!(
+        Some(b"alike".to_vec()),
+        std::fs::read(to.join("nested").join("same")).ok()
+    );
+    assert_eq!(
+        Some(b"carried".to_vec()),
+        std::fs::read(to.join("carried")).ok()
+    );
+    assert!(!from.exists(), "the source must be gone");
+}
+
+/// A child file holding other content than the file the destination holds under its name fails
+/// the merge, and both keep what they hold.
+#[tokio::test]
+async fn rename_merging_a_directory_refuses_a_file_the_destination_holds_otherwise() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir(&from).expect("create source");
+    std::fs::create_dir(&to).expect("create destination");
+    for (directory, content) in [(&from, &b"incoming"[..]), (&to, b"held")] {
+        std::fs::write(directory.join("taken"), content).expect("write child");
+    }
+    std::fs::write(from.join("longer"), b"incoming, and longer").expect("write child");
+    std::fs::write(to.join("longer"), b"held").expect("write held child");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename(&relative("from"), &relative("to"))
+        .await
+        .expect_err("a file of other content must not be replaced");
+
+    assert_eq!(Some(b"held".to_vec()), std::fs::read(to.join("taken")).ok());
+    assert_eq!(
+        Some(b"held".to_vec()),
+        std::fs::read(to.join("longer")).ok()
+    );
+    let left: Vec<Option<Vec<u8>>> = ["taken", "longer"]
+        .iter()
+        .map(|name| std::fs::read(from.join(name)).ok())
+        .collect();
+    assert_eq!(
+        vec![
+            Some(b"incoming".to_vec()),
+            Some(b"incoming, and longer".to_vec())
+        ],
+        left,
+        "the source keeps the files that were refused or not reached"
+    );
+}
+
+/// A merge of two directories that meets a file of other content moves no child:
+/// the children the destination holds nothing under stay in the source with the rest, and the
+/// destination keeps only what it held.
+#[tokio::test]
+async fn a_refused_merge_of_a_directory_moves_no_child() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(&from).expect("create source");
+    std::fs::create_dir_all(&to).expect("create destination");
+    let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+    for name in &free {
+        std::fs::write(from.join(name), name).expect("write a free child");
+    }
+    std::fs::write(from.join("clash"), b"incoming").expect("write the clashing child");
+    std::fs::write(to.join("clash"), b"held").expect("write the held child");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename(&relative("from"), &relative("to"))
+        .await
+        .expect_err("a file of other content must not be replaced");
+
+    for name in &free {
+        assert_eq!(
+            Some(name.as_bytes().to_vec()),
+            std::fs::read(from.join(name)).ok(),
+            "{name} stays in the source"
+        );
+        assert!(!to.join(name).exists(), "{name} is not moved");
+    }
+    assert_eq!(
+        Some(b"incoming".to_vec()),
+        std::fs::read(from.join("clash")).ok()
+    );
+    assert_eq!(Some(b"held".to_vec()), std::fs::read(to.join("clash")).ok());
+}
+
+/// A replacing rename of a directory onto a directory merges the two: a child file replaces a
+/// file of other content at its destination, at any depth, the destination keeps the files the
+/// source holds nothing under, and the source is gone.
+#[tokio::test]
+async fn a_replacing_rename_merges_replacing_files_of_other_content() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(from.join("sub")).expect("create source");
+    std::fs::create_dir_all(to.join("sub")).expect("create destination");
+    for (path, content) in [
+        (from.join("taken"), &b"incoming"[..]),
+        (from.join("free"), b"free"),
+        (from.join("alike"), b"alike"),
+        (from.join("sub/deep"), b"incoming deep"),
+        (to.join("taken"), b"held"),
+        (to.join("kept"), b"kept"),
+        (to.join("alike"), b"alike"),
+        (to.join("sub/deep"), b"held deep"),
+    ] {
+        std::fs::write(path, content).expect("write a child");
+    }
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect("the merge replaces the files of other content");
+
+    for (name, content) in [
+        ("taken", &b"incoming"[..]),
+        ("free", b"free"),
+        ("alike", b"alike"),
+        ("kept", b"kept"),
+        ("sub/deep", b"incoming deep"),
+    ] {
+        assert_eq!(
+            Some(content.to_vec()),
+            std::fs::read(to.join(name)).ok(),
+            "{name}"
+        );
+    }
+    assert!(!from.exists(), "the source is gone");
+}
+
+/// A replacing rename of a file onto a file of other content replaces it and leaves no source.
+#[tokio::test]
+async fn a_replacing_rename_of_a_file_replaces_the_file_of_other_content() {
+    let dir = temp_dir();
+    std::fs::write(dir.path().join("from"), b"incoming").expect("write the source");
+    std::fs::write(dir.path().join("to"), b"held").expect("write the destination");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect("the file replaces the one of other content");
+
+    assert_eq!(
+        Some(b"incoming".to_vec()),
+        std::fs::read(dir.path().join("to")).ok()
+    );
+    assert!(!dir.path().join("from").exists(), "the source is gone");
+}
+
+/// A replacing rename of a directory whose child file meets a directory at its destination is
+/// refused, as a file and a directory cannot be merged, and moves no child.
+#[tokio::test]
+async fn a_replacing_rename_refuses_a_file_against_a_directory_and_moves_nothing() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(&from).expect("create source");
+    std::fs::create_dir_all(to.join("clash")).expect("create destination");
+    let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+    for name in &free {
+        std::fs::write(from.join(name), name).expect("write a free child");
+    }
+    std::fs::write(from.join("clash"), b"file").expect("write the clashing file");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect_err("a file and a directory are not merged");
+
+    for name in &free {
+        assert!(from.join(name).exists(), "{name} stays in the source");
+        assert!(!to.join(name).exists(), "{name} is not moved");
+    }
+    assert!(from.join("clash").is_file());
+    assert!(to.join("clash").is_dir());
+}
+
+/// The check of a rename onto a directory answers the path below the destination of each file of
+/// other content the merge would meet, at any depth, and nothing where every file it meets holds
+/// the same content or the destination holds nothing; it answers local modifications for an entry
+/// of another kind, and moves nothing.
+#[tokio::test]
+async fn the_check_of_a_respelling_answers_what_the_merge_would_replace() {
+    for (held_deep, clashes) in [
+        (Some(&b"other"[..]), vec![relative("to/sub/deep")]),
+        (Some(b"incoming"), Vec::new()),
+        (None, Vec::new()),
+    ] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::create_dir_all(from.join("sub")).expect("create source");
+        std::fs::create_dir_all(to.join("sub")).expect("create destination");
+        std::fs::write(from.join("free"), b"free").expect("write a free child");
+        std::fs::write(from.join("sub/deep"), b"incoming").expect("write the deep child");
+        if let Some(held) = held_deep {
+            std::fs::write(to.join("sub/deep"), held).expect("write the held deep child");
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let checked = operation
+            .check_respelling(&relative("from"), &relative("to"))
+            .await
+            .expect("the check answers the clashes");
+
+        assert_eq!(clashes, checked, "{held_deep:?}");
+        assert!(from.join("free").exists(), "{held_deep:?}");
+        assert!(!to.join("free").exists(), "{held_deep:?}");
+    }
+
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.path().join("from")).expect("create source");
+    std::fs::create_dir_all(dir.path().join("to/clash")).expect("create destination");
+    std::fs::write(dir.path().join("from/clash"), b"file").expect("write the clashing file");
+    let operation = os_operation(dir.path()).await;
+    assert!(
+        operation
+            .check_respelling(&relative("from"), &relative("to"))
+            .await
+            .is_err_and(|err| err.is_local_modifications()),
+        "a file against a directory"
+    );
+}
+
+/// A merge of two directories follows no symbolic link: a link against the file it names, against
+/// a directory, or against a link of other target text, dangling or not, fails the merge and moves
+/// no child; a link against a link of the same target text is dropped and the rest merged. A
+/// replacing merge replaces a link of other target text but still refuses a link against a file or
+/// a directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_merge_of_a_directory_follows_no_link() {
+    enum Held {
+        File,
+        Directory,
+        Link(&'static str),
+    }
+    for (incoming, held, replacing, merged) in [
+        ("../to/clash", Held::File, false, false),
+        ("../to/clash", Held::File, true, false),
+        ("../elsewhere", Held::Directory, false, false),
+        ("../gone", Held::Link("../absent"), false, false),
+        ("../gone", Held::Link("../absent"), true, true),
+        ("../gone", Held::Link("../gone"), false, true),
+    ] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        std::os::unix::fs::symlink(incoming, from.join("clash")).expect("create the link");
+        match held {
+            Held::File => std::fs::write(to.join("clash"), b"held").expect("write the file"),
+            Held::Directory => std::fs::create_dir(to.join("clash")).expect("create directory"),
+            Held::Link(target) => {
+                std::os::unix::fs::symlink(target, to.join("clash")).expect("create the link");
+            }
+        }
+        let held_before = std::fs::symlink_metadata(to.join("clash")).expect("held");
+        let operation = os_operation(dir.path()).await;
+
+        let renamed = if replacing {
+            operation
+                .rename_replacing(&relative("from"), &relative("to"))
+                .await
+        } else {
+            operation.rename(&relative("from"), &relative("to")).await
+        };
+
+        let label = format!("{incoming}, replacing {replacing}");
+        assert_eq!(merged, renamed.is_ok(), "{label}: {renamed:?}");
+        if merged {
+            assert!(!from.exists(), "{label}: the source is gone");
+            assert_eq!(
+                std::path::PathBuf::from(incoming),
+                std::fs::read_link(to.join("clash")).expect("the link"),
+                "{label}"
+            );
+            continue;
+        }
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "{label}: {name} stays in the source"
+            );
+            assert!(!to.join(name).exists(), "{label}: {name} is not moved");
+        }
+        assert_eq!(
+            std::path::PathBuf::from(incoming),
+            std::fs::read_link(from.join("clash")).expect("the source's link"),
+            "{label}"
+        );
+        let held_after = std::fs::symlink_metadata(to.join("clash")).expect("held");
+        assert_eq!(
+            (held_before.file_type(), held_before.len()),
+            (held_after.file_type(), held_after.len()),
+            "{label}: the destination's entry stays"
+        );
+    }
+}
+
+/// A stage's rename to another spelling merging two directories, the destination holding entries
+/// of its own, either of which holds an entry whose name is not text, is refused for an invalid
+/// path naming the entry before it moves anything, and so is its dry run. A plain rename and its
+/// check, which a sync takes, merge the two as they merge any others, the name moving with them.
+#[tokio::test]
+async fn a_respelling_of_a_directory_holding_a_name_that_is_not_text_moves_nothing() {
+    for in_source in [true, false] {
+        let dir = temp_dir();
+        if case_insensitive(dir.path()) {
+            return;
+        }
+        let from = dir.path().join("dir");
+        let to = dir.path().join("Dir");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        std::fs::write(to.join("held"), b"held").expect("write a held child");
+        let holder = if in_source { &from } else { &to };
+        if std::fs::write(holder.join(name_that_is_not_text()), b"bytes").is_err() {
+            return;
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let dry_run = crate::fs::filesystem_provider::test_execution_with(
+            lore_revision::interface::LoreGlobalArgs {
+                dry_run: 1,
+                ..Default::default()
+            },
+        );
+        let dry = LORE_CONTEXT.scope(dry_run, os_operation(dir.path())).await;
+        let names_the_entry = |refused: Result<(), FsError>| {
+            matches!(
+                refused,
+                Err(FsError::InvalidPath(invalid))
+                    if invalid.path == name_that_is_not_text().to_string_lossy()
+            )
+        };
+        assert!(
+            names_the_entry(
+                dry.rename_to_spelling(&relative("dir"), &relative("Dir"))
+                    .await
+            ),
+            "in source {in_source}: the dry run"
+        );
+        assert!(
+            names_the_entry(
+                operation
+                    .rename_to_spelling(&relative("dir"), &relative("Dir"))
+                    .await
+            ),
+            "in source {in_source}: the rename"
+        );
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "in source {in_source}: {name} stays"
+            );
+            assert!(
+                !to.join(name).exists(),
+                "in source {in_source}: {name} is not moved"
+            );
+        }
+
+        assert_eq!(
+            operation
+                .check_respelling(&relative("dir"), &relative("Dir"))
+                .await
+                .expect("the check of a plain rename passes"),
+            Vec::<RelativePath>::new(),
+            "in source {in_source}: the check"
+        );
+        operation
+            .rename(&relative("dir"), &relative("Dir"))
+            .await
+            .expect("a plain rename merges the two");
+        assert!(!from.exists(), "in source {in_source}: the source goes");
+        for name in &free {
+            assert!(
+                to.join(name).exists(),
+                "in source {in_source}: {name} moves"
+            );
+        }
+        assert!(
+            to.join(name_that_is_not_text()).exists(),
+            "in source {in_source}: the name that is not text is kept"
+        );
+    }
+}
+
+/// On Windows, where a symbolic link or junction is described as the file or directory it is made
+/// to, a merge of a directory still follows none: a junction against a directory, and a symbolic
+/// link to a file against that file, are refused, plain or replacing, before any child moves, and
+/// the directory the junction leads to keeps its files. The symbolic link needs a privilege Windows
+/// may not grant, and its half is passed over where none can be created; a junction needs none.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_merge_of_a_directory_follows_no_reparse_point() {
+    for (file_link, replacing) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        std::fs::create_dir_all(&elsewhere).expect("create the junction's target");
+        std::fs::write(elsewhere.join("inside"), b"inside").expect("write the target's file");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        if file_link {
+            std::fs::write(to.join("clash"), b"held").expect("write the file");
+            if std::os::windows::fs::symlink_file(to.join("clash"), from.join("clash")).is_err() {
+                eprintln!("skipping the symbolic link: this machine creates none");
+                continue;
+            }
+        } else {
+            std::fs::create_dir_all(to.join("clash")).expect("create the directory");
+            std::fs::write(to.join("clash/held"), b"held").expect("write the held file");
+            lore_io::junction::create_junction(&elsewhere, &from.join("clash"))
+                .expect("create the junction");
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let renamed = if replacing {
+            operation
+                .rename_replacing(&relative("from"), &relative("to"))
+                .await
+        } else {
+            operation.rename(&relative("from"), &relative("to")).await
+        };
+
+        let label = format!("file link {file_link}, replacing {replacing}");
+        assert!(renamed.is_err(), "{label}: {renamed:?}");
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "{label}: {name} stays in the source"
+            );
+            assert!(!to.join(name).exists(), "{label}: {name} is not moved");
+        }
+        assert!(
+            std::fs::read_link(from.join("clash")).is_ok(),
+            "{label}: the source's link stays"
+        );
+        assert_eq!(
+            Some(b"inside".to_vec()),
+            std::fs::read(elsewhere.join("inside")).ok(),
+            "{label}: the junction's target keeps its file"
+        );
+        let held = if file_link {
+            to.join("clash")
+        } else {
+            to.join("clash/held")
+        };
+        assert_eq!(Some(b"held".to_vec()), std::fs::read(held).ok(), "{label}");
+    }
+}
+
+/// A file moved to another spelling of its name, where the file system holds a file under each,
+/// replaces nothing: the source is dropped where the two hold the same content, and the move
+/// fails, both kept, where they hold other content. Only a file system that tells case apart
+/// holds the two.
+#[tokio::test]
+async fn rename_to_another_spelling_replaces_no_file() {
+    for (incoming, landed) in [(&b"held"[..], true), (b"other", false)] {
+        let dir = temp_dir();
+        if case_insensitive(dir.path()) {
+            return;
+        }
+        std::fs::write(dir.path().join("Orange.txt"), b"held").expect("write destination");
+        std::fs::write(dir.path().join("orange.txt"), incoming).expect("write source");
+        let operation = os_operation(dir.path()).await;
+
+        let moved = operation
+            .rename(&relative("orange.txt"), &relative("Orange.txt"))
+            .await;
+
+        assert_eq!(landed, moved.is_ok(), "content alike: {landed}");
+        assert_eq!(
+            Some(b"held".to_vec()),
+            std::fs::read(dir.path().join("Orange.txt")).ok(),
+            "the destination keeps its own, content alike: {landed}"
+        );
+        assert_eq!(
+            (!landed).then(|| incoming.to_vec()),
+            std::fs::read(dir.path().join("orange.txt")).ok(),
+            "the source is dropped only where alike: {landed}"
+        );
+    }
+}
+
+/// A dry run renaming a path to another spelling of its name moves nothing, and the operation
+/// then reads the new spelling from where the content stays: a path below a respelled directory,
+/// a directory below it respelled in turn, and the listing of a directory held under both
+/// spellings, which lists the children of both. A file the rename would replace with other
+/// content fails the dry run. Only a file system that tells case apart holds the spellings
+/// apart.
+#[tokio::test]
+async fn rename_to_spelling_in_a_dry_run_moves_nothing_and_reads_as_moved() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let root = dir.path();
+    for held in ["dir/Sub", "Both/Deep", "both/Deep", "Apart", "apart"] {
+        std::fs::create_dir_all(root.join(held)).expect("create directory");
+    }
+    for (file, content) in [
+        ("dir/Sub/x", "x"),
+        ("Both/a", "a"),
+        ("both/b", "b"),
+        ("both/Deep/c", "c"),
+        ("Apart/same", "one"),
+        ("apart/same", "other"),
+    ] {
+        std::fs::write(root.join(file), content).expect("write file");
+    }
+    let dry_run = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        },
+    );
+    let operation = LORE_CONTEXT.scope(dry_run, os_operation(root)).await;
+
+    // The renames a stage unifying spellings asks for, outermost first.
+    for (from, to) in [("dir", "Dir"), ("Dir/Sub", "Dir/sub"), ("both", "Both")] {
+        operation
+            .rename_to_spelling(&relative(from), &relative(to))
+            .await
+            .expect("a dry run of a rename that replaces nothing");
+    }
+    operation
+        .rename_to_spelling(&relative("apart"), &relative("Apart"))
+        .await
+        .expect_err("the rename would replace a file holding other content");
+
+    // Every new spelling reads what the rename would have left there.
+    for moved in ["Dir/sub/x", "Both/a", "Both/b", "Both/Deep/c"] {
+        let info = operation.file_info(&relative(moved)).await.expect("stat");
+        assert!(info.is_file(), "{moved} reads as moved");
+    }
+    let mut listing = operation
+        .read_directory(&relative("Both"))
+        .await
+        .expect("list the directory held under both spellings");
+    let mut listed = Vec::new();
+    while let Some(entry) = listing.next().await {
+        listed.push(entry.expect("entry").name);
+    }
+    listed.sort();
+    assert_eq!(listed, ["Deep", "a", "b"]);
+
+    // Nothing moved on the file system.
+    for held in ["dir/Sub/x", "both/b", "both/Deep/c", "apart/same"] {
+        assert!(root.join(held).exists(), "{held} stays where it was");
+    }
+    for absent in ["Dir", "Both/b", "Both/Deep/c"] {
+        assert!(!root.join(absent).exists(), "{absent} was not created");
+    }
+}
+
+/// A dry run of two renames to another spelling in a row, the second merging a directory the
+/// first answered for into another spelling, reads a file the first left below it where the
+/// file system holds it: `a` into `A`, which leaves `a/b/y` at `A/b/y`, then `A/b` into `A/B`,
+/// which reads it at `A/B/y` and lists it there, alongside the files `A/b` and `A/B` hold
+/// themselves. Nothing moves. Only a file system that tells case apart holds the spellings apart.
+#[tokio::test]
+async fn rename_to_spelling_in_a_dry_run_follows_a_move_it_answered_before() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let root = dir.path();
+    for (file, content) in [("A/B/x", "x"), ("a/b/y", "y"), ("A/b/z", "z")] {
+        std::fs::create_dir_all(root.join(file).parent().expect("a parent"))
+            .expect("create directory");
+        std::fs::write(root.join(file), content).expect("write file");
+    }
+    let dry_run = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        },
+    );
+    let operation = LORE_CONTEXT.scope(dry_run, os_operation(root)).await;
+
+    for (from, to) in [("a", "A"), ("A/b", "A/B")] {
+        operation
+            .rename_to_spelling(&relative(from), &relative(to))
+            .await
+            .expect("a dry run of a rename that replaces nothing");
+    }
+
+    for moved in ["A/B/x", "A/B/y", "A/B/z"] {
+        let info = operation.file_info(&relative(moved)).await.expect("stat");
+        assert!(info.is_file(), "{moved} reads as moved");
+    }
+    let mut listing = operation
+        .read_directory(&relative("A/B"))
+        .await
+        .expect("list the merged directory");
+    let mut listed = Vec::new();
+    while let Some(entry) = listing.next().await {
+        listed.push(entry.expect("entry").name);
+    }
+    listed.sort();
+    assert_eq!(listed, ["x", "y", "z"]);
+    for held in ["A/B/x", "a/b/y", "A/b/z"] {
+        assert!(root.join(held).exists(), "{held} stays where it was");
+    }
+    assert!(!root.join("A/B/y").exists(), "A/B/y was not created");
+}
+
+/// A dry run's rename of a directory into another spelling it answers for without moving it lists
+/// the directory with the files it would have moved there, and passes over each symbolic link it
+/// would have moved, as a listing passes over one on disk: a link to a directory, to a file, and
+/// one that names nothing. Only a file system that tells case apart holds the spellings apart.
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_to_spelling_in_a_dry_run_lists_no_symbolic_link_it_answered_for() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let root = dir.path();
+    let outside = temp_dir();
+    std::fs::create_dir(outside.path().join("dir")).expect("create the outside directory");
+    std::fs::write(outside.path().join("dir/inside"), b"inside").expect("write file");
+    std::fs::write(outside.path().join("file"), b"file").expect("write file");
+    std::fs::create_dir_all(root.join("A")).expect("create directory");
+    std::fs::create_dir_all(root.join("a")).expect("create directory");
+    std::fs::write(root.join("A/x"), b"x").expect("write file");
+    std::fs::write(root.join("a/y"), b"y").expect("write file");
+    for (link, target) in [
+        ("a/to_dir", outside.path().join("dir")),
+        ("a/to_file", outside.path().join("file")),
+        ("a/dangling", outside.path().join("nothing")),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).expect("create the link");
+    }
+    let dry_run = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        },
+    );
+    let operation = LORE_CONTEXT.scope(dry_run, os_operation(root)).await;
+
+    operation
+        .rename_to_spelling(&relative("a"), &relative("A"))
+        .await
+        .expect("a dry run of a rename that replaces nothing");
+
+    let mut listing = operation
+        .read_directory(&relative("A"))
+        .await
+        .expect("list the merged directory");
+    let mut listed = Vec::new();
+    while let Some(entry) = listing.next().await {
+        listed.push(entry.expect("entry").name);
+    }
+    listed.sort();
+    assert_eq!(listed, ["x", "y"]);
+}
+
+/// A rename into a directory the file system lacks is refused for a directory as for a file: the
+/// source keeps what it holds, and nothing is created at the destination.
+#[tokio::test]
+async fn rename_refuses_a_destination_whose_directory_is_missing() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.path().join("from")).expect("create source");
+    std::fs::write(dir.path().join("from").join("child"), b"kept").expect("write child");
+    std::fs::write(dir.path().join("file"), b"kept").expect("write file");
+    let operation = os_operation(dir.path()).await;
+
+    for source in ["from", "file"] {
+        operation
+            .rename(&relative(source), &relative(&format!("missing/{source}")))
+            .await
+            .expect_err("the destination's directory is missing");
+    }
+
+    assert!(!dir.path().join("missing").exists());
+    assert_eq!(
+        Some(b"kept".to_vec()),
+        std::fs::read(dir.path().join("from").join("child")).ok()
+    );
+    assert_eq!(
+        Some(b"kept".to_vec()),
+        std::fs::read(dir.path().join("file")).ok()
+    );
+}
+
 /// A file and a directory are not two spellings of one thing, so there is no move that leaves
 /// one of them.
 #[tokio::test]
@@ -535,4 +1352,495 @@ async fn rename_refuses_a_destination_of_another_kind() {
         dir.path().join("to").is_dir(),
         "the destination must survive"
     );
+}
+
+/// A second path to `name` in `dir` naming the same entry: the name in another case where the file
+/// system folds case, and the name through `.` where it does not.
+fn same_entry(dir: &Path, name: &str) -> PathBuf {
+    if case_insensitive(dir) {
+        dir.join(name.to_uppercase())
+    } else {
+        dir.join(".").join(name)
+    }
+}
+
+/// Two paths name one entry only where they lead to the same file, symbolic links followed: a
+/// link to it does, another spelling does where the file system folds case, and another file and a
+/// path naming nothing never do. A first path naming nothing, one through a file included, is
+/// answered as naming nothing.
+#[tokio::test]
+async fn names_one_entry_only_for_paths_to_the_same_file() {
+    let dir = temp_dir();
+    std::fs::write(dir.path().join("file"), b"").expect("write the file");
+    std::fs::write(dir.path().join("other"), b"").expect("write the other file");
+    let folds_case = case_insensitive(dir.path());
+    #[cfg(target_family = "unix")]
+    let linked = std::os::unix::fs::symlink("file", dir.path().join("link")).is_ok();
+    #[cfg(target_family = "windows")]
+    let linked = std::os::windows::fs::symlink_file("file", dir.path().join("link")).is_ok();
+    let operation = os_operation(dir.path()).await;
+
+    let mut cases = vec![
+        ("file", "file", Some(true)),
+        ("file", "FILE", Some(folds_case)),
+        ("file", "other", Some(false)),
+        ("file", "missing", Some(false)),
+        ("file", "other/child", Some(false)),
+        ("missing", "file", None),
+        ("other/child", "file", None),
+    ];
+    if linked {
+        cases.push(("file", "link", Some(true)));
+    }
+    for (from, to, one) in cases {
+        assert_eq!(
+            operation
+                .names_one_entry(&relative(from), &relative(to))
+                .await
+                .expect("an answer"),
+            one,
+            "{from} and {to}"
+        );
+    }
+}
+
+/// A rename holds no unification, which it boxes only where the rename is refused: its future is
+/// smaller than the unification's, which would otherwise make every rename as large.
+#[test]
+fn a_rename_holds_no_unification() {
+    let (from, to) = (Path::new("from"), Path::new("to"));
+    let rename = rename_unifying(from, to, HeldFiles::Kept);
+    let unification =
+        unify_refused_rename(from, to, std::io::ErrorKind::Other.into(), HeldFiles::Kept);
+    assert!(
+        size_of_val(&rename) < size_of_val(&unification),
+        "the rename holds {} bytes, the unification {}",
+        size_of_val(&rename),
+        size_of_val(&unification)
+    );
+}
+
+/// A refused rename of a file to a path naming its own entry, as a case-only rename does on a file
+/// system that folds case, removes nothing: the refusal is answered and the file keeps what it
+/// holds.
+#[tokio::test]
+async fn a_refused_rename_of_a_file_to_its_own_entry_keeps_it() {
+    let dir = temp_dir();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"kept").expect("write the file");
+
+    let refused = unify_refused_rename(
+        &file,
+        &same_entry(dir.path(), "file"),
+        std::io::ErrorKind::PermissionDenied.into(),
+        HeldFiles::Kept,
+    )
+    .await
+    .expect_err("an entry is not unified with itself");
+
+    assert_eq!(std::io::ErrorKind::PermissionDenied, refused.kind());
+    assert_eq!(Some(b"kept".to_vec()), std::fs::read(&file).ok());
+}
+
+/// A refused rename of a directory to a path naming its own entry does not enter it as its own
+/// destination: the refusal is answered and the directory keeps its children.
+#[tokio::test]
+async fn a_refused_rename_of_a_directory_to_its_own_entry_keeps_it() {
+    let dir = temp_dir();
+    let directory = dir.path().join("directory");
+    std::fs::create_dir(&directory).expect("create the directory");
+    std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
+
+    let refused = unify_refused_rename(
+        &directory,
+        &same_entry(dir.path(), "directory"),
+        std::io::ErrorKind::PermissionDenied.into(),
+        HeldFiles::Kept,
+    )
+    .await
+    .expect_err("an entry is not unified with itself");
+
+    assert_eq!(std::io::ErrorKind::PermissionDenied, refused.kind());
+    assert_eq!(
+        Some(b"kept".to_vec()),
+        std::fs::read(directory.join("entry")).ok()
+    );
+}
+
+/// The content each fragment of a list [`stored_node`] stores holds, in bytes.
+const LEAF_LEN: usize = 16 * 1024;
+
+/// A file node holding `content`, stored as one fragment or, where `listed` asks for it, as a
+/// list of fragments, and carrying the executable bit where `executable` asks for it.
+///
+/// The two shapes reach the file differently: one fragment is written whole and its write
+/// captures the file's metadata, and a list streams into the file and captures none.
+async fn stored_node(
+    repository: &Arc<RepositoryContext>,
+    content: &[u8],
+    listed: bool,
+    executable: bool,
+) -> Node {
+    let mut node = if listed {
+        stored_as_list(repository, content, LEAF_LEN).await
+    } else {
+        let mut node = file_node(content);
+        node.address = store_fragment(
+            repository,
+            content,
+            FragmentFlags::empty(),
+            content.len() as u64,
+        )
+        .await;
+        node
+    };
+    if executable {
+        node.mode = NodeFileMode::Executable.bits();
+    }
+    node
+}
+
+/// A written node answers what a stat of the file it left reads, whichever shape the content
+/// is stored in, and on Unix the file carries the executable bit the node does.
+#[tokio::test]
+async fn a_written_node_answers_what_the_file_holds() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            let repository = working_tree_repository(dir.path()).await;
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("beginning an operation over the working tree");
+            let content: Vec<u8> = (0..40 * 1024).map(|index| (index % 251) as u8).collect();
+
+            for (name, listed, executable) in [
+                ("whole", false, false),
+                ("whole.sh", false, true),
+                ("listed", true, false),
+                ("listed.sh", true, true),
+            ] {
+                let node = stored_node(&repository, &content, listed, executable).await;
+                let info = operation
+                    .write_node(repository.clone(), &node, &relative(name))
+                    .await
+                    .expect("writing the node");
+
+                let path = dir.path().join(name);
+                assert_eq!(
+                    content,
+                    std::fs::read(&path).expect("read the file"),
+                    "{name} holds the node's content"
+                );
+                assert_eq!(
+                    FileInfo::from_metadata(&std::fs::metadata(&path).expect("stat the file")),
+                    info,
+                    "{name} answers what a stat reads"
+                );
+                if cfg!(unix) {
+                    assert_eq!(
+                        Some(executable),
+                        info.executable(),
+                        "{name} carries the node's executable bit"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
+/// A node written below directories that are not there creates them, one level or several
+/// deep, whichever shape the content is stored in, and a node written into a directory that is
+/// there lands beside what it holds.
+#[tokio::test]
+async fn a_node_written_below_missing_directories_creates_them() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            let repository = working_tree_repository(dir.path()).await;
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("beginning an operation over the working tree");
+            let content: Vec<u8> = (0..40 * 1024).map(|index| (index % 251) as u8).collect();
+
+            for (name, listed) in [
+                ("whole/file", false),
+                ("listed/file", true),
+                ("whole/deeper/below/file", false),
+                ("listed/deeper/below/file", true),
+                ("whole/beside", false),
+                ("listed/beside", true),
+            ] {
+                let node = stored_node(&repository, &content, listed, false).await;
+                let info = operation
+                    .write_node(repository.clone(), &node, &relative(name))
+                    .await
+                    .unwrap_or_else(|err| panic!("writing {name}: {err}"));
+
+                let path = dir.path().join(name);
+                assert_eq!(
+                    content,
+                    std::fs::read(&path).expect("read the file"),
+                    "{name} holds the node's content"
+                );
+                assert_eq!(
+                    FileInfo::from_metadata(&std::fs::metadata(&path).expect("stat the file")),
+                    info,
+                    "{name} answers what a stat reads"
+                );
+            }
+            for directory in ["whole", "listed"] {
+                let mut names: Vec<_> = std::fs::read_dir(dir.path().join(directory))
+                    .expect("list the directory")
+                    .map(|entry| entry.expect("an entry").file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(
+                    names,
+                    ["beside", "deeper", "file"],
+                    "{directory} holds what was written and nothing else"
+                );
+            }
+        })
+        .await;
+}
+
+/// A node written where a file stands in for the directory above it fails at once, and leaves
+/// that file as it was.
+#[tokio::test]
+async fn a_node_written_below_a_file_fails() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            let repository = working_tree_repository(dir.path()).await;
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("beginning an operation over the working tree");
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"kept").expect("write the blocking file");
+            let content: Vec<u8> = (0..40 * 1024).map(|index| (index % 251) as u8).collect();
+
+            for listed in [false, true] {
+                let node = stored_node(&repository, &content, listed, false).await;
+                let path = relative("blocker/file");
+                let write = operation.write_node(repository.clone(), &node, &path);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+                    .await
+                    .expect("the write fails without waiting out the retries");
+
+                assert!(result.is_err(), "a node cannot land below a file");
+                assert_eq!(
+                    std::fs::read(&blocker).expect("read the blocking file"),
+                    b"kept",
+                    "the file is left as it was"
+                );
+            }
+        })
+        .await;
+}
+
+/// A node without the executable bit clears it from the file it overwrites, whose mode the
+/// write keeps.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_written_node_clears_an_executable_bit_it_does_not_carry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            let repository = working_tree_repository(dir.path()).await;
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("beginning an operation over the working tree");
+            let path = dir.path().join("tool");
+            std::fs::write(&path, b"#!/bin/sh\n").expect("write the file");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("set the file's mode");
+
+            let node = stored_node(&repository, b"plain content", false, false).await;
+            let info = operation
+                .write_node(repository.clone(), &node, &relative("tool"))
+                .await
+                .expect("writing the node");
+
+            let mode = std::fs::metadata(&path)
+                .expect("stat the file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o644, "the bit is cleared for everyone");
+            assert_eq!(Some(false), info.executable());
+        })
+        .await;
+}
+
+/// An operation creates, writes and removes nothing at a path that reaches anywhere but an entry
+/// below its root on some platform: one that steps up, one that opens with a Windows drive, which
+/// on this platform names a place inside the root, and one that names the root itself.
+#[tokio::test]
+async fn an_operation_touches_nothing_at_a_path_that_leaves_its_root() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let dir = temp_dir();
+            let root = dir.path().join("root");
+            std::fs::create_dir(&root).expect("create the root");
+            let operation = os_operation(&root).await;
+
+            let up = RelativePath::new().join("..").join("escape");
+            let drive = RelativePath::new().join("Q:").join("planted");
+            for (path, lands) in [(&up, dir.path().join("escape")), (&drive, root.join("Q:"))] {
+                assert!(
+                    operation
+                        .create_dir_all(path)
+                        .await
+                        .is_err_and(|err| err.is_invalid_path()),
+                    "{path} must be refused"
+                );
+                assert!(
+                    operation
+                        .write_file(path, bytes::Bytes::from_static(b"planted"))
+                        .await
+                        .is_err_and(|err| err.is_invalid_path()),
+                    "{path} must be refused"
+                );
+                assert!(!lands.exists(), "nothing lands at {}", lands.display());
+            }
+
+            let victim = dir.path().join("victim");
+            std::fs::write(&victim, b"kept").expect("write the file outside the root");
+            let kept = root.join("kept");
+            std::fs::write(&kept, b"kept").expect("write the file in the root");
+            let up = RelativePath::new().join("..").join("victim");
+            let itself = RelativePath::new().join(".");
+            assert!(
+                operation
+                    .remove(&up)
+                    .await
+                    .is_err_and(|err| err.is_invalid_path()),
+                "{up} must be refused"
+            );
+            assert!(
+                operation
+                    .remove_recursive(&itself)
+                    .await
+                    .is_err_and(|err| err.is_invalid_path()),
+                "{itself} must be refused"
+            );
+            for file in [&victim, &kept] {
+                assert_eq!(
+                    std::fs::read(file).expect("read the file"),
+                    b"kept",
+                    "{} is left as it was",
+                    file.display()
+                );
+            }
+        })
+        .await;
+}
+
+/// A batched read of whether paths hold directories answers each in order, in its own spelling:
+/// a directory holds one, and nothing, a file or a path through a file none, as the trait's
+/// default, one file-information read a path, answers too. The paths span more of the blocking
+/// tasks the read takes than run at once, which answer in order.
+#[tokio::test]
+async fn directories_held_answers_each_path_in_order_as_one_read_a_path_does() {
+    let dir = temp_dir();
+    for index in 0..650 {
+        std::fs::create_dir_all(dir.path().join(format!("d{index}/inner"))).expect("mkdir");
+    }
+    std::fs::write(dir.path().join("file"), b"data").expect("write file");
+    let mut spelled = vec![
+        "d0".to_string(),
+        "d0/inner".to_string(),
+        "gone".to_string(),
+        "file".to_string(),
+        "file/below".to_string(),
+        "D1".to_string(),
+    ];
+    spelled.extend((0..1300).map(|index| format!("d{index}")));
+    let paths: Arc<[RelativePath]> = spelled
+        .iter()
+        .map(|spelled| crate::helper::relative_path(spelled))
+        .collect();
+    let mut expected = vec![
+        true,
+        true,
+        false,
+        false,
+        false,
+        case_insensitive(dir.path()),
+    ];
+    expected.extend((0..1300).map(|index| index < 650));
+
+    let root = dir.path().to_path_buf();
+    let (batched, one_by_one) = LORE_CONTEXT
+        .scope(setup_test_execution(), async move {
+            let mut batched = Vec::new();
+            os_operation(&root)
+                .await
+                .directories_held(paths.clone(), &mut batched)
+                .await
+                .expect("the batched read");
+            let reading = crate::fs::filesystem_provider::TestFilesystemProvider::reading(&root);
+            let operation = FilesystemProvider::begin_operation(&reading)
+                .await
+                .expect("an operation of the test provider");
+            let mut one_by_one = Vec::new();
+            operation
+                .directories_held(paths, &mut one_by_one)
+                .await
+                .expect("the read a path at a time");
+            (batched, one_by_one)
+        })
+        .await;
+    assert_eq!(batched, expected);
+    assert_eq!(one_by_one, expected);
+}
+
+/// A path a stat is refused permission for holds a directory in a batched read: it may be one the
+/// user may not search, which no deletion took.
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn directories_held_takes_a_path_refused_permission_as_held() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Safety: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: no permission refuses root a stat");
+        return;
+    }
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.path().join("locked/inner")).expect("mkdir");
+    std::fs::set_permissions(
+        dir.path().join("locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("lock the directory");
+    let root = dir.path().to_path_buf();
+    let held = LORE_CONTEXT
+        .scope(setup_test_execution(), async move {
+            let mut held = Vec::new();
+            let read = os_operation(&root)
+                .await
+                .directories_held(
+                    Arc::from([crate::helper::relative_path("locked/inner")]),
+                    &mut held,
+                )
+                .await;
+            (read.map(|()| held), root)
+        })
+        .await;
+    std::fs::set_permissions(
+        dir.path().join("locked"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("unlock the directory");
+    assert_eq!(held.0.expect("the batched read"), [true]);
 }

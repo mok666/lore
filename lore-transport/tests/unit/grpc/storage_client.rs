@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -12,11 +12,13 @@ use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
+use lore_base::types::KeyType;
 use lore_base::types::Partition;
 use lore_proto::lore::model::v1 as model_v1;
 use lore_proto::lore::storage::v1 as storage_v1;
 use lore_proto::lore::storage::v1::storage_service_server::StorageService as StorageServiceV1;
 use lore_proto::lore::storage::v1::storage_service_server::StorageServiceServer;
+use lore_transport::auth::AuthEndpoint;
 use lore_transport::error::ProtocolError;
 use lore_transport::grpc::storage_client::*;
 use tokio_stream::Stream;
@@ -25,14 +27,16 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::Streaming;
+use tonic::service::Routes;
 
 const TEST_PAYLOAD: &[u8] = b"rotation test payload";
 
-/// How the first `Get` stream a test server accepts is killed.
+/// How a test server fails: the first `Get` stream it accepts, or every unary request.
 ///
-/// Both leave requests unanswered with no per-request attribution, but they reach the
-/// client through different code: a clean end is `Streaming` reporting exhaustion, a status
-/// is the terminal `Err` arm. Real connection failures take the latter shape.
+/// [`CleanEnd`](Self::CleanEnd) and [`TerminalStatus`](Self::TerminalStatus) both leave requests
+/// unanswered with no per-request attribution, but they reach the client through different code: a
+/// clean end is `Streaming` reporting exhaustion, a status is the terminal `Err` arm. Real
+/// connection failures take the latter shape.
 #[derive(Clone, Copy)]
 enum KillMode {
     /// End the response body with nothing on it.
@@ -45,16 +49,34 @@ enum KillMode {
     RefuseFirstOpen,
     /// Answer with a populated fragment and payload *and* a failure status.
     ErrorBesidePayload,
+    /// Answer every unary request with this code.
+    RefuseUnary(tonic::Code),
 }
 
-/// Kills the first `Get` stream it accepts, then serves every later stream normally.
+/// Kills the first `Get` stream it accepts, then serves every later stream normally. Records the
+/// target context of each copy it reads, and answers a copy after [`COPY_DELAY`].
 struct StreamKillingServer {
     accepted: Arc<AtomicUsize>,
     requests_read: Arc<AtomicUsize>,
     kill_mode: KillMode,
+    copied: Arc<Mutex<Vec<Bytes>>>,
 }
 
+/// How long the test server holds a copy before answering it, long enough for a concurrent
+/// copy to be requested while the first is on the wire.
+const COPY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+impl StreamKillingServer {
+    /// The answer to a unary request: the code of [`KillMode::RefuseUnary`], else `Unimplemented`.
+    fn unary_answer(&self) -> Status {
+        match self.kill_mode {
+            KillMode::RefuseUnary(code) => Status::new(code, "refused by the test server"),
+            _ => Status::unimplemented("not used by this test"),
+        }
+    }
+}
 
 #[tonic::async_trait]
 impl StorageServiceV1 for StreamKillingServer {
@@ -175,44 +197,57 @@ impl StorageServiceV1 for StreamKillingServer {
 
     async fn copy(
         &self,
-        _request: Request<Streaming<storage_v1::CopyRequest>>,
+        request: Request<Streaming<storage_v1::CopyRequest>>,
     ) -> Result<Response<Self::CopyStream>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        let copied = self.copied.clone();
+        let mut requests = request.into_inner();
+        let stream = async_stream::stream! {
+            while let Some(Ok(req)) = requests.next().await {
+                copied.lock().unwrap().push(req.target_context.clone());
+                tokio::time::sleep(COPY_DELAY).await;
+                yield Ok(storage_v1::CopyResponse {
+                    source_repository_id: req.source_repository_id,
+                    source_address: req.source_address,
+                    status: None,
+                });
+            }
+        };
+        Ok(Response::new(Box::pin(stream) as Self::CopyStream))
     }
 
     async fn query(
         &self,
         _request: Request<storage_v1::QueryRequest>,
     ) -> Result<Response<storage_v1::QueryResponse>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Err(self.unary_answer())
     }
 
     async fn verify(
         &self,
         _request: Request<storage_v1::VerifyRequest>,
     ) -> Result<Response<storage_v1::VerifyResponse>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Err(self.unary_answer())
     }
 
     async fn mutable_load(
         &self,
         _request: Request<storage_v1::MutableLoadRequest>,
     ) -> Result<Response<storage_v1::MutableLoadResponse>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Err(self.unary_answer())
     }
 
     async fn mutable_store(
         &self,
         _request: Request<storage_v1::MutableStoreRequest>,
     ) -> Result<Response<storage_v1::MutableStoreResponse>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Err(self.unary_answer())
     }
 
     async fn mutable_compare_and_swap(
         &self,
         _request: Request<storage_v1::MutableCompareAndSwapRequest>,
     ) -> Result<Response<storage_v1::MutableCompareAndSwapResponse>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Err(self.unary_answer())
     }
 }
 
@@ -229,8 +264,15 @@ fn test_context() -> GrpcSessionContext {
 async fn start_test_service(
     kill_mode: KillMode,
 ) -> (StorageService, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let (connection, accepted, requests_read) = start_test_connection(kill_mode).await;
+    let (connection, accepted, requests_read, _) = start_test_connection(kill_mode).await;
     (StorageService::new(connection), accepted, requests_read)
+}
+
+/// Stand up a `StorageService` over the test server, and hand back the target contexts of the
+/// copies the server reads.
+async fn start_copy_service() -> (StorageService, Arc<Mutex<Vec<Bytes>>>) {
+    let (connection, _, _, copied) = start_test_connection(KillMode::CleanEnd).await;
+    (StorageService::new(connection), copied)
 }
 
 /// The same server and a connection over it, for tests that drive the connection directly
@@ -241,41 +283,25 @@ async fn start_test_connection(
     Arc<lore_transport::grpc::GRPCConnection>,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
+    Arc<Mutex<Vec<Bytes>>>,
 ) {
     let accepted = Arc::new(AtomicUsize::new(0));
     let requests_read = Arc::new(AtomicUsize::new(0));
+    let copied = Arc::new(Mutex::new(vec![]));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
     let server = StreamKillingServer {
         accepted: accepted.clone(),
         requests_read: requests_read.clone(),
         kill_mode,
+        copied: copied.clone(),
     };
-
-    #[allow(clippy::disallowed_methods)] // Test-local server task.
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(StorageServiceServer::new(server))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-
-    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect to test server");
-    let channel = tower::ServiceBuilder::new()
-        .layer(lore_transport::grpc::RequestLoggerLayer {})
-        .service(channel);
+    let (addr, channel) = super::serve_logged(Routes::new(StorageServiceServer::new(server))).await;
 
     let connection = Arc::new(lore_transport::grpc::GRPCConnection::for_test(
         format!("http://{addr}").parse().expect("test url"),
         channel,
     ));
-    (connection, accepted, requests_read)
+    (connection, accepted, requests_read, copied)
 }
 
 /// Drive one `get` against a server that kills its first stream, and report how many
@@ -403,7 +429,7 @@ async fn concurrent_requests_for_one_address_coalesce() {
 /// rebuilt would leave it N higher.
 #[tokio::test]
 async fn concurrent_reconnects_rebuild_the_channel_once() {
-    let (connection, _, _) = start_test_connection(KillMode::CleanEnd).await;
+    let (connection, _, _, _) = start_test_connection(KillMode::CleanEnd).await;
     let epoch_before = connection.reconnect.load(Ordering::Relaxed);
 
     let results = futures::future::join_all((0..8).map(|_| {
@@ -445,6 +471,60 @@ async fn a_failure_status_wins_over_a_populated_payload() {
         err.is_not_found(),
         "the server's code must survive, got {err:?}",
     );
+}
+
+/// A unary storage request the server answers with `Unauthenticated` or `PermissionDenied` fails
+/// with that refusal of the credentials.
+#[tokio::test]
+async fn a_refused_unary_request_fails_with_the_refusal() {
+    let ctx = test_context();
+    let key = Hash::from([0x88u8; 32]);
+    let address = Address::zero_context_hash(key);
+    type Refused = fn(&ProtocolError) -> bool;
+    let cases: [(tonic::Code, Refused); 2] = [
+        (
+            tonic::Code::Unauthenticated,
+            ProtocolError::is_not_authenticated,
+        ),
+        (
+            tonic::Code::PermissionDenied,
+            ProtocolError::is_not_authorized,
+        ),
+    ];
+    for (code, refused) in cases {
+        let (service, _, _) = start_test_service(KillMode::RefuseUnary(code)).await;
+        let failures = [
+            ("query", service.query(&ctx, &[address]).await.err()),
+            ("verify", service.verify(&ctx, &address, false).await.err()),
+            (
+                "mutable_load",
+                service
+                    .mutable_load(&ctx, &key, KeyType::Resolve)
+                    .await
+                    .err(),
+            ),
+            (
+                "mutable_store",
+                service
+                    .mutable_store(&ctx, key, key, KeyType::Resolve)
+                    .await
+                    .err(),
+            ),
+            (
+                "mutable_compare_and_swap",
+                service
+                    .mutable_compare_and_swap(&ctx, key, key, key, KeyType::Resolve)
+                    .await
+                    .err(),
+            ),
+        ];
+        for (request, failure) in failures {
+            assert!(
+                failure.as_ref().is_some_and(refused),
+                "{request} answered {code:?} failed with {failure:?}",
+            );
+        }
+    }
 }
 
 /// A refused open must not poison the cache for later requests.
@@ -489,13 +569,13 @@ async fn a_refused_open_does_not_poison_the_cached_stream() {
 async fn a_storage_operation_recovers_across_a_reconnect() {
     use lore_transport::traits::Storage;
 
-    let (connection, accepted, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
+    let (connection, accepted, _, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
     let epoch_before = connection.reconnect.load(Ordering::SeqCst);
 
     let storage = lore_transport::grpc::GRPCStorage {
         connection: connection.clone(),
         client: StorageService::new(connection.clone()),
-        auth_url: String::new(),
+        auth_endpoint: AuthEndpoint::none(),
         identity: String::new(),
         credentials: Arc::new(lore_transport::connection::SuppliedCredentials::default()),
         session_counter: std::sync::atomic::AtomicU32::new(1),
@@ -569,4 +649,51 @@ async fn get_gives_up_once_the_stream_will_not_open() {
         opens, 1,
         "a refused open must hand off immediately, not reissue",
     );
+}
+
+/// Concurrent copies of one source to two target contexts each reach the server. A copy response
+/// names only the source, so the second waits for the first to be answered rather than riding
+/// on its round trip and reporting a copy the server never made.
+#[tokio::test]
+async fn copies_of_one_source_to_two_targets_each_reach_the_server() {
+    let (service, copied) = start_copy_service().await;
+    let ctx = test_context();
+    let source = Address::zero_context_hash(Hash::from([0x55u8; 32]));
+    let first = Context::from([0x01u8; 16]);
+    let second = Context::from([0x02u8; 16]);
+
+    let (first_copy, second_copy) = tokio::join!(
+        service.copy(0, &ctx, ctx.partition, source, first),
+        service.copy(0, &ctx, ctx.partition, source, second)
+    );
+
+    first_copy.expect("first copy");
+    second_copy.expect("second copy");
+    let mut copied = copied.lock().unwrap().clone();
+    copied.sort();
+    assert_eq!(
+        copied,
+        vec![
+            Bytes::copy_from_slice(first.as_ref()),
+            Bytes::copy_from_slice(second.as_ref())
+        ]
+    );
+}
+
+/// Concurrent copies to one target ride a single round trip.
+#[tokio::test]
+async fn copies_to_one_target_coalesce() {
+    let (service, copied) = start_copy_service().await;
+    let ctx = test_context();
+    let source = Address::zero_context_hash(Hash::from([0x56u8; 32]));
+    let target = Context::from([0x03u8; 16]);
+
+    let (first_copy, second_copy) = tokio::join!(
+        service.copy(0, &ctx, ctx.partition, source, target),
+        service.copy(0, &ctx, ctx.partition, source, target)
+    );
+
+    first_copy.expect("first copy");
+    second_copy.expect("second copy");
+    assert_eq!(copied.lock().unwrap().len(), 1);
 }

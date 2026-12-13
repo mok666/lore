@@ -12,16 +12,12 @@ use lore_base::error::InvalidArguments;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeMetadataClearCompleteEventData;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreString;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -32,7 +28,16 @@ use crate::revision_tree::handle::RevisionTreeInternal;
 
 /// One metadata key to remove.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, ValidateText)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreRevisionTreeMetadataClearEntry {
     /// Caller-chosen id echoed back as `entry_id` on this entry's `METADATA_CLEAR_COMPLETE`
     pub entry_id: u64,
@@ -42,7 +47,16 @@ pub struct LoreRevisionTreeMetadataClearEntry {
 
 /// Arguments for `lore_revision_tree_metadata_clear`.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_clear_impl)]
 pub struct LoreRevisionTreeMetadataClearArgs {
     /// Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
@@ -68,19 +82,6 @@ impl MetadataClearError {
     }
 }
 
-impl EventError for MetadataClearError {
-    fn translated(&self) -> LoreError {
-        match self {
-            MetadataClearError::InvalidArguments(_) => LoreError::InvalidArguments,
-            MetadataClearError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 fn emit_clear_complete(entry_id: u64, removed: bool, error_code: LoreErrorCode) {
     LoreEvent::RevisionTreeMetadataClearComplete(LoreRevisionTreeMetadataClearCompleteEventData {
         entry_id,
@@ -97,15 +98,6 @@ fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
         error_code,
     })
     .send();
-}
-
-/// The code the batch terminal reports for a finished call.
-fn batch_error_code(result: &Result<(), MetadataClearError>) -> LoreErrorCode {
-    match result {
-        Ok(()) => LoreErrorCode::None,
-        Err(MetadataClearError::InvalidArguments(_)) => LoreErrorCode::InvalidArguments,
-        Err(MetadataClearError::Internal(_)) => LoreErrorCode::Internal,
-    }
 }
 
 /// Reject the whole batch as a bad argument, attributing it to `entry_id`.
@@ -198,12 +190,12 @@ fn apply_entries(
 /// The handle is claimed even though this edits no tree: that pending buffer is
 /// what a commit clones and then empties, so a clear landing inside a commit would
 /// apply to metadata the commit has already taken.
-pub async fn metadata_clear(
+pub fn metadata_clear(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_clear_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_clear_impl)
 }
 
 /// Validate and apply one batch. Split out of the dispatcher closure so the
@@ -242,7 +234,7 @@ async fn metadata_clear_impl(
             let batch_id = args.batch_id;
             let _access = internal.access_shared().await;
             let result = metadata_clear_batch(&internal, &args);
-            emit_batch_complete(batch_id, batch_error_code(&result));
+            emit_batch_complete(batch_id, LoreErrorCode::of(&result));
             result
         },
     )

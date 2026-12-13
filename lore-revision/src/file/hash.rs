@@ -4,17 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::errors::InvalidArguments;
 use crate::event;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Hash;
 use crate::repository::RepositoryContext;
@@ -25,19 +22,11 @@ pub enum HashError {
     InvalidArguments,
 }
 
-impl EventError for HashError {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for the event reporting the hash of a single file.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileHashEventData {
     /// Path of the file.
@@ -70,20 +59,24 @@ pub async fn hash(
                     .await
                     .forward_any::<HashError>("reading file information")?,
             )?;
-            let hash = immutable::hash_file(repository.clone(), &operation.content_source(tracked))
+            let source = operation
+                .content_source(tracked)
+                .await
+                .forward_any::<HashError>("naming the content of the file")?;
+            let hash = immutable::hash_file(repository.clone(), &source)
                 .await
                 .forward_any::<HashError>("hashing file")?;
             Ok((size, hash))
         })
         .await?
     } else {
-        let metadata = lore_io::IoDriver::global()
-            .metadata(path.as_ref())
+        let stat = lore_io::IoDriver::global()
+            .stat(path.as_ref())
             .await
             .map_err(|err| InvalidArguments {
                 reason: format!("path does not exist or is not accessible: {err}"),
             })?;
-        let size = hashed_file_size(FileInfo::from_metadata(&metadata))?;
+        let size = hashed_file_size(FileInfo::from_stat(&stat))?;
         let hash = immutable::hash_file(
             repository.clone(),
             &lore_storage::ContentSource::file(path.as_ref()),

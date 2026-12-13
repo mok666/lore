@@ -1,23 +1,30 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
+import ctypes
 import functools
 import http.client
 import json
 import logging
 import os
 import random
+import re
 import signal
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 
 import pytest
-
 from cleanup_util import remove_tree, remove_tree_contents
 from error_types import ServerException
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +47,8 @@ def lore_local_server(server_root, server_env, executable_path):
 
 
 def _kill_shared_xdist_server(basetemp: Path) -> None:
-    """Kill the server gw0 launched for every worker to share, if it is running."""
+    """Kill the server one worker launched for every worker to share, if it is
+    running."""
     info_path = basetemp / "lore_server_info.json"
     if not info_path.exists():
         return
@@ -57,13 +65,25 @@ def _kill_shared_xdist_server(basetemp: Path) -> None:
 class _SessionCleanup:
     """Pytest plugin that stops the shared Lore server and removes the session's
     test data once every test has finished.  Registered via pytest_configure so
-    the hook is guaranteed to run on the xdist controller.
+    the hook is guaranteed to run on the xdist controller, which also stops the
+    server in a cleanup of its configuration: a session-finish hook that raises,
+    as xdist's does on reaching a worker that is gone, skips the hooks after it,
+    and cleanups run regardless.
 
     The sweep lives here rather than in a session fixture because the controller
     is the only process that runs after all workers are done. A worker finishing
-    its own tests says nothing about the others, and gw0's basetemp holds the
-    store of the server every worker is still talking to.
+    its own tests says nothing about the others, and the launching worker's
+    basetemp holds the store of the server every worker is still talking to.
     """
+
+    @staticmethod
+    def pytest_sessionstart(session):
+        if hasattr(session.config, "workerinput"):
+            return
+        factory = session.config._tmp_path_factory
+        session.config.add_cleanup(
+            lambda: _kill_shared_xdist_server(factory.getbasetemp())
+        )
 
     @staticmethod
     @pytest.hookimpl(trylast=True)
@@ -115,32 +135,23 @@ _handed_out_ports: set[int] = set()
 # hands the port back immediately before the launch.
 _reserved_ports: dict[int, tuple[socket.socket, socket.socket]] = {}
 
-# Ephemeral draws come first: they are the OS's own opinion of what is free.
-# They are drawn in batches because holding several sockets at once forces the
-# OS to return distinct numbers, whereas one-at-a-time draws tend to return the
-# same handful of ports repeatedly — the case where a single excluded block can
-# swallow every attempt.
-_EPHEMERAL_ATTEMPTS = 128
-_EPHEMERAL_BATCH = 16
-
-# Scanned only when every ephemeral draw failed. Above the registered-port
-# range and below the usual ephemeral ranges, so the scan neither fights the OS
-# for ephemeral ports nor collides with well-known services.
+# The ports `allocate_free_port` hands out: below the default ephemeral range of
+# Linux (from 32768) and of macOS and Windows (from 49152), so the scan skips
+# none of them as ephemeral by default, and above the ports common services
+# listen on.
 _SCAN_RANGE_START = 20000
 _SCAN_RANGE_END = 32000
-_SCAN_ATTEMPTS = 512
 
 
 @functools.cache
 def _excluded_port_ranges() -> tuple[tuple[int, int], ...]:
     """Port ranges the OS refuses to bind, best effort (Windows only).
 
-    Hyper-V, WSL and Docker reserve blocks of the ephemeral range through
-    winnat; binding inside one fails with WSAEACCES (WinError 10013) even
-    though nothing is listening, and the blocks are large enough to swallow a
-    long run of consecutive ephemeral draws. netsh reports them, which lets us
-    skip whole blocks instead of probing every port in them. Any failure to
-    query or parse just means we probe the hard way.
+    Hyper-V, WSL and Docker reserve blocks of ports through winnat; binding
+    inside one fails with WSAEACCES (WinError 10013) even though nothing is
+    listening. netsh reports them, which lets the scan skip whole blocks
+    instead of probing every port in them. If netsh fails or its output does
+    not parse, the scan probes every port.
     """
     if sys.platform != "win32":
         return ()
@@ -177,8 +188,57 @@ def _excluded_port_ranges() -> tuple[tuple[int, int], ...]:
     return tuple(ranges)
 
 
+@functools.cache
+def _ephemeral_port_ranges() -> tuple[tuple[int, int], ...]:
+    """Port ranges the OS assigns a port from on its own, to a bind to port 0 or
+    an outgoing connection, best effort.
+
+    Read from /proc on Linux, from sysctl on macOS and from netsh on Windows. If
+    the read fails, there are none, and the scan relies on the default ranges
+    lying above it.
+    """
+    try:
+        if sys.platform == "linux":
+            shown = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text()
+        elif sys.platform == "darwin":
+            shown = subprocess.run(
+                ["sysctl", "-n"]
+                + [
+                    f"net.inet.ip.portrange.{key}"
+                    for key in ("first", "last", "hifirst", "hilast")
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            ).stdout
+        elif sys.platform == "win32":
+            ranges = []
+            for protocol in ("tcp", "udp"):
+                shown = subprocess.run(
+                    ["netsh", "interface", "ipv4", "show", "dynamicport", protocol],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                ).stdout
+                start, count = (int(n) for n in re.findall(r":\s*(\d+)", shown))
+                ranges.append((start, start + count - 1))
+            return tuple(ranges)
+        else:
+            return ()
+        bounds = [int(n) for n in shown.split()]
+        return tuple(zip(bounds[::2], bounds[1::2], strict=True))
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        logger.warning("Could not read the ephemeral port ranges: %s", e)
+        return ()
+
+
 def _is_excluded_port(port: int) -> bool:
-    return any(start <= port <= end for start, end in _excluded_port_ranges())
+    """Whether the scan skips `port`: the OS refuses to bind it, or may assign it
+    on its own."""
+    ranges = (*_excluded_port_ranges(), *_ephemeral_port_ranges())
+    return any(start <= port <= end for start, end in ranges)
 
 
 def _reserve_port(
@@ -222,98 +282,93 @@ def _set_exclusive_addr(*socks: socket.socket) -> None:
             pass
 
 
-def _draw_ephemeral_ports(host: str, count: int) -> list[int]:
-    """Ask the OS for up to `count` distinct ephemeral port numbers.
+@functools.cache
+def _port_lock_fd() -> int:
+    """The descriptor of this user's port lock file, open for the life of the
+    process.
 
-    Every socket is held open until all draws are done, so the OS cannot return
-    the same number twice within one batch.
+    Each harness process locks the byte at a port's offset in the file before
+    it probes the port. The OS releases a process's locks when it exits,
+    however it exits. On POSIX, closing any descriptor of the file also
+    releases them, so the process opens the file once. The file is never
+    removed: a run that recreated it would not see the locks of a run still
+    holding the old one.
+
+    On POSIX the file is in /tmp, named for the user's ID: a process can lock
+    only a file it can open for writing, and /tmp holds it whatever the
+    process's temporary directory is. On Windows it is in the user's temporary
+    directory.
     """
-    socks: list[socket.socket] = []
-    ports: list[int] = []
+    if sys.platform == "win32":
+        path = Path(tempfile.gettempdir()) / "lore-smoke-ports.lock"
+    else:
+        path = Path("/tmp") / f"lore-smoke-ports-{os.getuid()}.lock"
+    return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+
+def _lock_port(port: int) -> bool:
+    """Take this process's lock on `port`, held until the process exits; False
+    if the port is locked already: by another process, or on Windows by this
+    one. The locked byte lies past the end of the empty lock file, which both
+    `fcntl.lockf` and `msvcrt.locking` allow."""
+    fd = _port_lock_fd()
     try:
-        for _ in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.bind((host, 0))
-            except OSError:
-                # Ephemeral range exhausted — work with what we have.
-                sock.close()
-                break
-            socks.append(sock)
-            ports.append(sock.getsockname()[1])
-    finally:
-        for sock in socks:
-            sock.close()
-    return ports
+        if sys.platform == "win32":
+            os.lseek(fd, port, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
 
 
 def allocate_free_port(host: str = "127.0.0.1") -> int:
     """Reserve a loopback port free for both TCP and UDP.
 
-    Tried in order, widening only as needed:
-
-    1. Ephemeral draws from the OS, in batches of distinct numbers.
-    2. A scan of a fixed range well clear of the ephemeral range, from a
-       randomized offset so concurrent workers don't converge on one port.
-
-    Ports known to be OS-excluded, and ports this process already handed out,
-    are skipped without a probe.
+    The port comes from a scan of `_SCAN_RANGE_START` to `_SCAN_RANGE_END`,
+    from a randomized offset so concurrent workers don't converge on one port.
+    Ports this process already handed out, ports the OS refuses to bind or may
+    assign on its own, and ports another harness process has locked are
+    skipped without a probe.
 
     The returned port stays bound by this process until the server that will
     use it is launched, so nothing else can claim it in the meantime. Callers
     that launch through `launch_lore_server` get that release for free;
     anything launching a server itself must call `release_reserved_ports`.
+
+    Between that release and the server's bind, only a process outside the
+    harness that binds the number explicitly can take the port: the OS assigns
+    no port outside its ephemeral ranges on its own, to a bind to port 0 or to
+    an outgoing connection, and this process holds the port's lock until it
+    exits, so no other harness process of the same user probes it.
     """
     assert host == "127.0.0.1", (
         f"allocate_free_port only supports 127.0.0.1, got {host!r}"
     )
     probes = 0
     last_err: OSError | None = None
-
-    def claim(port: int) -> bool:
-        nonlocal probes, last_err
-        if port in _handed_out_ports or _is_excluded_port(port):
-            return False
+    span = _SCAN_RANGE_END - _SCAN_RANGE_START
+    start_offset = random.randrange(span)
+    for step in range(span):
+        port = _SCAN_RANGE_START + (start_offset + step) % span
+        if port in _handed_out_ports or _is_excluded_port(port) or not _lock_port(port):
+            continue
         probes += 1
         reserved = _reserve_port(host, port)
         if isinstance(reserved, OSError):
             last_err = reserved
-            return False
+            continue
         _handed_out_ports.add(port)
         _reserved_ports[port] = reserved
-        return True
-
-    remaining = _EPHEMERAL_ATTEMPTS
-    while remaining > 0:
-        batch = min(remaining, _EPHEMERAL_BATCH)
-        drawn = _draw_ephemeral_ports(host, batch)
-        for port in drawn:
-            if claim(port):
-                return port
-        if len(drawn) < batch:
-            break  # OS ran out of ephemeral ports; go straight to the scan
-        remaining -= batch
-
-    # Every ephemeral candidate failed, so the ephemeral range is likely
-    # covered by excluded blocks. Scan a fixed range instead.
-    span = _SCAN_RANGE_END - _SCAN_RANGE_START
-    start_offset = random.randrange(span)
-    for step in range(min(_SCAN_ATTEMPTS, span)):
-        port = _SCAN_RANGE_START + (start_offset + step) % span
-        if claim(port):
-            logger.warning(
-                "No ephemeral port was free for both TCP and UDP; "
-                "fell back to scanned port %d",
-                port,
-            )
-            return port
+        return port
 
     raise ServerException(
-        f"Could not find a port free for both TCP and UDP on {host} after "
-        f"{probes} probes ({_EPHEMERAL_ATTEMPTS} ephemeral draws, then a scan of "
-        f"{_SCAN_RANGE_START}-{_SCAN_RANGE_END}), skipping "
-        f"{len(_excluded_port_ranges())} OS-excluded ranges; "
-        f"last bind error: {last_err}"
+        f"Could not find a port free for both TCP and UDP on {host} in "
+        f"{_SCAN_RANGE_START}-{_SCAN_RANGE_END - 1} after {probes} probes, "
+        f"skipping {len(_excluded_port_ranges())} OS-excluded ranges, the "
+        f"ephemeral ranges {_ephemeral_port_ranges()} and the ports other "
+        f"harness processes hold; last bind error: {last_err}"
     )
 
 
@@ -347,9 +402,9 @@ def release_reserved_ports(server_env, label: str = "") -> None:
 
     Ports come from `allocate_free_port`, which keeps them bound so no other
     process can take the number while the caller writes configs. The server
-    cannot bind a port we are still holding, so the reservation has to be
-    dropped here — as late as possible, to keep the unprotected window down to
-    the gap between this call and the server's own bind.
+    cannot bind a port we are still holding, so the reservation is dropped
+    here, immediately before the launch. `allocate_free_port` describes what
+    keeps the port free from here to the server's bind.
 
     A port with no reservation was either supplied on the command line or
     already released by an earlier launch on the same ports, so it is probed
@@ -422,6 +477,10 @@ def generate_server_config(
             "LORE__SERVER__GRPC__HOST": "127.0.0.1",
             "LORE__SERVER__GRPC_INTERNAL__HOST": "127.0.0.1",
             "LORE__SERVER__HTTP__HOST": "127.0.0.1",
+            # A test server is stopped with clients and peers still connected,
+            # so its shutdown would otherwise wait out the shipped five seconds
+            # for their connections to close before it exits.
+            "LORE__SERVER__CONNECTION_CLOSE_TIMEOUT_SECONDS": "1",
             "LORE_ENV": "gha",
         }
     )
@@ -429,7 +488,86 @@ def generate_server_config(
     return server_root, server_env
 
 
-def launch_lore_server(server_root, server_env, executable_path):
+# `prctl` option naming the signal the kernel sends a process when its parent dies.
+PR_SET_PDEATHSIG = 1
+
+# Resolved here rather than in the child, which runs between fork and exec while
+# the suite's other threads may hold the locks a lookup takes.
+_prctl = ctypes.CDLL(None, use_errno=True).prctl if sys.platform == "linux" else None
+
+
+def _stop_with_parent():
+    """Has the kernel send this process SIGTERM when the thread that started it
+    exits."""
+    _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+
+
+def ends_with_launcher() -> dict:
+    """`Popen` arguments that stop the process when the one launching it ends,
+    however it ends, so that an aborted run leaves nothing behind. Linux only,
+    and empty elsewhere.
+
+    The kernel acts on the exit of the launching thread, so a process launched
+    this way must be launched from a thread that lives as long as it should.
+    """
+    return {"preexec_fn": _stop_with_parent} if _prctl else {}
+
+
+# Stops a server once the process running the session ends, given that process's
+# PID and the server's. Process file descriptors rather than PIDs, so that a PID
+# reused once either process is gone is never signalled: `pidfd_open` (434) and
+# `pidfd_send_signal` (424) by syscall number, the same on every Linux
+# architecture, since the interpreters the suite runs under can lack
+# `os.pidfd_open`.
+_SESSION_WATCHDOG = """
+import ctypes, select, signal, sys
+syscall = ctypes.CDLL(None, use_errno=True).syscall
+session, server = (syscall(434, int(pid), 0) for pid in sys.argv[1:])
+if min(session, server) >= 0 and server not in select.select([session, server], [], [])[0]:
+    syscall(424, server, signal.SIGTERM, None, 0)
+    if not select.select([server], [], [], 10)[0]:
+        syscall(424, server, signal.SIGKILL, None, 0)
+"""
+
+
+def ends_with_session(server_pid: int):
+    """Stops the server `server_pid` when the process running the session ends,
+    however it ends, for the server every xdist worker shares: it outlives the
+    worker that launched it, so `ends_with_launcher` cannot tie it to that
+    worker. A worker's parent is the process running the session. Linux only.
+    """
+    if not _prctl:
+        return
+    subprocess.Popen(
+        [sys.executable, "-c", _SESSION_WATCHDOG, str(os.getppid()), str(server_pid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def server_popen_kwargs(outlives_launcher: bool = False) -> dict:
+    """`Popen` arguments for a server: a session of its own, so that a Ctrl+C at
+    the terminal reaches only the harness, which stops the server, and unless
+    `outlives_launcher`, `ends_with_launcher`."""
+    kwargs = {} if outlives_launcher else ends_with_launcher()
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def launch_lore_server(
+    server_root, server_env, executable_path, outlives_launcher: bool = False
+):
+    """Starts a server and waits until it serves.
+
+    `outlives_launcher` keeps it running when the process launching it ends, for
+    the server every xdist worker shares: the worker that launches it can finish
+    before the others, and the run stops the server once they all have.
+    """
     server_log_path = server_root / "server.log"
     server_log_fd = server_log_path.open("w", buffering=1, encoding="utf-8")
 
@@ -442,12 +580,6 @@ def launch_lore_server(server_root, server_env, executable_path):
 
     server_binary_path: Path = Path(executable_path).expanduser().resolve(strict=False)
 
-    platform_kwargs = {}
-    if sys.platform == "win32":
-        platform_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        platform_kwargs["start_new_session"] = True
-
     release_reserved_ports(server_env, label=server_name)
 
     server_proc = subprocess.Popen(
@@ -456,7 +588,7 @@ def launch_lore_server(server_root, server_env, executable_path):
         stderr=subprocess.STDOUT,
         env=server_env,
         cwd=server_root,
-        **platform_kwargs,
+        **server_popen_kwargs(outlives_launcher),
     )
 
     quic_port = server_env["LORE__SERVER__QUIC__PORT"]
@@ -550,7 +682,7 @@ def _kill_server_by_pid_unix(
         except (ProcessLookupError, PermissionError):
             pass
 
-    sleep(5)
+    _wait_for_group_exit(pid, timeout=5)
 
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -563,6 +695,27 @@ def _kill_server_by_pid_unix(
     if log_path and log_path.exists():
         print("Server log:")
         print(log_path.read_text(encoding="utf-8", errors="ignore"))
+
+
+def _wait_for_group_exit(pid: int, timeout: float) -> None:
+    """Waits up to `timeout` seconds for the process group `pid` leads to exit.
+
+    Reaps the leader when it is this process's child, since a zombie still
+    counts as a member of its group.
+    """
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass  # not our child, or already reaped
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -628,7 +781,7 @@ def _check_port_free(host, port, label="", udp=False):
         probe.close()
 
 
-def _wait_for_health_check(host, port, retries=10, delay=1):
+def _wait_for_health_check(host, port, retries=100, delay=0.1):
     """Poll the server's /health_check endpoint until it responds 200.
 
     Raises ServerException if the server does not become healthy within the
@@ -662,7 +815,7 @@ def _wait_for_health_check(host, port, retries=10, delay=1):
     )
 
 
-def _wait_for_quic_port(host, port, retries=10, delay=0.5):
+def _wait_for_quic_port(host, port, retries=50, delay=0.1):
     """Poll until the QUIC (UDP) port is bound and listening.
 
     The HTTP health check can pass before the QUIC listener is ready,
@@ -670,7 +823,9 @@ def _wait_for_quic_port(host, port, retries=10, delay=0.5):
     """
     for attempt in range(retries):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(1)
+        # The ICMP reject for an unbound loopback port is already queued when
+        # recvfrom starts, so a short wait tells the two cases apart.
+        sock.settimeout(0.2)
         try:
             # Send a dummy datagram — if the port is not bound the OS
             # replies with ICMP port-unreachable, which surfaces as a
@@ -698,7 +853,7 @@ def _wait_for_quic_port(host, port, retries=10, delay=0.5):
     )
 
 
-def _wait_for_grpc_port(host, port, retries=20, delay=0.5):
+def _wait_for_grpc_port(host, port, retries=100, delay=0.1):
     """Poll until the gRPC (TCP) port accepts connections.
 
     gRPC shares the QUIC port number but listens over TCP, so it is a separate

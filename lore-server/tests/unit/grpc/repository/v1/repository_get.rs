@@ -11,8 +11,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
-use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
-use lore_server::authnz::repository_authorizer::VerifiedToken;
+use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::forwarded_requests::ForwardedRequests;
 use tonic::Request;
 use tonic::Response;
@@ -33,6 +32,7 @@ mod forwarded_request {
     use rand::random;
 
     use super::*;
+    use crate::authnz::repository_authorizer::RefusingAuthorizer;
     use crate::store::test_support::test_store_create;
 
     /// Single-use client that returns a pre-configured result on its one call.
@@ -107,6 +107,13 @@ mod forwarded_request {
                 response: Arc::clone(&self.response),
             })
         }
+
+        fn forwarded_lock_service(
+            &self,
+        ) -> Box<dyn lore_server::grpc::forwarded_requests::lock_service::ForwardedLockServiceClient>
+        {
+            unreachable!("forwarded_lock_service should not be called in repository_get tests")
+        }
     }
 
     fn make_request(name: &str) -> Request<RepositoryGetRequest> {
@@ -127,6 +134,7 @@ mod forwarded_request {
             immutable_store,
             mutable_store,
             id,
+            allow_all_repositories(),
         ));
         let metadata_hash = repository::metadata_store(
             repository.clone(),
@@ -276,25 +284,9 @@ mod forwarded_request {
         .await;
     }
 
-    /// Denial answers `RepositoryNotFound`, not `permission_denied`: a
-    /// distinct status would let an unauthorized caller distinguish a
-    /// partition that exists from one that does not.
-    #[tokio::test]
-    async fn denied_get_answers_not_found_for_an_existing_repository() {
-        struct DenyAllRepositoryAuthorizer;
-
-        #[async_trait]
-        impl RepositoryAuthorizer for DenyAllRepositoryAuthorizer {
-            async fn check_repository_access(
-                &self,
-                _token: Option<&VerifiedToken<'_>>,
-                _repository_id: lore_base::types::RepositoryId,
-                _action: Option<&str>,
-            ) -> Result<(), Status> {
-                Err(Status::permission_denied("denied"))
-            }
-        }
-
+    /// The status a local get of an existing repository answers when every
+    /// authorization check ends in `refusal`.
+    async fn get_existing_refused_with(refusal: Status) -> Status {
         let id = random::<RepositoryId>();
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
@@ -308,17 +300,255 @@ mod forwarded_request {
             )
             .await;
 
-            let err = handler(
+            handler(
                 make_request("my-repo"),
-                Arc::new(DenyAllRepositoryAuthorizer),
+                Arc::new(RefusingAuthorizer(refusal)),
                 immutable_store,
                 mutable_store,
                 &None,
             )
             .await
-            .expect_err("denied get must fail");
+            .expect_err("a refused get must fail")
+        }))
+        .await
+    }
 
+    /// Denial answers `RepositoryNotFound`, not `permission_denied`: a
+    /// distinct status would let an unauthorized caller distinguish a
+    /// partition that exists from one that does not.
+    #[tokio::test]
+    async fn denied_get_answers_not_found_for_an_existing_repository() {
+        for denial in [
+            Status::permission_denied("denied"),
+            Status::unauthenticated("token refused"),
+        ] {
+            let err = get_existing_refused_with(denial).await;
             assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+        }
+    }
+
+    /// A check that could not be made answers its failure rather than telling
+    /// the client the repository does not exist: `RESOURCE_EXHAUSTED`, which
+    /// the client retries, for an auth service that is down or rate limiting,
+    /// and `INTERNAL` otherwise.
+    #[tokio::test]
+    async fn failed_authorization_check_answers_its_failure() {
+        for (failure, code) in [
+            (
+                Status::resource_exhausted("auth service rate limited"),
+                tonic::Code::ResourceExhausted,
+            ),
+            (
+                Status::internal("auth service failed"),
+                tonic::Code::Internal,
+            ),
+        ] {
+            let err = get_existing_refused_with(failure).await;
+            assert_eq!(err.code(), code, "{err:?}");
+        }
+    }
+}
+
+/// The repairs a lookup makes to the name mapping keep a mapping another repository wrote since
+/// the lookup read it.
+mod name_repairs {
+    use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
+    use lore_server::grpc::repository::v1::repository_get::*;
+    use rand::random;
+
+    use super::*;
+    use crate::store::test_support::RacedNameWriteStore;
+    use crate::store::test_support::bind_without_metadata;
+    use crate::store::test_support::bound_id;
+    use crate::store::test_support::seed_metadata;
+    use crate::store::test_support::test_store_create;
+    use crate::store::test_support::unbound;
+
+    fn get_by_id(id: RepositoryId) -> Request<RepositoryGetRequest> {
+        Request::new(RepositoryGetRequest {
+            query: Some(Query::Id(bytes::Bytes::copy_from_slice(id.data()))),
+        })
+    }
+
+    fn get_by_name(name: &str) -> Request<RepositoryGetRequest> {
+        Request::new(RepositoryGetRequest {
+            query: Some(Query::Name(name.into())),
+        })
+    }
+
+    /// Another repository binds the name in the metadata before the lookup by ID writes the
+    /// missing mapping. The lookup keeps that binding and answers `NOT_FOUND`.
+    #[tokio::test]
+    async fn a_lookup_by_id_keeps_a_name_another_repository_bound_since() {
+        let id = random::<RepositoryId>();
+        let other = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            seed_metadata(immutable_store.clone(), mutable_store.clone(), id, "repo").await;
+            let err = handler(
+                get_by_id(id),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+                &None,
+            )
+            .await
+            .expect_err("the name maps to another repository");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
+        }))
+        .await;
+    }
+
+    /// Another repository binds the name before the lookup by name removes the mapping it found
+    /// stale. The lookup keeps that binding.
+    #[tokio::test]
+    async fn a_lookup_by_name_keeps_a_mapping_that_changed_since() {
+        let id = random::<RepositoryId>();
+        let other = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = seed_metadata(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                "renamed",
+            )
+            .await;
+            repository::store_name_to_id(repository.clone(), "repo", id)
+                .await
+                .expect("Failed to store the stale mapping");
+            let err = handler(
+                get_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+                &None,
+            )
+            .await
+            .expect_err("the mapping is stale");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_by_id_binds_a_missing_name() {
+        let id = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            seed_metadata(immutable_store.clone(), mutable_store.clone(), id, "repo").await;
+            handler(
+                get_by_id(id),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &None,
+            )
+            .await
+            .expect("the lookup by ID resolves");
+            assert_eq!(bound_id(immutable_store, mutable_store, "repo").await, id);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_by_name_removes_a_stale_mapping() {
+        let id = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = seed_metadata(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                "renamed",
+            )
+            .await;
+            repository::store_name_to_id(repository, "repo", id)
+                .await
+                .expect("Failed to store the stale mapping");
+            let err = handler(
+                get_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &None,
+            )
+            .await
+            .expect_err("the mapping is stale");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+            assert!(unbound(immutable_store, mutable_store, "repo").await);
+        }))
+        .await;
+    }
+
+    /// A lookup by name finds the name mapped to a repository that has no metadata, as a delete
+    /// that raced a lookup by ID can leave it. The lookup removes the mapping.
+    #[tokio::test]
+    async fn a_lookup_by_name_removes_a_mapping_to_a_repository_without_metadata() {
+        let id = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            bind_without_metadata(immutable_store.clone(), mutable_store.clone(), "repo", id).await;
+            let err = handler(
+                get_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &None,
+            )
+            .await
+            .expect_err("the repository has no metadata");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+            assert!(unbound(immutable_store, mutable_store, "repo").await);
+        }))
+        .await;
+    }
+
+    /// A lookup by name finds the name mapped to a repository that has no metadata, and another
+    /// repository binds the name before the lookup removes the mapping. The lookup keeps that
+    /// binding.
+    #[tokio::test]
+    async fn a_lookup_by_name_keeps_a_mapping_to_a_repository_without_metadata_that_changed_since()
+    {
+        let id = random::<RepositoryId>();
+        let other = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            bind_without_metadata(immutable_store.clone(), mutable_store.clone(), "repo", id).await;
+            let err = handler(
+                get_by_name("repo"),
+                Arc::new(AllowAllRepositoryAuthorizer),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+                &None,
+            )
+            .await
+            .expect_err("the repository has no metadata");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "repo").await,
+                other
+            );
         }))
         .await;
     }

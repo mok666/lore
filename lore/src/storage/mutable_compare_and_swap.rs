@@ -20,12 +20,11 @@ use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageMutableCompareAndSwapItemCompleteEventData;
 use lore_storage::StorageError;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -33,13 +32,22 @@ use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::EffectiveFlags;
 use crate::storage::store::StoreInternal;
 
 /// One `mutable_compare_and_swap` item — the `(partition, key, expected, value, key_type)` swap.
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug, PartialEq, Deserialize, Serialize, ValidateText)]
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreStorageMutableCompareAndSwapItem {
     /// Caller-chosen id echoed back in `MUTABLE_COMPARE_AND_SWAP_ITEM_COMPLETE`
     pub id: u64,
@@ -57,7 +65,16 @@ pub struct LoreStorageMutableCompareAndSwapItem {
 
 /// Arguments for `lore_storage_mutable_compare_and_swap`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(mutable_compare_and_swap_impl)]
 pub struct LoreStorageMutableCompareAndSwapArgs {
     /// Open storage handle
@@ -67,12 +84,12 @@ pub struct LoreStorageMutableCompareAndSwapArgs {
 }
 
 /// Conditionally swap one or more mutable key values.
-pub async fn mutable_compare_and_swap(
+pub fn mutable_compare_and_swap(
     globals: LoreGlobalArgs,
     args: LoreStorageMutableCompareAndSwapArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, mutable_compare_and_swap_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, mutable_compare_and_swap_impl)
 }
 
 async fn mutable_compare_and_swap_impl(
@@ -188,7 +205,7 @@ fn emit_complete(
         LoreStorageMutableCompareAndSwapItemCompleteEventData {
             id: item.id,
             previous,
-            error: item_detail(&result),
+            error: LoreErrorDetail::from_result(&result),
         },
     )
     .send();

@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Re-encodes Oodle-compressed payloads held in a local immutable store.
+//! Re-encodes Oodle-compressed payloads held only in a local immutable store.
 //!
 //! Oodle is no longer a supported codec: nothing writes it, and a build without the `oodle`
 //! feature cannot decode it, so a payload still encoded with it is unreadable the moment support
-//! is removed.
+//! is removed. A durably stored payload is not re-encoded on its own account: a read that cannot
+//! decode one replaces it with the remote's encoding. It still adopts the re-encoded payload of
+//! a local-only entry with the same hash that the pass reaches first.
 //!
 //! A pass is resumable and idempotent: progress is recorded per group, and a re-encoded entry no
 //! longer carries `PayloadCompressedOodle2`.
@@ -24,6 +26,7 @@ use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::task::JoinSet;
 
 use crate::CompressionMode;
+use crate::FlushOptions;
 use crate::LocalImmutableStore;
 use crate::LocalImmutableStoreError;
 use crate::hash;
@@ -42,7 +45,7 @@ const MIGRATION_UPDATE_NUM_ENTRIES: usize = 10_000;
 struct MigrationCounts {
     migrated: usize,
     invalid: usize,
-    durably_skipped: usize,
+    durably_left: usize,
 }
 
 /// Warn about `entry`, naming the packfile location a reader needs to inspect the payload.
@@ -59,7 +62,8 @@ fn warn_entry(message: &str, entry: &ImmutableStoreEntry) {
 /// Re-encode local-only Oodle payloads reachable from one bucket, rewriting its entries in place.
 ///
 /// Iteration follows `sorted_index`, so entries sharing a hash are visited consecutively and the
-/// payload they share is decoded and re-encoded once for the whole run.
+/// payload they share is decoded and re-encoded once for the whole run. A tombstone in the run is
+/// left as it is.
 ///
 /// Marks the bucket dirty if anything changed; persisting it is the caller's job.
 #[lore_macro::test_pub]
@@ -73,7 +77,7 @@ async fn migrate_bucket(
 ) -> Result<MigrationCounts, LocalImmutableStoreError> {
     if !bucket.deserialized {
         Box::pin(bucket.deserialize(
-            &group.dirty[bucket_index],
+            &group,
             path.as_path(),
             group_index,
             bucket_index,
@@ -90,10 +94,10 @@ async fn migrate_bucket(
         num_entries += 1;
         if num_entries % MIGRATION_UPDATE_NUM_ENTRIES == 0 {
             lore_info!(
-                "Group '{group_index}' bucket '{bucket_index}' migration: {} Oodle migrated, {} Invalid Oodle, {} Skipped because durably stored",
+                "Group '{group_index}' bucket '{bucket_index}' migration: {} Oodle migrated, {} Invalid Oodle, {} Left because durably stored",
                 counts.migrated,
                 counts.invalid,
-                counts.durably_skipped
+                counts.durably_left
             );
         }
 
@@ -109,16 +113,13 @@ async fn migrate_bucket(
         if entry.data.flags & FragmentFlags::PayloadCompressedOodle2 == 0 {
             continue;
         }
-        // A durable payload is held upstream, where it is re-encoded on ingress, so the local
-        // copy is a cache of bytes that are about to become undecodable. Releasing it is cheaper
-        // than re-encoding it and loses nothing: the next read misses locally and refetches the
-        // upstream encoding.
+        // A durable payload is held upstream, where it is re-encoded on ingress. Leaving the
+        // entry untouched keeps the bucket clean, so a group holding nothing else costs no
+        // rewrite; a read that cannot decode the local copy refetches the upstream encoding and
+        // overwrites it. A durable entry later in a run led by a local-only one is not reached
+        // here: it adopts the leader's re-encoded payload below.
         if entry.data.flags & FragmentFlags::PayloadStoredDurable != 0 {
-            counts.durably_skipped += 1;
-            let entry = &mut bucket.entry[entry_index];
-            entry.data.pack_file = 0;
-            entry.data.pack_offset = 0;
-            entry.data.flags &= !FragmentFlags::PayloadStoredLocal;
+            counts.durably_left += 1;
             continue;
         }
 
@@ -215,21 +216,25 @@ async fn migrate_bucket(
         };
         counts.migrated += 1;
 
+        // Durable siblings adopt the payload as well. It holds the same content, checked against
+        // the hash above, in a form this build decodes, and the leader has already dirtied the
+        // bucket they share, so adopting costs nothing and saves the sibling a refetch.
         while next_entry < bucket.sorted_index.len() {
             let sibling_index = bucket.sorted_index[next_entry] as usize;
             if bucket.entry[sibling_index].address.hash != entry.address.hash {
                 break;
             }
-            bucket.entry[sibling_index]
-                .data
-                .assign_deduplicated_payload(migrated_data);
             next_entry += 1;
             num_entries += 1;
-            counts.migrated += 1;
+            let sibling = &mut bucket.entry[sibling_index].data;
+            if sibling.flags & FragmentFlags::PayloadObliterated == 0 {
+                sibling.assign_deduplicated_payload(migrated_data);
+                counts.migrated += 1;
+            }
         }
     }
 
-    if counts.migrated > 0 || counts.durably_skipped > 0 {
+    if counts.migrated > 0 {
         group.dirty[bucket_index].store(true, Ordering::Relaxed);
     }
 
@@ -254,7 +259,7 @@ async fn migrate_group(
 ) -> Result<(), LocalImmutableStoreError> {
     let group = &store.group[group_index];
 
-    let _flush_guard = group.flush_lock.clone().lock_owned().await;
+    let flush_guard = crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
 
     let num_buckets = group.bucket_count.load(Ordering::Relaxed);
     let mut guards: Vec<OwnedRwLockWriteGuard<ImmutableStoreBucket>> =
@@ -292,26 +297,27 @@ async fn migrate_group(
             Ok(bucket_counts) => {
                 counts.migrated += bucket_counts.migrated;
                 counts.invalid += bucket_counts.invalid;
-                counts.durably_skipped += bucket_counts.durably_skipped;
+                counts.durably_left += bucket_counts.durably_left;
             }
             Err(err) => result = result.and(Err(err)),
         }
     }
     result?;
 
-    flush_locked_group(
+    flush_locked_group_to_end(
         group.clone(),
         group_index,
         path.clone(),
-        true, /* sync data */
+        FlushOptions::SYNC_DATA,
+        flush_guard,
     )
     .await?;
 
     lore_info!(
-        "Group '{group_index}' migrated: {} Oodle migrated, {} Invalid Oodle, {} Skipped because durably stored",
+        "Group '{group_index}' migrated: {} Oodle migrated, {} Invalid Oodle, {} Left because durably stored",
         counts.migrated,
         counts.invalid,
-        counts.durably_skipped
+        counts.durably_left
     );
     Ok(())
 }
@@ -332,7 +338,16 @@ pub async fn migrate_groups(
         // The walk covers a range of indices, but a group is materialized by the hash byte that
         // selects it, so on a store holding few fragments most of that range was never written.
         // Migrating one regardless would create its directory and level marker to hold nothing.
-        if crate::local::fan_out::group_has_buckets(&group_path).await {
+        let has_buckets = match crate::local::fan_out::group_has_buckets(&group_path).await {
+            Ok(has_buckets) => has_buckets,
+            Err(err) => {
+                lore_error!(
+                    "Oodle local migration: failed to list group {group_to_migrate}: {err:?}"
+                );
+                return Ok(false);
+            }
+        };
+        if has_buckets {
             lore_info!("Oodle local migration: migrating group {group_to_migrate}");
 
             // there could unknown errors with old Immutable stores. If we have problem
@@ -355,4 +370,24 @@ pub async fn migrate_groups(
     }
     lore_info!("Oodle local migration: complete");
     Ok(true)
+}
+
+/// [`flush_locked_group`] in a task of its own holding `flush_guard`, so that a flush its caller
+/// drops still runs to its end under the group's flush lock, and no write it started lands after
+/// the lock is released.
+async fn flush_locked_group_to_end(
+    group: Arc<ImmutableStoreGroup>,
+    group_index: usize,
+    path: Arc<PathBuf>,
+    options: FlushOptions,
+    flush_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), LocalImmutableStoreError> {
+    lore_base::lore_spawn!(async move {
+        let _flush_guard = flush_guard;
+        flush_locked_group(group, group_index, path, options).await
+    })
+    .await
+    .internal("Group flush task failed")
+    .map_err(LocalImmutableStoreError::from)
+    .flatten()
 }
