@@ -90,6 +90,21 @@ bitflags! {
         // change keeps: the content is written and the bit left as a local modification. Set by
         // the verify, so a reset or a forced sync carries the bit the node names instead.
         const LocalMode = 0b1000000000;
+        // The working file holds the content the change ends at, so realizing the change carries
+        // its executable bit alone. Set by the verify.
+        const HoldsContent = 0b10000000000;
+        // A directory deleted as a whole, standing for the nodes below it that aren't listed on
+        // their own. Set by a walk whose caller expands the hierarchy itself, see
+        // `ChangeStream::spawn_subtrees`, and on the directories that expansion deletes.
+        const Subtree = 0b100000000000;
+        // A delete, or a move's source, beside which its directory holds, in the target
+        // revision, something the view places. Set by a walk placing directories, see
+        // `DiffFlags::PlacesDirectories`.
+        const KeptBeside = 0b1000000000000;
+        // The change of a link node whose pin or source differs, noted by a walk under
+        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
+        // that replaces the link node whole. No change carrying it is reported.
+        const LinkNode = 0b10000000000000;
     }
 }
 bitflagsops!(Flags, u16);
@@ -105,6 +120,14 @@ impl Flags {
 
     pub fn is_local_mode(&self) -> bool {
         self.contains(Flags::LocalMode)
+    }
+
+    pub fn holds_content(&self) -> bool {
+        self.contains(Flags::HoldsContent)
+    }
+
+    pub fn is_subtree(&self) -> bool {
+        self.contains(Flags::Subtree)
     }
 
     pub fn is_merge(&self) -> bool {
@@ -127,8 +150,12 @@ impl Flags {
         self.contains(Flags::ConflictTheirs)
     }
 
+    /// Whether the change is a conflict that is neither resolved nor settled by taking one side.
     pub fn is_conflict_unresolved(&self) -> bool {
-        self.contains(Flags::Conflict) && !self.contains(Flags::ConflictResolved)
+        self.contains(Flags::Conflict)
+            && !self.contains(Flags::ConflictResolved)
+            && !self.contains(Flags::ConflictMine)
+            && !self.contains(Flags::ConflictTheirs)
     }
 }
 
@@ -166,8 +193,8 @@ pub struct NodeChangeState {
     /// node, and where the file system holds content that has not been fragmented and so has no
     /// address yet.
     pub address: Address,
-    /// The mode the node holds, which is the executable bit and nothing else. Zero where the side
-    /// holds no node, the file system's own being what `observed` answers.
+    /// The mode the node holds, [`NodeFileMode`]. Zero where the side holds no node, the file
+    /// system's own executable bit being what `observed` answers.
     pub mode: u16,
 }
 
@@ -207,7 +234,7 @@ impl NodeChangeState {
     }
 
     /// Whether the two sides hold the file differently, which is a modification either way: its
-    /// content differs, or its content stands and the executable bit does not.
+    /// content differs, or its content stands and its mode does not.
     pub fn differs_from(&self, other: &Self) -> bool {
         self.address.hash != other.address.hash
             || crate::util::fs::mode_changed(self.mode, other.mode)
@@ -258,6 +285,38 @@ impl NodeChange {
     pub fn move_source(&self) -> Option<&RelativePath> {
         (self.action == FileAction::Move && !self.from.mapping.path.is_empty())
             .then_some(&self.from.mapping.path)
+    }
+
+    /// The path the node stood at where the change leaves it at another: a move's source, or the
+    /// path a node stood at below a directory a move renamed. `None` for a node that stays where it
+    /// stood, and for one the change adds.
+    pub fn relocated_from(&self) -> Option<&RelativePath> {
+        let from = &self.from.mapping.path;
+        (self.from.mapping.node.is_valid_node_id()
+            && !from.is_empty()
+            && from.as_str() != self.path().as_str())
+        .then_some(from)
+    }
+
+    /// Whether the change is a move whose source differs from its destination in case alone.
+    pub fn is_case_only_move(&self) -> bool {
+        self.move_source()
+            .is_some_and(|source| source.as_lowercase_str() == self.path().as_lowercase_str())
+    }
+
+    /// Whether a walk against the working tree found a file under a case variant of its name,
+    /// holding what the node holds.
+    pub fn is_case_variant(&self) -> bool {
+        self.is_case_only_move()
+            && !self.flags.contains(Flags::Modify)
+            && self.from.flags.contains(NodeFlags::File)
+    }
+
+    /// Whether the change gives a file another mode, its executable bit or its unmergeability
+    /// decision, where the file keeps its identity. A file deleted and added again is another
+    /// file, which takes its own mode: its mode is no change of the mode the first one held.
+    pub fn changes_mode(&self) -> bool {
+        changes_mode_flags(self, NodeFileMode::SUPPORTED)
     }
 
     /// The side the change resolves to: `from` for a delete, `to` otherwise.
@@ -313,9 +372,12 @@ impl NodeChange {
     pub fn reverse(&mut self) {
         // Reverse add/delete/copy - other actions are transitive
         if self.action == FileAction::Delete {
-            if self.flags.is_conflict() && self.to.flags.contains(NodeFlags::StagedDelete) {
-                // If the change is a conflict where the "from" state is a deleted node and the "to"
-                // state is staged delete, keep it as delete
+            if self.flags.is_conflict()
+                && self.to.flags.contains(NodeFlags::StagedDelete)
+                && !self.from.mapping.node.is_valid_node_id()
+            {
+                // A conflict the merge staged as a node added and deleted at once, which the from
+                // side never held, reverses to nothing to add.
             } else {
                 self.action = FileAction::Add;
             }
@@ -407,15 +469,98 @@ pub async fn is_conflict(
     Ok(false)
 }
 
+/// Whether the two sides hold one file, a file of the same identity.
+fn is_one_file(lhs: &NodeChangeState, rhs: &NodeChangeState) -> bool {
+    lhs.flags.contains(NodeFlags::File)
+        && rhs.flags.contains(NodeFlags::File)
+        && lhs.address.context == rhs.address.context
+}
+
+/// The mode a merge gives the file the source's change `source` and the target's change `target`
+/// both leave, taken in two parts: the rest of the mode with the executable bit, from the side that
+/// changes the bit, and the unmergeability decision, both its flags together, as
+/// [`decision_side`] picks it. One bit from a common base can't be changed two ways, and two
+/// decisions merge to the stronger, so the sides never conflict on the mode. `None` where the two
+/// leave no one file, such as where either deletes it or puts another file in its place.
+pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
+    if !is_one_file(&source.to, &target.to) {
+        return None;
+    }
+    let executable = if changes_mode_flags(source, NodeFileMode::Executable.bits()) {
+        source
+    } else {
+        target
+    };
+    let decision = NodeFileMode::UNMERGEABLE;
+    Some((executable.to.mode & !decision) | (decision_side(source, target).to.mode & decision))
+}
+
+/// The side whose unmergeability decision a merge takes: the side that changes it, the target
+/// where neither does, and where both change it, the one whose decision resolves stronger, as
+/// [`NodeFileMode::unmergeable`] orders them: unmergeable over mergeable over auto, the target on
+/// a tie.
+fn decision_side<'a>(source: &'a NodeChange, target: &'a NodeChange) -> &'a NodeChange {
+    let decision = NodeFileMode::UNMERGEABLE;
+    match (
+        changes_mode_flags(source, decision),
+        changes_mode_flags(target, decision),
+    ) {
+        (true, false) => source,
+        (true, true)
+            if NodeFileMode::unmergeable(source.to.mode)
+                > NodeFileMode::unmergeable(target.to.mode) =>
+        {
+            source
+        }
+        _ => target,
+    }
+}
+
+/// Whether `change` changes a flag of `mask` in the mode of a file that keeps its identity, as
+/// [`NodeChange::changes_mode`] counts a change.
+fn changes_mode_flags(change: &NodeChange, mask: u16) -> bool {
+    is_one_file(&change.from, &change.to) && (change.from.mode ^ change.to.mode) & mask != 0
+}
+
 /// The subtree moves between repositories along with a mount replaced between a directory and a
 /// link, so a change the other side of a merge made below it does not stand on its own.
 pub fn is_link_replacement(change: &NodeChange) -> bool {
+    replaced_types(change).is_some_and(|(from_type, to_type)| {
+        from_type == LoreNodeType::Link || to_type == LoreNodeType::Link
+    })
+}
+
+/// The type of node a change puts where a file stood, or a file where a directory stood. `None`
+/// for any other change.
+pub fn file_directory_replacement(change: &NodeChange) -> Option<LoreNodeType> {
+    replaced_types(change)
+        .filter(|types| {
+            matches!(
+                types,
+                (LoreNodeType::File, LoreNodeType::Directory)
+                    | (LoreNodeType::Directory, LoreNodeType::File)
+            )
+        })
+        .map(|(_, to_type)| to_type)
+}
+
+/// Whether the two sides of a conflict put nodes of different types at one path, which no merge
+/// below that path resolves.
+pub fn node_type_clash(source: &NodeChange, target: &NodeChange) -> bool {
+    source.to.mapping.node.is_valid_node_id()
+        && target.to.mapping.node.is_valid_node_id()
+        && source.to.flags.node_type() != target.to.flags.node_type()
+}
+
+/// The types of the node a change replaces and of the node it replaces it with, where the two
+/// differ.
+fn replaced_types(change: &NodeChange) -> Option<(LoreNodeType, LoreNodeType)> {
     if !change.from.mapping.node.is_valid_node_id() || !change.to.mapping.node.is_valid_node_id() {
-        return false;
+        return None;
     }
     let from_type = change.from.flags.node_type();
     let to_type = change.to.flags.node_type();
-    from_type != to_type && (from_type == LoreNodeType::Link || to_type == LoreNodeType::Link)
+    (from_type != to_type).then_some((from_type, to_type))
 }
 
 pub fn sort_by_path(changes: &mut [NodeChange]) {

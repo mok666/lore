@@ -5,7 +5,7 @@
 # workflow checkout, not from the context, so a tag that predates it still builds.
 #
 #   docker build -f contrib/cloudflare/Dockerfile --build-arg SOURCE_REVISION=<sha> <context>
-FROM rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS builder
+FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \

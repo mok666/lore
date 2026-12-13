@@ -3,115 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use lore_base::error::SlowDown;
 use lore_base::types::Address;
-use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
-use lore_storage::Fragment;
 use lore_storage::ImmutableStore;
-use lore_storage::StoreError;
-use lore_storage::StoreGetData;
-use lore_storage::StoreObliterateStats;
 
-/// An `ImmutableStore` that returns `SlowDown` on every operation.
-struct SlowDownImmutableStore;
-
-#[async_trait]
-impl ImmutableStore for SlowDownImmutableStore {
-    async fn query(
-        self: Arc<Self>,
-        _partition: Partition,
-        _addresses: &[Address],
-        _results: &mut [lore_storage::StoreMatchResult],
-    ) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn get_metadata(
-        self: Arc<Self>,
-        _partition: Partition,
-        _address: Address,
-    ) -> Result<StoreGetData, StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn get(
-        self: Arc<Self>,
-        _partition: Partition,
-        _address: Address,
-    ) -> Result<StoreGetData, StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn put(
-        self: Arc<Self>,
-        _partition: Partition,
-        _address: Address,
-        _fragment: Fragment,
-        _payload: Option<Bytes>,
-        _force: bool,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn obliterate(
-        self: Arc<Self>,
-        _partition: Partition,
-        _address: Address,
-        _stats: Arc<StoreObliterateStats>,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn evict(
-        self: Arc<Self>,
-        _max_capacity: usize,
-        _sync_data: bool,
-        _sink: Option<lore_storage::gc_event::GcEventSinkRef>,
-    ) -> Result<usize, StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn compact(
-        self: Arc<Self>,
-        _max_size: usize,
-        _at: Option<usize>,
-        _sync_data: bool,
-        _sink: Option<lore_storage::gc_event::GcEventSinkRef>,
-    ) -> Result<Option<usize>, StoreError> {
-        Ok(None)
-    }
-
-    async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-        None
-    }
-
-    fn max_query_batch(&self) -> Option<usize> {
-        None
-    }
-
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn verify(self: Arc<Self>, _heal: bool) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-
-    async fn copy(
-        self: Arc<Self>,
-        _source_partition: Partition,
-        _source_address: Address,
-        _destination_partition: Partition,
-        _destination_context: Context,
-        _durable: bool,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::from(SlowDown))
-    }
-}
+use crate::store::test_support::SlowDownImmutableStore;
 
 /// Sanity check test to ensure that the `lore-server` test suites are running
 /// using the server store policies, and not the library (i.e. client focused)
@@ -119,7 +16,9 @@ impl ImmutableStore for SlowDownImmutableStore {
 /// The server cannot attempt an operation over many minutes and should bail out
 /// early. Without the server policies, this test would time out as the Lore library
 /// retries up to 60 times by default.
-#[tokio::test]
+///
+/// The clock is paused, so the back-off and the timeout both pass in virtual time.
+#[tokio::test(start_paused = true)]
 async fn slow_down_store_exhausts_retries_with_server_policy() {
     let store: Arc<dyn ImmutableStore> = Arc::new(SlowDownImmutableStore);
     // Non-zero so read_raw's debug_assert passes and the store is actually called.
@@ -127,7 +26,7 @@ async fn slow_down_store_exhausts_retries_with_server_policy() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        lore_storage::read_raw(store, Partition::default(), address, false),
+        lore_storage::read_raw(store, Partition::default(), address),
     )
     .await
     .expect("read_raw did not return within 10s — server retry policy may not be active");

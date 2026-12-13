@@ -25,15 +25,15 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dependency_add_local)]
 /// Arguments for adding file dependencies, expanded from flat parallel arrays.
 pub struct LoreFileDependencyAddArgs {
@@ -51,12 +51,12 @@ pub struct LoreFileDependencyAddArgs {
     pub force: u8,
 }
 
-pub async fn dependency_add(
+pub fn dependency_add(
     globals: LoreGlobalArgs,
     args: LoreFileDependencyAddArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dependency_add_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dependency_add_local)
 }
 
 fn dependency_add_local(
@@ -147,7 +147,9 @@ async fn dependency_add_impl(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dependency_remove_local)]
 /// Arguments for removing file dependencies, expanded from flat parallel arrays.
 pub struct LoreFileDependencyRemoveArgs {
@@ -163,12 +165,12 @@ pub struct LoreFileDependencyRemoveArgs {
     pub tag_counts: LoreArray<u32>,
 }
 
-pub async fn dependency_remove(
+pub fn dependency_remove(
     globals: LoreGlobalArgs,
     args: LoreFileDependencyRemoveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dependency_remove_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dependency_remove_local)
 }
 
 fn dependency_remove_local(
@@ -255,7 +257,9 @@ async fn dependency_remove_impl(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dependency_list_local)]
 /// Arguments for listing file dependencies (or dependents) at a given revision.
 pub struct LoreFileDependencyListArgs {
@@ -273,12 +277,12 @@ pub struct LoreFileDependencyListArgs {
     pub depth_limit: u32,
 }
 
-pub async fn dependency_list(
+pub fn dependency_list(
     globals: LoreGlobalArgs,
     args: LoreFileDependencyListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dependency_list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dependency_list_local)
 }
 
 fn dependency_list_local(

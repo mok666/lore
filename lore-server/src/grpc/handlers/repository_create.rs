@@ -7,16 +7,16 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_proto::RepositoryCreateRequest;
 use lore_proto::RepositoryCreateResponse;
-use lore_proto::rebac::CreateResourceRequest;
 use lore_revision::branch;
 use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::repository;
+use lore_revision::repository::NameBind;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
+use lore_revision::state::no_link_traversal;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::RepositoryData;
-use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -24,19 +24,20 @@ use tracing::Span;
 use tracing::info;
 use tracing::warn;
 
+use super::repository_query::repair_missing_name;
 use super::repository_query::repository_query_id;
 use super::repository_query::repository_query_name;
-use crate::authnz::common::create_request_with_authorization;
-use crate::authnz::rebac::RebacApiClient;
-use crate::authnz::rebac::grpc_get_rebac_client;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::hook_error_to_status;
 use crate::grpc::none_or_status;
+use crate::grpc::requested_repository_id;
 use crate::grpc::warn_error_to_status;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
@@ -46,7 +47,7 @@ use crate::util::setup_execution;
 #[tracing::instrument(name = "RepositoryCreate::handle", skip_all, fields(requested_repo_id))]
 pub async fn handler(
     request: Request<RepositoryCreateRequest>,
-    auth_url: Option<String>,
+    registry: &RepositoryRegistry,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: &HookDispatcher,
@@ -57,7 +58,7 @@ pub async fn handler(
     let authorization = extract_authorization_header(&request);
     let req = request.into_inner();
 
-    let id: RepositoryId = Context::from(req.id).into();
+    let id = requested_repository_id(&req.id)?;
 
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
@@ -65,6 +66,7 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         id,
+        no_link_traversal(),
     ));
     Span::current().record("requested_repo_id", id.to_string());
 
@@ -79,6 +81,7 @@ pub async fn handler(
 
             hook_dispatcher
                 .dispatch_pre(HookPoint::RepositoryCreate, &hook_ctx)
+                .await
                 .map_err(hook_error_to_status)?;
 
             let default_branch_id = req.default_branch_id.into();
@@ -90,7 +93,7 @@ pub async fn handler(
                 req.default_branch_name.as_str(),
                 req.creator.as_str(),
                 req.created,
-                auth_url,
+                registry,
                 authorization,
             )
             .await
@@ -156,7 +159,7 @@ async fn repository_create(
     default_branch_name: &str,
     creator: &str,
     created: u64,
-    auth_url: Option<String>,
+    registry: &RepositoryRegistry,
     authorization: Option<String>,
 ) -> Result<RepositoryData, Status> {
     validate_create_input(name, description, default_branch_name, creator)?;
@@ -200,16 +203,11 @@ async fn repository_create(
             .await
             .filter_slow_down()?
             .is_err()
-            {
-                info!(
-                    "Recreating repository name {} -> ID {} mapping",
-                    name, repository.id
-                );
-                // no filter_slow_down()? usage here: the create has already
-                // succeeded, so this mapping repair must not fail it.
-                let _ = repository::store_name_to_id(repository.clone(), name, repository.id)
+                && repair_missing_name(repository.clone(), name, repository.id)
                     .await
-                    .inspect_err(|err| info!("Recreate name -> ID mapping failed: {err}"));
+                    .is_some()
+            {
+                return Err(name_held_by_other(name, repository.id));
             }
 
             Ok(data)
@@ -246,10 +244,8 @@ async fn repository_create(
         };
     }
 
-    if let Some(auth_url) = auth_url {
-        let client = Box::new(grpc_get_rebac_client(auth_url).await?);
-        repository_create_auth_resource(client, authorization, repository.id, name).await?;
-    }
+    check_request_cancelled()?;
+    registry.add(authorization, repository.id, name).await?;
 
     // Set up the repository metadata
     let metadata = RepositoryMetadata {
@@ -311,15 +307,7 @@ async fn repository_create(
             ))
         })?;
 
-    repository::store_name_to_id(repository.clone(), name, repository.id)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store name to ID lookup for {name} -> {}: {err}",
-                repository.id
-            ))
-        })?;
+    bind_created_name(repository.clone(), name).await?;
 
     info!("Created repository {} with ID {}", name, repository.id);
 
@@ -330,68 +318,30 @@ async fn repository_create(
     })
 }
 
-#[lore_macro::test_pub]
-pub(crate) async fn repository_create_auth_resource(
-    mut client: Box<dyn RebacApiClient + Send + Sync>,
-    authorization: Option<String>,
-    repository_id: RepositoryId,
+/// Binds `name` to the repository a create stores, as the create's last write. A name that another
+/// repository bound since the create checked it answers `ALREADY_EXISTS`, and the mapping is kept.
+pub(crate) async fn bind_created_name(
+    repository: Arc<RepositoryContext>,
     name: &str,
 ) -> Result<(), Status> {
-    info!(
-        "Repository create auth resource for {} with name {}",
-        repository_id, name
-    );
-
-    let request = create_request_with_authorization(
-        CreateResourceRequest {
-            resource_id: format!("urc-{repository_id}"),
-            resource_name: String::from(name),
-        },
-        authorization,
-    )?;
-
-    match client.create_resource(request).await {
-        Ok(_) => Ok(()),
-        Err(err) if err.code() == Code::AlreadyExists => {
-            info!(auth_error = ?err, requested_repo_id = %repository_id, "Auth resource for already exists, continuing");
-            Ok(())
-        }
-        Err(err) if err.code() == Code::PermissionDenied => {
-            info!(?err, "Create resource in auth failed - permission denied");
-            Err(Status::permission_denied(
-                "Failed to create repository, permission denied",
+    let bind = repository::bind_name_to_id(repository.clone(), name, repository.id)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to store name to ID lookup for {name} -> {}: {err}",
+                repository.id
             ))
-        }
-        Err(err) if err.code() == Code::Unauthenticated => {
-            info!(?err, "Create resource in auth failed - unauthenticated");
-            Err(Status::unauthenticated(
-                "Failed to create repository, reauthenticate",
-            ))
-        }
-        Err(err) if err.code() == Code::NotFound => {
-            // there is an issue with misbehaving clients who create external Auth resources but don't check
-            // for a success response before calling RepositoryCreate (which in turn depends on those external
-            // resources). Doing so results in Auth Service returning a NotFound error that should effectively be bubbled up
-            // to the client
-            info!(auth_error = ?err, "Repository Create create_resource failed because of Auth 'NotFound'");
-            Err(Status::failed_precondition(
-                "A required Auth entity was not found",
-            ))
-            // todo(plockhart): Once auth service supports Richer Error Model, change to look for an error code
-        }
-        Err(err)
-            if err.code() == Code::InvalidArgument
-                && err
-                    .message()
-                    .contains("Missing resource context in resourceName") =>
-        {
-            info!(auth_error = ?err, requested_name = name, "Repository Create create_resource failed - invalid name was provided");
-            Err(Status::invalid_argument(
-                "Invalid repository name - missing Organization context",
-            ))
-        }
-        Err(err) => Err(warn_error_to_status(&err, |err| {
-            Status::internal(format!("Failed to call auth create_resource: {err}"))
-        })),
+        })?;
+    match bind {
+        NameBind::Bound | NameBind::AlreadyBound => Ok(()),
+        NameBind::HeldByOther(_) => Err(name_held_by_other(name, repository.id)),
     }
+}
+
+/// The answer to a create of `id` under `name` where another repository holds the name.
+pub(crate) fn name_held_by_other(name: &str, id: RepositoryId) -> Status {
+    Status::already_exists(format!(
+        "Repository name {name} maps to a repository other than {id}"
+    ))
 }

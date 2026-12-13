@@ -5,16 +5,14 @@ use std::sync::Arc;
 use lore_error_set::prelude::*;
 
 use super::LinkError;
-use crate::errors::InvalidPath;
 use crate::errors::LocalModifications;
-use crate::errors::NotALink;
+use crate::errors::is_refusal;
 use crate::event;
-use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
+use crate::fs::realize::MountedTree;
+use crate::fs::realize::open_mounted_tree;
 use crate::interface::LoreFileAction;
 use crate::link::LoreLinkChangeEventData;
 use crate::lore::Context;
@@ -32,6 +30,11 @@ use crate::state::NodeMapping;
 use crate::state::State;
 use crate::util::path::RelativePath;
 
+/// Removes the link at `link_path` and the files it tracks in its mount, which a local change to
+/// any of them refuses unless forced. A provider holding its state serves the link from its node,
+/// so nothing below the mount is read or written: the link it serves there is taken away, or, for
+/// a link inside another, the outermost link moves to the pin that drops it
+/// ([`InstanceOperationImpl::place_link`]).
 pub(crate) async fn remove(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -56,115 +59,101 @@ pub(crate) async fn remove(
     let inner_repository = chain.innermost.repository.clone();
     let inner_state = chain.innermost.state.clone();
 
-    let node_link = inner_state
-        .find_relative_node_link(
-            inner_repository.clone(),
-            chain.innermost.node,
-            chain.remainder_path.as_str(),
-        )
-        .await
-        .forward::<LinkError>("Invalid path")?;
-
-    lore_debug!("Link node is {node_link:?}");
-    if !node_link.is_valid() {
-        return Err(InvalidPath {
-            path: link_path.to_string(),
-        }
-        .into());
-    }
-
-    let link_node = inner_state
-        .node(inner_repository.clone(), node_link.node)
-        .await
-        .forward::<LinkError>("Failed deserializing state")?;
-
-    if !link_node.is_link() {
-        return Err(NotALink {
-            path: link_path.to_string(),
-        }
-        .into());
-    }
+    let (link_node_id, link_node) = chain.innermost_link(&link_path).await?;
+    lore_debug!("Link node is {link_node_id}");
 
     let link_id: RepositoryId = link_node.address.context.into();
     let is_staged_add = link_node.is_staged_add();
+    if let Err(err) = State::deserialize(
+        inner_repository.to_link_context(link_id).await,
+        link_node.address.hash,
+    )
+    .await
+        && is_refusal(&err)
+    {
+        return Err(err).forward_with::<LinkError, _>(|| {
+            format!("{} at {link_path}", crate::link::unreachable(link_id))
+        });
+    }
+    // The tree's spelling, which the working tree holds the mount under however the caller
+    // spelled it.
+    let mount = match inner_state
+        .node_path_below(inner_repository.clone(), link_node_id, chain.innermost.node)
+        .await
+    {
+        Ok(Some(below)) => chain.innermost.path.join(below.as_str()),
+        _ => link_path.clone(),
+    };
 
+    let shown = if repository.file_system().holds_state() {
+        None
+    } else {
+        open_mounted_tree(&inner_repository, &link_node).await
+    };
     // One operation covers the removal: the working tree read to find local changes is the one
-    // the mount is then deleted from.
-    with_operation(repository.file_system(), async |operation| {
-        if !execution_context().globals().force() {
-            verify_no_local_changes_under_link(
-                &operation,
-                repository.clone(),
-                state_current.clone(),
-                state_staged.clone(),
-                &link_path,
-            )
-            .await?;
+    // the mount is then deleted from, and the staged state is stored before it finalizes, as an
+    // SWFS instance serves links from what is stored then (ADR-00042).
+    with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+        if operation.holds_state() {
+            operation
+                .place_link(&mount, None, false)
+                .await
+                .forward::<LinkError>("Failed taking away the link")?;
+        } else {
+            if !execution_context().globals().force() {
+                verify_no_local_changes_under_link(&operation, shown.clone(), &mount).await?;
+            }
+            remove_link_mount(&operation, &repository, &mount, shown, is_staged_add).await?;
         }
 
-        remove_link_mount(&operation, &link_path, is_staged_add).await
+        if is_staged_add {
+            // Link was added but never committed — discard the node from the staged tree
+            lore_debug!("Link node was staged for add, discarding instead of staging delete");
+            state::node_discard_fused(inner_state.clone(), inner_repository.clone(), link_node_id)
+                .await
+                .forward::<LinkError>("Failed to discard link node")?;
+        } else {
+            // Link exists in committed state — stage as deleted
+            stage::stage_delete(
+                inner_repository.clone(),
+                inner_state.clone(),
+                link_path.clone(),
+                link_node_id,
+                NodeFlags::NoFlags,
+                Arc::default(),
+                None, // No link tracking when removing links
+            )
+            .await
+            .forward::<LinkError>("Failed to delete link")?;
+        }
+
+        inner_state
+            .link_remove(
+                inner_repository.clone(),
+                link_node.address.context.into(),
+                link_node_id,
+            )
+            .await
+            .forward::<LinkError>("Failed to remove link")?;
+
+        // Fold nested link revisions up into the top-level state (no-op if flat).
+        crate::link::propagate_link_chain(&chain, token, crate::link::LinkPinRealize::StateOnly)
+            .await?;
+        crate::link::serve_outermost_link(&operation, &chain).await?;
+
+        state_staged.reparent_onto(state_current.revision());
+
+        // Serialize the staged state
+        let signature = state_staged
+            .serialize(repository.clone(), token)
+            .await
+            .forward::<LinkError>("Failed to serialize state")?;
+
+        crate::instance::store_staged_anchor(&repository, signature)
+            .await
+            .forward::<LinkError>("Failed to serialize anchor")
     })
     .await?;
-
-    if is_staged_add {
-        // Link was added but never committed — discard the node from the staged tree
-        lore_debug!("Link node was staged for add, discarding instead of staging delete");
-        state::node_discard_patch(
-            inner_state.clone(),
-            inner_repository.clone(),
-            node_link.node,
-            |discarded_node_id, _flags| {
-                lore_debug!("Discarded link node {discarded_node_id}");
-            },
-        )
-        .await
-        .forward::<LinkError>("Failed to discard link node")?;
-    } else {
-        // Link exists in committed state — stage as deleted
-        stage::stage_delete(
-            inner_repository.clone(),
-            inner_state.clone(),
-            link_path.clone(),
-            node_link.node,
-            NodeFlags::NoFlags,
-            Arc::default(),
-            None, // No link tracking when removing links
-        )
-        .await
-        .forward::<LinkError>("Failed to delete link")?;
-    }
-
-    inner_state
-        .link_remove(
-            inner_repository.clone(),
-            link_node.address.context.into(),
-            node_link.node,
-        )
-        .await
-        .forward::<LinkError>("Failed to remove link")?;
-
-    // Fold nested link revisions up into the top-level state (no-op if flat).
-    crate::link::propagate_link_chain(&chain, token).await?;
-
-    state_staged.set_parent_self(state_current.revision());
-    state_staged.set_revision_number(0);
-
-    // If staged state is the initial stage based on current state, reset other parent. Otherwise
-    // leave it as is, in case previous staged state was a merge/integrate
-    if state_staged.revision() == state_current.revision() {
-        state_staged.set_parent_other(Hash::default());
-        state_staged.set_metadata_hash(Hash::default());
-    }
-
-    // Serialize the staged state
-    let signature = state_staged
-        .serialize(repository.clone(), token)
-        .await
-        .forward::<LinkError>("Failed to serialize state")?;
-
-    crate::instance::store_staged_anchor(&repository, signature)
-        .await
-        .forward::<LinkError>("Failed to serialize anchor")?;
 
     event::LoreEvent::LinkChange(LoreLinkChangeEventData::new(
         link_path.as_str(),
@@ -187,56 +176,35 @@ pub fn remove_boxed(
     Box::pin(remove(repository, token, link_path))
 }
 
-/// Removing a link deletes its mounted directory from disk, taking any
-/// uncommitted work inside it with no way back.
-async fn verify_no_local_changes_under_link(
+/// Removing a link deletes from disk the files it tracks in its mount, which `shown` maps, taking
+/// their uncommitted changes with no way back. What it does not track stays. A file under a case
+/// variant of its name holding what the link holds is no such change.
+pub(crate) async fn verify_no_local_changes_under_link(
     operation: &Arc<InstanceOperationImpl>,
-    repository: Arc<RepositoryContext>,
-    state_current: Arc<State>,
-    state_staged: Arc<State>,
+    shown: Option<MountedTree>,
     link_path: &RelativePath,
 ) -> Result<(), LinkError> {
-    // TODO(vri): narrow this to `link_path` once a scoped diff works.
-    // `find_relative_node_link` returns a mount as the parent's own link node,
-    // so `diff_filesystem` has nothing to resolve and walks a node with no
-    // children, reporting every file under the mount as added.
-    let changes = state::diff_filesystem(
-        operation,
-        FilesystemDiffTree {
-            repository: repository.clone(),
-            state: state_staged,
-        },
-        FilesystemDiffTree {
-            repository,
-            state: state_current,
-        },
-        None,
-        // Not `Full`: removal takes the whole mount, ignored files with it, so
-        // they have to count as local changes.
-        FilterMode::View,
-        FilesystemDiffIntent::Report,
-        Arc::new(Vec::new()),
-    )
-    .await
-    .forward::<LinkError>("Failed comparing link content with the file system")?;
-    let modified = changes
-        .any(|change| link_path.covers_ignore_case(change.path()))
+    let work = state::link_mount_work(operation, shown, link_path, false, |_| false)
         .await
         .forward::<LinkError>("Failed comparing link content with the file system")?;
-
-    if modified {
+    if let Some(path) = &work.unknown {
         lore_warn!(
-            "Link at '{}' has locally modified files (use --force to discard)",
-            link_path.as_str()
+            "Link at '{link_path}' holds what cannot be read (use --force to discard it): {path}"
         );
         return Err(LocalModifications.into());
     }
-
+    if work.modified_count > 0 {
+        lore_warn!(
+            "Link at '{link_path}' has locally modified files (use --force to discard them): {}",
+            work.named()
+        );
+        return Err(LocalModifications.into());
+    }
     Ok(())
 }
 
-/// Deletes the directory a link was mounted at, and leaves an empty one behind where the link
-/// was only ever staged for add.
+/// Deletes the files the link tracks in its mount, which `shown` maps, and the directories they
+/// leave empty, and leaves an empty directory behind where the link was only ever staged for add.
 ///
 /// The mount sits at the full link path regardless of nesting, the spelling the operation
 /// resolves. A link staged for add replaced whatever the path held, so removing it leaves the
@@ -244,13 +212,22 @@ async fn verify_no_local_changes_under_link(
 /// never committed.
 async fn remove_link_mount(
     operation: &InstanceOperationImpl,
+    repository: &RepositoryContext,
     link_path: &RelativePath,
+    shown: Option<MountedTree>,
     is_staged_add: bool,
 ) -> Result<(), LinkError> {
-    operation
-        .remove_recursive(link_path)
-        .await
-        .forward_with::<LinkError, _>(|| format!("Failed to delete directory {link_path}"))?;
+    crate::fs::realize::remove_link_mount(
+        operation,
+        &repository.filter,
+        repository.path(),
+        link_path,
+        shown,
+        &[],
+    )
+    .await
+    .forward_with::<LinkError, _>(|| format!("Failed to delete directory {link_path}"))?
+    .report(link_path);
 
     if is_staged_add {
         let _ = operation.create_dir_all(link_path).await;

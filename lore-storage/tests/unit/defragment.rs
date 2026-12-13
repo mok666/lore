@@ -6,6 +6,7 @@ use bytes::Bytes;
 use lore_io::IoFile;
 use lore_storage::Address;
 use lore_storage::Context;
+use lore_storage::FlushOptions;
 use lore_storage::Fragment;
 use lore_storage::FragmentReference;
 use lore_storage::Hash;
@@ -16,6 +17,7 @@ use lore_storage::concurrency::fragment_permit_count;
 use lore_storage::defragment::*;
 use lore_storage::error::StorageError;
 use lore_storage::fragment_flags::FragmentFlags;
+use lore_storage::immutable_store::CopyBehavior;
 use lore_storage::immutable_store::ImmutableStore;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
@@ -24,9 +26,9 @@ use tokio::sync::mpsc::channel;
 mod walk_leaf_level {
     use super::*;
 
-    /// Hashes are distinct and non-zero: a zero hash is not a legal list entry, so a
-    /// list built from `Hash::default()` would be rejected before the offset arithmetic
-    /// these tests are about.
+    /// Hashes are distinct and non-zero: a zero hash is a hole, which the walk sends on
+    /// whatever its size, so a list built from `Hash::default()` would not reach the size
+    /// checks these tests are about.
     fn refs(offsets: &[u64]) -> Vec<FragmentReference> {
         offsets
             .iter()
@@ -256,9 +258,10 @@ mod write_to_file {
 
     /// A sized target file, opened the way the materialization path opens one.
     async fn target(dir: &TempDir, name: &str) -> IoFile {
-        lore_storage::defragment::open_file_write(dir.path().join(name), SIZE)
+        lore_storage::defragment::open_file_write(dir.path().join(name), SIZE, false, false)
             .await
             .expect("create target file")
+            .0
     }
 
     /// Send one message carrying a permit, as the fetch pool does.
@@ -267,7 +270,101 @@ mod write_to_file {
             .acquire_many(fragment_permit_count(payload.len()))
             .await
             .expect("permit");
-        tx.send((offset, payload, permit)).await.expect("send");
+        tx.send(DataMessage::Payload(offset, payload, permit))
+            .await
+            .expect("send");
+    }
+
+    /// Send one range the file already holds, as the fetch pool does for a leaf it checked there.
+    async fn send_held(tx: &DataSender, offset: usize, len: usize) {
+        tx.send(DataMessage::Held(offset, len as u64))
+            .await
+            .expect("send");
+    }
+
+    /// A held range counts toward the file as written, and its bytes are left as they are.
+    #[tokio::test]
+    async fn counts_a_held_range_as_written_and_leaves_its_bytes() {
+        let dir = TempDir::new("lore-storage-sink-test-");
+        let file = target(&dir, "held").await;
+        file.write_all_at(Bytes::from(vec![0x5A; 20]), 10)
+            .await
+            .expect("write the held range");
+        let (tx, rx) = channel::<DataMessage>(4);
+        send_one(&tx, 0, Bytes::from(vec![0xCD; 10])).await;
+        send_held(&tx, 10, 20).await;
+        send_one(&tx, 30, Bytes::from(vec![0xEF; SIZE - 30])).await;
+        drop(tx);
+
+        lore_storage::defragment::write_to_file(file.clone(), SIZE, rx)
+            .await
+            .expect("a file covered by written and held ranges");
+
+        let contents = file.read_exact_at(SIZE, 0).await.expect("read back");
+        assert_eq!(&contents[10..30], &[0x5A; 20]);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_held_range_past_end() {
+        let dir = TempDir::new("lore-storage-sink-test-");
+        let file = target(&dir, "held-past-end").await;
+        let (tx, rx) = channel::<DataMessage>(4);
+        send_held(&tx, 95, 10).await;
+        drop(tx);
+
+        let err = lore_storage::defragment::write_to_file(file, SIZE, rx)
+            .await
+            .expect_err("a held range past the end should be rejected");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Held and written ranges that do not add up to the file leave a hole, as written ranges
+    /// alone do.
+    #[tokio::test]
+    async fn rejects_held_and_written_ranges_that_do_not_cover_the_file() {
+        let dir = TempDir::new("lore-storage-sink-test-");
+        let file = target(&dir, "held-hole").await;
+        let (tx, rx) = channel::<DataMessage>(4);
+        send_one(&tx, 0, Bytes::from(vec![0xAB; 20])).await;
+        send_held(&tx, 40, SIZE - 40).await;
+        drop(tx);
+
+        let err = lore_storage::defragment::write_to_file(file, SIZE, rx)
+            .await
+            .expect_err("a hole should be rejected");
+        assert!(
+            err.to_string().contains("covers 80 of 100 bytes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A hole counts toward the file, and reads as zeros where the target held content
+    /// before: a file written in place, or one an earlier write left behind.
+    #[tokio::test]
+    async fn a_hole_reads_as_zeros_in_a_target_that_held_content() {
+        let dir = TempDir::new("lore-storage-sink-test-");
+        let path = dir.path().join("reused");
+        std::fs::write(&path, vec![0xEE; SIZE]).expect("write the earlier content");
+        let (file, _) = lore_storage::defragment::open_file_write(&path, SIZE, false, false)
+            .await
+            .expect("open the target");
+        let (tx, rx) = channel::<DataMessage>(4);
+        send_one(&tx, 0, Bytes::from(vec![0xAB; 30])).await;
+        tx.send(DataMessage::Hole(30, 50)).await.expect("send");
+        send_one(&tx, 80, Bytes::from(vec![0xCD; SIZE - 80])).await;
+        drop(tx);
+
+        lore_storage::defragment::write_to_file(file.clone(), SIZE, rx)
+            .await
+            .expect("a hole covers its range");
+
+        let contents = file.read_exact_at(SIZE, 0).await.expect("read back");
+        assert_eq!(&contents[..30], &[0xAB; 30]);
+        assert_eq!(&contents[30..80], &[0; 50]);
+        assert_eq!(&contents[80..], &[0xCD; SIZE - 80]);
     }
 
     #[tokio::test]
@@ -354,6 +451,440 @@ mod write_to_file {
             err.to_string().contains("overflow"),
             "unexpected error: {err}"
         );
+    }
+}
+
+/// A file opened for an unbuffered write is unbuffered on Windows only.
+#[tokio::test]
+async fn an_unbuffered_open_is_unbuffered_on_windows_only() {
+    let dir = lore_base::test_util::TempDir::new("lore-storage-unbuffered-open-");
+    let (_file, unbuffered) = open_file_write(dir.path().join("file"), 100, false, true)
+        .await
+        .expect("open the file");
+    assert_eq!(unbuffered, cfg!(target_family = "windows"));
+}
+
+#[cfg(target_family = "windows")]
+mod write_unbuffered {
+    use std::path::Path;
+
+    use lore_base::test_util::TempDir;
+    use lore_io::unbuffered::test_util::Refusal;
+    use lore_io::unbuffered::test_util::refuse_unbuffered;
+
+    use super::*;
+
+    const SECTOR: u64 = lore_io::UNBUFFERED_ALIGNMENT as u64;
+
+    /// A deterministic stream of numbers, so a failing case repeats.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    /// `size` bytes of content that differ from byte to byte.
+    fn content(size: u64) -> Vec<u8> {
+        (0..size).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// `size` bytes cut into pieces at points `numbers` picks, short ones among them, each a hole
+    /// with chance 1 in `hole_in`, in an order `numbers` picks: offset, length, and whether a hole.
+    fn pieces(numbers: &mut Numbers, size: u64, hole_in: u64) -> Vec<(u64, u64, bool)> {
+        let mut pieces = Vec::new();
+        let mut offset = 0;
+        while offset < size {
+            let len = match numbers.below(4) {
+                0 => 1 + numbers.below(3 * SECTOR / 2),
+                _ => 1 + numbers.below(40_000),
+            }
+            .min(size - offset);
+            pieces.push((offset, len, numbers.below(hole_in) == 0));
+            offset += len;
+        }
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, numbers.below(i as u64 + 1) as usize);
+        }
+        pieces
+    }
+
+    /// Lands `write` on `disk` as an unbuffered write lands: at its offset, its parts, then zeros to
+    /// the end of the sector. Counts each sector it writes in `writes_of`.
+    fn land(disk: &mut Vec<u8>, writes_of: &mut [u32], size: u64, write: &SectorWrite) {
+        assert!(
+            write.offset.is_multiple_of(SECTOR),
+            "a write starts on a sector"
+        );
+        let len: u64 = write.parts.0.iter().map(|part| part.len() as u64).sum();
+        let end = write.offset + len;
+        assert!(
+            end.is_multiple_of(SECTOR) || end == size,
+            "a write ends on a sector or at the end of the file"
+        );
+        let padded = end.next_multiple_of(SECTOR) as usize;
+        if disk.len() < padded {
+            disk.resize(padded, 0);
+        }
+        let mut at = write.offset as usize;
+        for part in &write.parts.0 {
+            disk[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        disk[at..padded].fill(0);
+        for sector in write.offset / SECTOR..end.div_ceil(SECTOR) {
+            writes_of[sector as usize] += 1;
+        }
+    }
+
+    /// Leaves and holes cut at any byte, short ones among them, taken in any order, are written in
+    /// writes that start on a sector and end on one or at the end of the file: every sector that
+    /// holds content once, no sector twice, and no piece left over.
+    #[test]
+    fn leaves_cut_anywhere_and_taken_in_any_order_write_each_sector_once() {
+        let mut numbers = Numbers(7);
+        for size in [1, 100, SECTOR, SECTOR + 1, 2 * SECTOR - 1, 70_000, 300_001] {
+            let expected = content(size);
+            for _ in 0..200 {
+                let pieces = pieces(&mut numbers, size, 5);
+                let mut sectors = PartialSectors::new(size);
+                let mut disk = Vec::new();
+                let mut writes_of = vec![0u32; size.div_ceil(SECTOR) as usize];
+                let mut writes = Vec::new();
+                for &(offset, len, hole) in &pieces {
+                    let data = (!hole).then(|| {
+                        Bytes::copy_from_slice(&expected[offset as usize..(offset + len) as usize])
+                    });
+                    sectors.take(offset, len, data, None, &mut writes);
+                    for write in writes.drain(..) {
+                        land(&mut disk, &mut writes_of, size, &write);
+                    }
+                }
+                assert!(sectors.is_empty(), "every partial sector is completed");
+                disk.resize(size.next_multiple_of(SECTOR) as usize, 0);
+                assert_eq!(
+                    &disk[..size as usize],
+                    &with_holes(&expected, &pieces)[..],
+                    "size {size}"
+                );
+                for (sector, writes) in writes_of.iter().enumerate() {
+                    let start = sector as u64 * SECTOR;
+                    let holds_data = pieces.iter().any(|&(offset, len, hole)| {
+                        !hole && offset < start + SECTOR && offset + len > start
+                    });
+                    assert!(
+                        *writes <= 1,
+                        "sector {sector} of {size} written {writes} times"
+                    );
+                    if holds_data {
+                        assert_eq!(*writes, 1, "sector {sector} of {size} holds content");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The part of a leaf kept in a sector it shares with a leaf that has not arrived holds none of
+    /// the leaf's budget: all of it goes with the leaf's write, so kept pieces cannot hold the
+    /// budget the leaves they wait for need to be fetched.
+    #[tokio::test]
+    async fn a_kept_sector_piece_holds_no_fragment_budget() {
+        let budget: &'static Semaphore = Box::leak(Box::new(Semaphore::new(1024)));
+        let size = 3 * SECTOR;
+        let first = 5_000;
+        let expected = content(size);
+        let mut sectors = PartialSectors::new(size);
+        let mut writes = Vec::new();
+        let permit = budget
+            .acquire_many(fragment_permit_count(first as usize))
+            .await
+            .expect("permit");
+        sectors.take(
+            0,
+            first,
+            Some(Bytes::copy_from_slice(&expected[..first as usize])),
+            Some(permit),
+            &mut writes,
+        );
+        assert_eq!(writes.len(), 1, "the first sector is written");
+        assert_eq!(
+            budget.available_permits(),
+            1024 - fragment_permit_count(first as usize) as usize,
+            "the leaf's write holds all its budget"
+        );
+        writes.clear();
+        assert!(!sectors.is_empty(), "the leaf's tail is kept");
+        assert_eq!(
+            budget.available_permits(),
+            1024,
+            "the piece kept holds no budget"
+        );
+
+        let permit = budget
+            .acquire_many(fragment_permit_count((size - first) as usize))
+            .await
+            .expect("permit");
+        sectors.take(
+            first,
+            size - first,
+            Some(Bytes::copy_from_slice(&expected[first as usize..])),
+            Some(permit),
+            &mut writes,
+        );
+        assert!(sectors.is_empty(), "the second leaf completes the sector");
+        assert_eq!(writes.len(), 1, "one write of the rest of the file");
+        assert_eq!(
+            budget.available_permits(),
+            1024 - fragment_permit_count((size - first) as usize) as usize,
+            "the second leaf's write holds all its budget"
+        );
+        writes.clear();
+        assert_eq!(budget.available_permits(), 1024, "all budget is released");
+
+        let mut sectors = PartialSectors::new(size);
+        let permit = budget
+            .acquire_many(fragment_permit_count(100))
+            .await
+            .expect("permit");
+        sectors.take(
+            10,
+            100,
+            Some(Bytes::copy_from_slice(&expected[10..110])),
+            Some(permit),
+            &mut writes,
+        );
+        assert!(writes.is_empty(), "a leaf inside one sector makes no write");
+        assert!(!sectors.is_empty(), "the leaf is kept");
+        assert_eq!(
+            budget.available_permits(),
+            1024,
+            "a leaf that makes no write releases its budget at once"
+        );
+    }
+
+    /// A write of `len` bytes at `offset`, of one part and no budget.
+    fn write_at(offset: u64, len: u64) -> SectorWrite {
+        SectorWrite {
+            offset,
+            parts: WriteParts(smallvec::smallvec![Bytes::from(vec![0u8; len as usize])]),
+            permits: smallvec::SmallVec::new(),
+        }
+    }
+
+    /// The next write is the ready write of lowest offset, merged with the writes that continue it
+    /// until a gap, or until one more would take it past the buffer a pool thread keeps.
+    #[test]
+    fn the_next_write_merges_a_contiguous_run_within_the_retained_buffer() {
+        let cap = lore_io::PADDED_WRITE_RETAINED as u64;
+        let mut ready = vec![
+            write_at(3 * SECTOR, SECTOR),
+            write_at(0, SECTOR),
+            write_at(10 * SECTOR, SECTOR),
+            write_at(SECTOR, 2 * SECTOR),
+        ];
+        let merged = next_write(&mut ready).expect("a write");
+        assert_eq!(merged.offset, 0, "the lowest offset goes first");
+        assert_eq!(merged.parts.0.len(), 3, "the run up to the gap is merged");
+        let next = next_write(&mut ready).expect("a write");
+        assert_eq!(next.offset, 10 * SECTOR, "the write past the gap goes next");
+        assert!(next_write(&mut ready).is_none(), "nothing is left");
+
+        let mut ready = vec![
+            write_at(0, cap - SECTOR),
+            write_at(cap - SECTOR, 2 * SECTOR),
+        ];
+        let first = next_write(&mut ready).expect("a write");
+        assert_eq!(
+            first.parts.0.len(),
+            1,
+            "a merge past the buffer is not made"
+        );
+        assert_eq!(ready.len(), 1, "the write that does not fit waits");
+    }
+
+    /// A target opened unbuffered, the way the materialization path opens one.
+    async fn target(path: &Path, size: u64) -> IoFile {
+        let (file, unbuffered) =
+            lore_storage::defragment::open_file_write(path, size as usize, false, true)
+                .await
+                .expect("open the target");
+        assert!(unbuffered, "the volume takes unbuffered writes");
+        file
+    }
+
+    /// Delivers `pieces` of `content` to a sink writing `file` at `path`, as the fetch pool does,
+    /// and answers what the sink returns.
+    async fn deliver(
+        file: IoFile,
+        path: &Path,
+        content: &[u8],
+        pieces: &[(u64, u64, bool)],
+    ) -> Result<(), StorageError> {
+        let (tx, rx) = channel::<DataMessage>(PIPELINE_DATA_CHANNEL_SIZE);
+        let sink = lore_base::lore_spawn!(lore_storage::defragment::write_unbuffered(
+            file,
+            path.to_path_buf(),
+            content.len(),
+            rx,
+        ));
+        for &(offset, len, hole) in pieces {
+            let message = if hole {
+                DataMessage::Hole(offset as usize, len)
+            } else {
+                let payload =
+                    Bytes::copy_from_slice(&content[offset as usize..(offset + len) as usize]);
+                let permit = fragment_limiter()
+                    .acquire_many(fragment_permit_count(payload.len()))
+                    .await
+                    .expect("permit");
+                DataMessage::Payload(offset as usize, payload, permit)
+            };
+            if tx.send(message).await.is_err() {
+                break;
+            }
+        }
+        drop(tx);
+        sink.await.expect("the sink ends")
+    }
+
+    /// The content with the ranges of the holes among `pieces` zeroed.
+    fn with_holes(content: &[u8], pieces: &[(u64, u64, bool)]) -> Vec<u8> {
+        let mut want = content.to_vec();
+        for &(offset, len, hole) in pieces {
+            if hole {
+                want[offset as usize..(offset + len) as usize].fill(0);
+            }
+        }
+        want
+    }
+
+    /// A file written unbuffered holds its content and its exact length, whatever order its
+    /// leaves and holes arrive in.
+    #[tokio::test]
+    async fn an_unbuffered_file_holds_its_content_whatever_order_its_leaves_arrive() {
+        let dir = TempDir::new("lore-storage-unbuffered-");
+        let size = 300_001;
+        let content = content(size);
+        let mut numbers = Numbers(11);
+        for round in 0..4 {
+            let pieces = pieces(&mut numbers, size, 7);
+            let path = dir.path().join(format!("file-{round}"));
+            deliver(target(&path, size).await, &path, &content, &pieces)
+                .await
+                .expect("the sink writes the file");
+            assert_eq!(
+                std::fs::read(&path).expect("read the file"),
+                with_holes(&content, &pieces),
+                "round {round}"
+            );
+        }
+    }
+
+    /// A file whose leaves fall short of its size fails rather than leaving zeros at its end.
+    #[tokio::test]
+    async fn an_unbuffered_file_short_of_its_content_fails() {
+        let dir = TempDir::new("lore-storage-unbuffered-");
+        let path = dir.path().join("short");
+        let size = 3 * SECTOR + 10;
+        let content = content(size);
+        deliver(
+            target(&path, size).await,
+            &path,
+            &content,
+            &[(0, SECTOR + 7, false), (2 * SECTOR + 3, SECTOR, false)],
+        )
+        .await
+        .expect_err("the content does not cover the file");
+    }
+
+    /// A leaf or a hole that reaches past the end of the file fails rather than growing it.
+    #[tokio::test]
+    async fn an_unbuffered_delivery_past_the_end_of_the_file_fails() {
+        let dir = TempDir::new("lore-storage-unbuffered-bounds-");
+        let size = 2 * SECTOR + 10;
+        for (round, hole) in [false, true].into_iter().enumerate() {
+            let path = dir.path().join(format!("file-{round}"));
+            let (tx, rx) = channel::<DataMessage>(4);
+            let sink = lore_base::lore_spawn!(lore_storage::defragment::write_unbuffered(
+                target(&path, size).await,
+                path.clone(),
+                size as usize,
+                rx,
+            ));
+            let past = SECTOR as usize..(size + 1) as usize;
+            let message = if hole {
+                DataMessage::Hole(past.start, past.len() as u64)
+            } else {
+                let permit = fragment_limiter()
+                    .acquire_many(fragment_permit_count(past.len()))
+                    .await
+                    .expect("permit");
+                DataMessage::Payload(
+                    past.start,
+                    Bytes::from(content(size + 1)).slice(past),
+                    permit,
+                )
+            };
+            tx.send(message).await.expect("send the delivery");
+            drop(tx);
+            sink.await
+                .expect("the sink ends")
+                .expect_err("the delivery reaches past the end of the file");
+            assert_eq!(
+                std::fs::metadata(&path).expect("stat the file").len(),
+                size,
+                "the file keeps its size"
+            );
+        }
+    }
+
+    /// A volume that refuses unbuffered writes has the file written through the file cache: the
+    /// refused write, those after it and the partial sectors kept, counted as a fallback.
+    #[tokio::test]
+    async fn a_refused_unbuffered_write_has_the_file_written_through_the_file_cache() {
+        let dir = TempDir::new("lore-storage-unbuffered-refused-write-");
+        refuse_unbuffered(dir.path(), Refusal::Write);
+        let size = 100_003;
+        let content = content(size);
+        let pieces = pieces(&mut Numbers(13), size, 6);
+        let path = dir.path().join("file");
+        let before = lore_io::unbuffered_fallbacks();
+        deliver(target(&path, size).await, &path, &content, &pieces)
+            .await
+            .expect("the file is written through the file cache");
+        assert_eq!(
+            std::fs::read(&path).expect("read the file"),
+            with_holes(&content, &pieces)
+        );
+        assert!(
+            lore_io::unbuffered_fallbacks() > before,
+            "the fallback is counted"
+        );
+    }
+
+    /// A volume that refuses unbuffered opens has the file opened through the file cache, and so
+    /// does a sparse write, whose holes an unbuffered write would not leave.
+    #[tokio::test]
+    async fn a_refused_or_sparse_unbuffered_open_opens_the_file_through_the_file_cache() {
+        let dir = TempDir::new("lore-storage-unbuffered-refused-open-");
+        let refused = dir.path().join("refused");
+        std::fs::create_dir(&refused).expect("create the refused directory");
+        refuse_unbuffered(&refused, Refusal::Open);
+        let (_file, unbuffered) =
+            lore_storage::defragment::open_file_write(refused.join("file"), 100, false, true)
+                .await
+                .expect("open through the file cache");
+        assert!(!unbuffered, "a refused open is not unbuffered");
+        let (_file, unbuffered) =
+            lore_storage::defragment::open_file_write(dir.path().join("sparse"), 100, true, true)
+                .await
+                .expect("open sparse");
+        assert!(!unbuffered, "a sparse file is not unbuffered");
     }
 }
 
@@ -490,7 +1021,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -531,7 +1062,7 @@ mod defragment_integration {
         }
         let root_address = put_list(&store, partition, context, &refs, offset).await;
 
-        let options = ReadOptions::default().no_verify().with_decompress();
+        let options = ReadOptions::default().with_decompress();
         let (root_fragment, root_buffer) = lore_storage::read::load_fragment(
             store.clone(),
             partition,
@@ -552,6 +1083,7 @@ mod defragment_integration {
             0..offset,
             DefragmentSink::Stream { sender },
             options,
+            None,
             None,
         );
         let consumer = async move {
@@ -592,7 +1124,8 @@ mod defragment_integration {
             partition,
             leaf_rx,
             data_tx,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
+            None,
             None,
         ));
 
@@ -688,7 +1221,8 @@ mod defragment_integration {
             partition,
             leaf_rx,
             data_tx,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
+            None,
             None,
         ));
 
@@ -781,7 +1315,7 @@ mod defragment_integration {
         let permit = budget.try_acquire().expect("an idle budget has a permit");
         let (sender, _receiver) = channel::<Result<Bytes, StorageError>>(1);
 
-        let handover = send_payload(&sender, Bytes::new(), permit);
+        let handover = send_payload(&sender, Bytes::new(), Some(permit));
         let send = sender.send(Ok(Bytes::new()));
         assert!(
             size_of_val(&handover) < size_of_val(&send),
@@ -820,7 +1354,7 @@ mod defragment_integration {
         }
         let root_address = put_list(&store, partition, context, &refs, offset).await;
 
-        let options = ReadOptions::default().no_verify().with_decompress();
+        let options = ReadOptions::default().with_decompress();
         let (root_fragment, root_buffer) = lore_storage::read::load_fragment(
             store.clone(),
             partition,
@@ -831,10 +1365,14 @@ mod defragment_integration {
         .await
         .expect("load root list");
 
-        let file =
-            lore_storage::defragment::open_file_write(dir.path().join("truncated.bin"), PAYLOAD)
-                .await
-                .expect("create target file");
+        let (file, _) = lore_storage::defragment::open_file_write(
+            dir.path().join("truncated.bin"),
+            PAYLOAD,
+            false,
+            false,
+        )
+        .await
+        .expect("create target file");
 
         let err = defragment_pipeline(
             store.clone(),
@@ -846,8 +1384,10 @@ mod defragment_integration {
             DefragmentSink::File {
                 file,
                 size: PAYLOAD,
+                unbuffered: None,
             },
             options,
+            None,
             None,
         )
         .await
@@ -870,6 +1410,16 @@ mod defragment_integration {
 
     #[async_trait::async_trait]
     impl ImmutableStore for CountingGetStore {
+        /// Joins the claim of the store this one wraps.
+        async fn hold_for_command(
+            self: std::sync::Arc<Self>,
+        ) -> std::result::Result<
+            Option<lore_storage::local::store_lock::StoreGuard>,
+            lore_storage::StoreError,
+        > {
+            lore_storage::ImmutableStore::hold_for_command(self.inner.clone()).await
+        }
+
         async fn get(
             self: Arc<Self>,
             partition: Partition,
@@ -962,8 +1512,8 @@ mod defragment_integration {
             None
         }
 
-        async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
-            self.inner.clone().flush(sync_data).await
+        async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
+            self.inner.clone().flush(options).await
         }
 
         async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
@@ -976,7 +1526,7 @@ mod defragment_integration {
             source_address: Address,
             destination_partition: Partition,
             destination_context: Context,
-            durable: bool,
+            behavior: CopyBehavior,
         ) -> Result<(), StoreError> {
             self.inner
                 .clone()
@@ -985,7 +1535,7 @@ mod defragment_integration {
                     source_address,
                     destination_partition,
                     destination_context,
-                    durable,
+                    behavior,
                 )
                 .await
         }
@@ -1043,7 +1593,7 @@ mod defragment_integration {
             gets: gets.clone(),
         });
 
-        let options = ReadOptions::default().no_verify().with_decompress();
+        let options = ReadOptions::default().with_decompress();
         let (root_fragment, root_buffer) = lore_storage::read::load_fragment(
             store.clone(),
             partition,
@@ -1068,6 +1618,7 @@ mod defragment_integration {
             leaf_tx,
             options,
             None,
+            None,
         )
         .await
         .expect("an abandoned walk is not a failure");
@@ -1076,6 +1627,80 @@ mod defragment_integration {
             gets.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "an abandoned walk must not load a single list node"
+        );
+    }
+
+    /// A level holding a hole is a level of leaves, which the walk sends on without loading one
+    /// of them to learn what tier it is, the hole included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_level_holding_a_hole_is_walked_without_a_load() {
+        let (_dir, inner) = make_store().await;
+        let partition = Partition::from([0x1D; 16]);
+        let context = Context::from([0x1D; 16]);
+        let (leaf_a, _) = put_leaf(&inner, partition, context, vec![0xAA; 100]).await;
+        let (leaf_b, _) = put_leaf(&inner, partition, context, vec![0xBB; 100]).await;
+        let hole = Address {
+            hash: Hash::default(),
+            context,
+        };
+        let root_address = put_list(
+            &inner,
+            partition,
+            context,
+            &refs_at(&[(leaf_a, 0), (hole, 100), (leaf_b, 1 << 30)]),
+            (1 << 30) + 100,
+        )
+        .await;
+
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store: Arc<dyn ImmutableStore> = Arc::new(CountingGetStore {
+            inner,
+            gets: gets.clone(),
+        });
+        let options = ReadOptions::default().with_decompress();
+        let (root_fragment, root_buffer) = lore_storage::read::load_fragment(
+            store.clone(),
+            partition,
+            root_address,
+            options,
+            None,
+        )
+        .await
+        .expect("load root list");
+        gets.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let (leaf_tx, mut leaf_rx) = channel::<LeafReference>(4);
+        walk_fragment_tree(
+            store,
+            partition,
+            root_address,
+            root_fragment,
+            root_buffer,
+            0..(1 << 30) + 100,
+            leaf_tx,
+            options,
+            None,
+            None,
+        )
+        .await
+        .expect("walk the level");
+
+        let mut sent = Vec::new();
+        while let Some(leaf) = leaf_rx.recv().await {
+            sent.push((leaf.hash.is_zero(), leaf.target_offset, leaf.expected_size));
+        }
+        assert_eq!(
+            sent,
+            [
+                (false, 0, 100),
+                (true, 100, (1 << 30) - 100),
+                (false, 1 << 30, 100)
+            ]
+        );
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a level holding a hole is known to hold leaves without a load"
         );
     }
 
@@ -1102,7 +1727,7 @@ mod defragment_integration {
             gets: gets.clone(),
         });
 
-        let options = ReadOptions::default().no_verify().with_decompress();
+        let options = ReadOptions::default().with_decompress();
         let (root_fragment, root_buffer) = lore_storage::read::load_fragment(
             store.clone(),
             partition,
@@ -1124,6 +1749,7 @@ mod defragment_integration {
             0..total,
             leaf_tx,
             options,
+            None,
             None,
         ));
 
@@ -1174,7 +1800,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1260,7 +1886,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1327,7 +1953,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1371,7 +1997,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1414,7 +2040,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1458,7 +2084,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1492,21 +2118,19 @@ mod defragment_integration {
             hash: hash::hash_slice(stub.as_ref()),
             context,
         };
-        store
-            .clone()
-            .put(
-                partition,
-                sub_empty,
-                Fragment {
-                    flags: FragmentFlags::PayloadFragmented.bits(),
-                    size_payload: stub.len() as u32,
-                    size_content: 100,
-                },
-                Some(stub),
-                false,
-            )
-            .await
-            .expect("put empty sublist");
+        lore_storage::test_util::accepting_unvalidated_puts(store.clone().put(
+            partition,
+            sub_empty,
+            Fragment {
+                flags: FragmentFlags::PayloadFragmented.bits(),
+                size_payload: stub.len() as u32,
+                size_content: 100,
+            },
+            Some(stub),
+            false,
+        ))
+        .await
+        .expect("put empty sublist");
         let sub_b = put_list(&store, partition, context, &refs_at(&[(leaf_b, 100)]), 100).await;
         let root = put_list(
             &store,
@@ -1525,7 +2149,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1554,7 +2178,14 @@ mod defragment_integration {
         // The root's own entries are strictly increasing, so the only fault in this tree is
         // the one under test. A root placing both sublists at the same offset would be
         // rejected for that instead, before either is ever loaded.
-        let sub_zero = put_list(&store, partition, context, &refs_at(&[(leaf_b, 0)]), 0).await;
+        let sub_zero = lore_storage::test_util::accepting_unvalidated_puts(put_list(
+            &store,
+            partition,
+            context,
+            &refs_at(&[(leaf_b, 0)]),
+            0,
+        ))
+        .await;
         let sub_a = put_list(&store, partition, context, &refs_at(&[(leaf_a, 100)]), 100).await;
         let root = put_list(
             &store,
@@ -1573,7 +2204,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1585,11 +2216,9 @@ mod defragment_integration {
         );
     }
 
-    /// A zero hash in a list addresses zero-length content, which is never a fragment.
-    /// `load_fragment` answers it with a default `Fragment`, so an unchecked entry in the
-    /// first position would make a level of intermediate references read as leaves.
+    /// A zero hash in a list is a hole: nothing is loaded for it, and it reads as zeros.
     #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_a_zero_hash_in_a_fragment_list() {
+    async fn reads_a_hole_in_a_fragment_list_as_zeros() {
         let (dir, store) = make_store().await;
         let partition = Partition::from([0x0D; 16]);
         let context = Context::from([0x0D; 16]);
@@ -1609,29 +2238,26 @@ mod defragment_integration {
         .await;
 
         let out_path = dir.join("zero-hash.bin");
-        let err = lore_storage::read::read_into_file(
+        lore_storage::read::read_into_file(
             store.clone(),
             partition,
             root,
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
-        .expect_err("a zero hash in a list should be rejected");
+        .expect("a hole reads as zeros");
 
-        assert!(
-            err.to_string()
-                .contains("entry 1 at content offset 100 has a zero hash"),
-            "unexpected error: {err}"
-        );
+        let mut expected = vec![0xAA; 100];
+        expected.resize(200, 0);
+        assert_eq!(std::fs::read(&out_path).expect("read the output"), expected);
     }
 
-    /// The same rule where the zero hash stands in the intermediate position: a sibling
-    /// of a real sublist. The load answers with an empty default fragment, so without
-    /// the check the entry is reported as an empty sublist rather than as what it is.
+    /// A hole is only ever a leaf: a level holding one is a level of leaves, so a sublist
+    /// beside a hole is refused when its fetch finds a list where a leaf belongs.
     #[tokio::test(flavor = "multi_thread")]
     async fn rejects_a_zero_hash_among_intermediate_entries() {
         let (dir, store) = make_store().await;
@@ -1662,23 +2288,22 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
         .expect_err("a zero hash among intermediate entries should be rejected");
 
         assert!(
-            err.to_string()
-                .contains("entry at content offset 100 has a zero hash"),
+            err.to_string().contains("expected leaf fragment"),
             "unexpected error: {err}"
         );
     }
 
-    /// The same rule one level down, where the sublist reaches `walk_leaf_level`
-    /// straight from `walk_intermediate_level` and never passes the root's check.
+    /// One level down, where the sublist reaches `walk_leaf_level` straight from
+    /// `walk_intermediate_level`: a sublist that is one hole reads as zeros.
     #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_a_zero_hash_inside_a_sublist() {
+    async fn reads_a_sublist_that_is_one_hole_as_zeros() {
         let (dir, store) = make_store().await;
         let partition = Partition::from([0x0E; 16]);
         let context = Context::from([0x0E; 16]);
@@ -1701,23 +2326,22 @@ mod defragment_integration {
         .await;
 
         let out_path = dir.join("zero-hash-sublist.bin");
-        let err = lore_storage::read::read_into_file(
+        lore_storage::read::read_into_file(
             store.clone(),
             partition,
             root,
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
-        .expect_err("a zero hash inside a sublist should be rejected");
+        .expect("a sublist that is one hole reads as zeros");
 
-        assert!(
-            err.to_string().contains("has a zero hash"),
-            "unexpected error: {err}"
-        );
+        let mut expected = vec![0xAA; 100];
+        expected.resize(200, 0);
+        assert_eq!(std::fs::read(&out_path).expect("read the output"), expected);
     }
 
     /// The other half of the same acceptance: an empty list at the root, where there is
@@ -1734,21 +2358,19 @@ mod defragment_integration {
             hash: hash::hash_slice(stub.as_ref()),
             context,
         };
-        store
-            .clone()
-            .put(
-                partition,
-                root,
-                Fragment {
-                    flags: FragmentFlags::PayloadFragmented.bits(),
-                    size_payload: stub.len() as u32,
-                    size_content: 100,
-                },
-                Some(stub),
-                false,
-            )
-            .await
-            .expect("put empty root list");
+        lore_storage::test_util::accepting_unvalidated_puts(store.clone().put(
+            partition,
+            root,
+            Fragment {
+                flags: FragmentFlags::PayloadFragmented.bits(),
+                size_payload: stub.len() as u32,
+                size_content: 100,
+            },
+            Some(stub),
+            false,
+        ))
+        .await
+        .expect("put empty root list");
 
         let out_path = dir.join("empty-root.bin");
         let err = lore_storage::read::read_into_file(
@@ -1758,7 +2380,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1802,7 +2424,7 @@ mod defragment_integration {
             &out_path,
             ".tmp",
             None,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
             None,
         )
         .await
@@ -1816,7 +2438,7 @@ mod defragment_integration {
 
     /// A payload must stay charged to the fragment budget until the caller has taken
     /// it. Releasing at load bounds only the fetch, leaving the payloads themselves to
-    /// pile up in a queue sized for 262,144 of them.
+    /// pile up in a queue sized for 262,144 of them under the default budget.
     ///
     /// Budget for two payloads, four leaves, and a caller that stops consuming: the
     /// pipeline must run out of budget and stay out of it. With the permit released at
@@ -1862,7 +2484,8 @@ mod defragment_integration {
             partition,
             leaf_rx,
             data_tx,
-            ReadOptions::default().no_verify(),
+            ReadOptions::default(),
+            None,
             None,
         ));
 
@@ -1909,5 +2532,320 @@ mod defragment_integration {
             charged,
             "every permit must come back once the payloads are delivered"
         );
+    }
+
+    /// Stores `part` in `mode` under the hash of its content, returning the fragment and payload
+    /// stored; `NoCompression` stores it as it is.
+    async fn put_stored_leaf(
+        store: &Arc<dyn ImmutableStore>,
+        partition: Partition,
+        context: Context,
+        part: &[u8],
+        mode: lore_storage::CompressionMode,
+    ) -> (Address, Fragment, Bytes) {
+        let raw = Fragment {
+            flags: 0,
+            size_payload: part.len() as u32,
+            size_content: part.len() as u64,
+        };
+        let (fragment, payload) = match mode {
+            lore_storage::CompressionMode::NoCompression => (raw, Bytes::copy_from_slice(part)),
+            mode => lore_storage::compress(raw, part, mode).expect("compress leaf"),
+        };
+        let address = Address {
+            hash: hash::hash_slice(part),
+            context,
+        };
+        store
+            .clone()
+            .put(partition, address, fragment, Some(payload.clone()), false)
+            .await
+            .expect("put leaf");
+        (address, fragment, payload)
+    }
+
+    /// The root list over `entries` for `size_content` bytes, as the leaf pipeline takes it.
+    fn list_over(entries: &[(Address, u64)], size_content: u64) -> (Fragment, Bytes) {
+        let list = Bytes::copy_from_slice(refs_at(entries).as_bytes());
+        let fragment = Fragment {
+            flags: FragmentFlags::PayloadFragmented.bits(),
+            size_payload: list.len() as u32,
+            size_content,
+        };
+        (fragment, list)
+    }
+
+    /// The leaf pipeline delivers every leaf whole and in content order with its fragment: as stored
+    /// without `decompress`, whatever its codec, and expanded with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_pipeline_delivers_leaves_as_the_options_ask() {
+        use lore_storage::CompressionMode;
+
+        let (_dir, store) = make_store().await;
+        let partition = Partition::from([0x0C; 16]);
+        let context = Context::from([0x0C; 16]);
+        let content: Vec<u8> = (0..3 * 4096u32).map(|i| (i % 7) as u8).collect();
+
+        let mut entries = Vec::new();
+        let mut leaves = Vec::new();
+        for (index, mode) in [
+            CompressionMode::Zstd,
+            CompressionMode::Lz4,
+            CompressionMode::NoCompression,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part = &content[index * 4096..(index + 1) * 4096];
+            let (address, fragment, payload) =
+                put_stored_leaf(&store, partition, context, part, mode).await;
+            entries.push((address, (index * 4096) as u64));
+            // Read back local, as the store holds the payload.
+            let held = Fragment {
+                flags: fragment.flags | FragmentFlags::PayloadStoredLocal.bits(),
+                ..fragment
+            };
+            leaves.push((held, payload));
+        }
+        assert_ne!(leaves[0].0.flags & FragmentFlags::PayloadCompressed, 0);
+        assert_ne!(leaves[1].0.flags & FragmentFlags::PayloadCompressed, 0);
+
+        for options in [
+            ReadOptions::default().no_decompress(),
+            ReadOptions::default(),
+        ] {
+            let (fragment, list) = list_over(&entries, content.len() as u64);
+            let (tx, mut rx) = channel(entries.len());
+            defragment_pipeline_leaves(
+                store.clone(),
+                partition,
+                Address::default(),
+                fragment,
+                list,
+                tx,
+                options,
+                None,
+                None,
+            )
+            .await
+            .expect("leaf pipeline");
+
+            let mut delivered = Vec::new();
+            while let Ok(leaf) = rx.try_recv() {
+                delivered.push(leaf.expect("leaf"));
+            }
+            assert_eq!(delivered.len(), 3);
+            for (index, (fragment, payload)) in delivered.into_iter().enumerate() {
+                if options.decompress {
+                    assert_eq!(fragment.flags & FragmentFlags::PayloadCompressed, 0);
+                    assert_eq!(payload, content[index * 4096..(index + 1) * 4096]);
+                } else {
+                    assert_eq!((fragment, payload), leaves[index], "leaf {index} as stored");
+                }
+            }
+        }
+    }
+
+    /// A leaf the store does not hold fails the leaf pipeline rather than ending it short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_pipeline_fails_on_a_missing_leaf() {
+        let (_dir, store) = make_store().await;
+        let partition = Partition::from([0x0D; 16]);
+        let context = Context::from([0x0D; 16]);
+        let (present, _) = put_leaf(&store, partition, context, vec![0xAA; 100]).await;
+        let missing = Address {
+            hash: hash::hash_slice(&[0xBB; 100]),
+            context,
+        };
+
+        let (fragment, list) = list_over(&[(present, 0), (missing, 100)], 200);
+        let (tx, _rx) = channel(2);
+        let result = defragment_pipeline_leaves(
+            store,
+            partition,
+            Address::default(),
+            fragment,
+            list,
+            tx,
+            ReadOptions::default().no_decompress(),
+            None,
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    /// The leaf pipeline sends a hole as a hole, a fragment with no payload covering its length,
+    /// and zeros stored as content as the fragment holding them: the delivery keeps a range with no
+    /// data apart from written zeros.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_pipeline_sends_a_hole_as_a_fragment_with_no_payload() {
+        let (_dir, store) = make_store().await;
+        let partition = Partition::from([0x0E; 16]);
+        let context = Context::from([0x0E; 16]);
+        let (zeros, _) = put_leaf(&store, partition, context, vec![0u8; 100]).await;
+        let hole = Address {
+            hash: Hash::default(),
+            context,
+        };
+
+        let (fragment, list) = list_over(&[(zeros, 0), (hole, 100)], 300);
+        let (tx, mut rx) = channel(2);
+        defragment_pipeline_leaves(
+            store,
+            partition,
+            Address::default(),
+            fragment,
+            list,
+            tx,
+            ReadOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("leaf pipeline");
+
+        let mut delivered = Vec::new();
+        while let Ok(leaf) = rx.try_recv() {
+            delivered.push(leaf.expect("leaf"));
+        }
+        assert_eq!(delivered.len(), 2);
+        let (written, payload) = &delivered[0];
+        assert_ne!(written.size_payload, 0, "written zeros are stored content");
+        assert_eq!(
+            (written.size_content, payload.as_ref()),
+            (100, &[0u8; 100][..])
+        );
+        let (hole, payload) = &delivered[1];
+        assert_eq!(
+            (hole.size_payload, hole.size_content, payload.len()),
+            (0, 200, 0),
+            "a hole is a fragment with no payload"
+        );
+    }
+}
+
+mod whole_leaf {
+    use super::*;
+
+    fn zstd(size_payload: u32, size_content: u64) -> Fragment {
+        Fragment {
+            flags: FragmentFlags::PayloadCompressedZstd.bits(),
+            size_payload,
+            size_content,
+        }
+    }
+
+    /// A whole leaf whose fragment agrees with its parent list and its payload goes out as loaded.
+    #[test]
+    fn a_whole_leaf_goes_out_as_loaded() {
+        let payload = Bytes::from_static(&[7u8; 10]);
+        let leaf = whole_leaf(zstd(10, 64), payload.clone(), 64, 0..64).unwrap();
+        assert_eq!(leaf, (zstd(10, 64), payload));
+    }
+
+    /// A leaf is refused when its fragment states another content size than its parent list, when
+    /// only part of it was asked for, when its payload is not the size its fragment states, or when
+    /// it is uncompressed and its fragment's sizes disagree.
+    #[test]
+    fn a_leaf_that_cannot_go_out_whole_and_as_described_is_refused() {
+        let payload = Bytes::from_static(&[7u8; 10]);
+        let uncompressed = Fragment {
+            flags: 0,
+            size_payload: 10,
+            size_content: 64,
+        };
+        assert!(whole_leaf(zstd(10, 63), payload.clone(), 64, 0..64).is_err());
+        assert!(whole_leaf(zstd(10, 64), payload.clone(), 64, 8..64).is_err());
+        assert!(whole_leaf(zstd(10, 64), payload.clone(), 64, 0..32).is_err());
+        assert!(whole_leaf(zstd(11, 64), payload.clone(), 64, 0..64).is_err());
+        assert!(whole_leaf(uncompressed, payload, 64, 0..64).is_err());
+    }
+}
+
+mod list_checks {
+    use super::*;
+
+    /// An entry at `offset` with a distinct, non-zero hash.
+    fn entry(offset: u64) -> FragmentReference {
+        FragmentReference {
+            hash: lore_storage::hash::hash_slice(&offset.to_le_bytes()),
+            offset_content: offset,
+        }
+    }
+
+    /// The entries a window reaches form one range; a window past the level reaches none.
+    #[test]
+    fn wanted_entries_answers_the_entries_a_window_reaches() {
+        let list = [entry(0), entry(100), entry(200)];
+
+        assert_eq!(
+            wanted_entries(&list, 300, &(50..150)).expect("a valid list"),
+            Some(0..2)
+        );
+        assert_eq!(
+            wanted_entries(&list, 300, &(300..400)).expect("a valid list"),
+            None
+        );
+    }
+
+    /// A zero hash is a hole, which spans its window as any entry does, larger than a fragment
+    /// or not.
+    #[test]
+    fn wanted_entries_takes_a_zero_hash_as_a_hole() {
+        let list = [
+            entry(0),
+            FragmentReference {
+                hash: Hash::default(),
+                offset_content: 100,
+            },
+            entry(1 << 30),
+        ];
+
+        assert_eq!(
+            wanted_entries(&list, (1 << 30) + 100, &(50..1000)).expect("a valid list"),
+            Some(0..2)
+        );
+        assert_eq!(
+            wanted_entries(&list, (1 << 30) + 100, &(1 << 30..(1 << 30) + 1))
+                .expect("a valid list"),
+            Some(2..3)
+        );
+    }
+
+    /// A sublist covers exactly the window its parent's list gives it: one that starts at the
+    /// parent's offset and expands to the window passes, and one that falls short fails, as do an
+    /// empty sublist, a window that starts elsewhere than the parent, a reversed window and a
+    /// zero-hash parent.
+    #[test]
+    fn sublist_coverage_requires_the_parents_window() {
+        let parent = entry(100);
+        let sub_list = [entry(100), entry(150)];
+
+        sublist_coverage(&parent, &sub_list, 100, &(100..200)).expect("an exact sublist");
+        let err = sublist_coverage(&parent, &sub_list, 90, &(100..200))
+            .expect_err("a sublist that falls short");
+        assert!(
+            err.to_string().contains("expands to 90 bytes"),
+            "unexpected error: {err}"
+        );
+
+        assert!(sublist_coverage(&parent, &[], 100, &(100..200)).is_err());
+        let reversed = Range {
+            start: 100,
+            end: 50,
+        };
+        assert!(sublist_coverage(&parent, &sub_list, 100, &reversed).is_err());
+        let err = sublist_coverage(&parent, &sub_list, 100, &(50..200))
+            .expect_err("a window that starts before the parent's offset");
+        assert!(
+            err.to_string().contains("given the window 50..200"),
+            "unexpected error: {err}"
+        );
+        let zero = FragmentReference {
+            hash: Hash::default(),
+            offset_content: 100,
+        };
+        assert!(sublist_coverage(&zero, &sub_list, 100, &(100..200)).is_err());
     }
 }

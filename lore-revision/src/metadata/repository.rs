@@ -23,9 +23,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::event::EventError;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -34,6 +32,11 @@ use crate::metadata::MetadataType;
 use crate::metadata::store_binary_payload;
 use crate::repository;
 use crate::repository::RepositoryContext;
+
+/// The key holding the extensions whose files are unmergeable, a comma-separated list that
+/// [`UnmergeableExtensions`](crate::unmergeable::UnmergeableExtensions) parses. Absent or empty,
+/// no extension is unmergeable.
+pub const UNMERGEABLE: &str = "unmergeable";
 
 /// Keys that cannot be modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
@@ -75,19 +78,6 @@ pub enum RepositoryMetadataError {
     NotAuthorized,
     NotSupported,
     FileNotFound,
-}
-
-impl EventError for RepositoryMetadataError {
-    fn translated(&self) -> LoreError {
-        match self {
-            RepositoryMetadataError::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn is_read_only_key(key: &str) -> bool {
@@ -134,17 +124,14 @@ async fn fetch_metadata_hash(
 /// Collect all addresses referenced by a metadata blob: the blob itself plus any binary
 /// (Address-typed) values it contains.
 fn collect_metadata_addresses(metadata: &Metadata, metadata_hash: Hash) -> Vec<Address> {
-    let mut addresses = vec![Address {
-        hash: metadata_hash,
-        context: Context::default(),
-    }];
-
-    metadata.walk(|_key: &[u8], value: &[u8], value_type: MetadataType| {
-        if value_type == MetadataType::Address && value.len() == std::mem::size_of::<Address>() {
-            addresses.push(value.into());
-        }
-    });
-
+    let mut addresses = metadata.address_values();
+    addresses.insert(
+        0,
+        Address {
+            hash: metadata_hash,
+            context: Context::default(),
+        },
+    );
     addresses
 }
 
@@ -160,17 +147,9 @@ async fn ensure_remote_blobs(
         return Ok(());
     }
 
-    let status = storage
-        .query(addresses)
+    let missing = immutable::missing_remote(&storage, addresses)
         .await
         .forward::<RepositoryMetadataError>("querying server for metadata blob existence")?;
-
-    let mut missing = vec![];
-    for (index, value) in status.iter().enumerate() {
-        if *value != 0 && index < addresses.len() {
-            missing.push(addresses[index]);
-        }
-    }
 
     for address in missing {
         let (fragment, payload) =
@@ -205,6 +184,11 @@ async fn commit_metadata_hash(
         .remote()
         .await
         .forward::<RepositoryMetadataError>("remote connection required")?;
+
+    // The upload and the swap below change the remote, which no dry run may.
+    if crate::lore::execution_context().globals().dry_run() {
+        return Ok(());
+    }
 
     let correlation_id = crate::lore::execution_context()
         .globals()

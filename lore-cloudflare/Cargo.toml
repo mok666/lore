@@ -9,13 +9,9 @@ async-trait = { workspace = true }
 # The S3 subset of R2 that the immutable store speaks, and the client that reaches it, are the
 # ones `lore-aws` already has: an R2 bucket is an S3 bucket at a different endpoint. The crate is
 # reused rather than reimplemented so that the two stores cannot drift apart, and so that the
-# request signing, the telemetry and the retry the AWS SDK applies are the same on both.
-aws-sdk-s3 = { version = "1.121.0", default-features = false, features = [
-    "rt-tokio",
-] }
-# Only for `ProvideErrorMetadata`, which is how an S3 failure is told apart from another.
-aws-smithy-types = { version = "1.4.3", default-features = false }
+# request signing, the telemetry and the retry `lore-aws` applies are the same on both.
 bytes = { workspace = true }
+http = { workspace = true }
 libsql = { version = "0.9.30", default-features = false, features = [
     "remote",
     "tls",
@@ -31,10 +27,13 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# The conformance suites (`conformance` / `mutable_conformance`) are behind `lore-storage/test-util`.
+lore-storage = { workspace = true, features = ["test-util"] }
 # The integration tests run against real servers, whose failures the store can only describe by
 # logging: a `StoreError` says `Disconnected` and nothing more. Without a subscriber those events
 # go nowhere, so this is a dev-dependency rather than a runtime one.
 tracing-subscriber = { workspace = true }
+url = { workspace = true }
 
 [features]
 default = []

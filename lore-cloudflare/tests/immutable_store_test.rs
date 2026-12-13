@@ -17,11 +17,11 @@
 
 mod support;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use libsql::Value;
+use lore_aws::aws::s3::ObjectMetadata;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
@@ -194,9 +194,13 @@ async fn an_object_without_a_description_is_not_read() {
     put(&store, partition, address, fragment, &payload).await;
 
     // Overwrite the object with one that carries no fragment, leaving the tables pointing at it.
-    r2.put_object(&object_key(address.hash), payload.clone(), HashMap::new())
-        .await
-        .expect("an object with no metadata can be written");
+    r2.put_object(
+        &object_key(address.hash),
+        payload.clone(),
+        ObjectMetadata::new(),
+    )
+    .await
+    .expect("an object with no metadata can be written");
 
     let error = store
         .clone()

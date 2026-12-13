@@ -11,17 +11,30 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state;
+use lore_revision::state::allow_all_repositories;
+use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::revision::v1::branch_push::*;
 use lore_server::hooks::HookDispatcher;
+use lore_server::hooks::StatusCode;
+use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
+use lore_transport::error::branch_push_error;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use opentelemetry::KeyValue;
 use rand::random;
 use tonic::Request;
 
+use crate::grpc::push_protected::PUSH_PROTECTED;
+use crate::grpc::push_protected::TIERS;
+use crate::grpc::push_protected::Tier;
+use crate::grpc::push_protected::allow_all;
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::FailingLoadStore;
 use crate::store::test_support::test_store_create;
+use crate::util::hook_recorder::Seen;
+use crate::util::hook_recorder::recording_dispatcher;
+use crate::util::hook_recorder::rejecting_dispatcher;
 
 struct TestInstrumentProvider {}
 
@@ -110,22 +123,6 @@ fn make_request(
     request
 }
 
-fn make_service_account_request(
-    repository: RepositoryId,
-    branch: BranchId,
-    revision: Hash,
-) -> Request<BranchPushRequest> {
-    let mut request = make_request(repository, branch, revision, false, false);
-    request
-        .extensions_mut()
-        .insert(lore_server::auth::jwt::AuthorizationToken {
-            user_id: "service-bot".into(),
-            is_service_account: Some(true),
-            ..lore_server::auth::jwt::AuthorizationToken::default()
-        });
-    request
-}
-
 #[tokio::test]
 async fn push_advances_branch_latest() {
     let repository = random::<RepositoryId>();
@@ -144,6 +141,7 @@ async fn push_advances_branch_latest() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let revision = build_revision(&repository_context, Hash::default(), 1).await;
@@ -151,12 +149,15 @@ async fn push_advances_branch_latest() {
         let hook_dispatcher = HookDispatcher::empty();
         let response = handler(
             make_request(repository, main, revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -184,18 +185,22 @@ async fn push_zero_revision_returns_invalid_argument() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
 
         let hook_dispatcher = HookDispatcher::empty();
         let err = handler(
             make_request(repository, main, Hash::default(), false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -224,6 +229,7 @@ async fn push_with_stale_parent_returns_failed_precondition() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let first = build_revision(&repository_context, Hash::default(), 1).await;
@@ -231,12 +237,15 @@ async fn push_with_stale_parent_returns_failed_precondition() {
         let hook_dispatcher = HookDispatcher::empty();
         handler(
             make_request(repository, main, first, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -247,17 +256,68 @@ async fn push_with_stale_parent_returns_failed_precondition() {
         let stale = build_revision(&repository_context, Hash::default(), 2).await;
         let err = handler(
             make_request(repository, main, stale, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
         .expect_err("stale parent push should fail");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            branch_push_error(err.clone()).is_branch_advanced(),
+            "the client must read the refusal as BranchAdvanced: {err:?}"
+        );
+    }))
+    .await;
+}
+
+/// A pre-push hook's `FAILED_PRECONDITION` carries no mark of a push onto a moved latest, so the
+/// client doesn't read it as `BranchAdvanced`.
+#[tokio::test]
+async fn a_pre_push_hooks_failed_precondition_is_no_branch_advanced() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let notification_sender = Arc::new(MockNotificationSender::new());
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let first = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let (hook_dispatcher, _seen) = rejecting_dispatcher(Some(StatusCode::FailedPrecondition));
+        let err = handler(
+            make_request(repository, main, first, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect_err("the hook refuses the push");
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        let read = branch_push_error(err);
+        assert!(read.is_internal(), "{read:?}");
     }))
     .await;
 }
@@ -281,6 +341,7 @@ async fn force_push_overrides_stale_parent() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let first = build_revision(&repository_context, Hash::default(), 1).await;
@@ -288,12 +349,15 @@ async fn force_push_overrides_stale_parent() {
         let hook_dispatcher = HookDispatcher::empty();
         handler(
             make_request(repository, main, first, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -302,12 +366,15 @@ async fn force_push_overrides_stale_parent() {
         let stale = build_revision(&repository_context, Hash::default(), 2).await;
         let response = handler(
             make_request(repository, main, stale, true, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -340,6 +407,7 @@ async fn push_to_protected_branch_returns_permission_denied() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         // Protect the branch — non-service-account pushes must be denied.
@@ -352,12 +420,15 @@ async fn push_to_protected_branch_returns_permission_denied() {
         let hook_dispatcher = HookDispatcher::empty();
         let err = handler(
             make_request(repository, main, revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -390,6 +461,7 @@ async fn push_idempotent_on_current_latest() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let revision = build_revision(&repository_context, Hash::default(), 1).await;
@@ -397,12 +469,15 @@ async fn push_idempotent_on_current_latest() {
         let hook_dispatcher = HookDispatcher::empty();
         handler(
             make_request(repository, main, revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -411,12 +486,15 @@ async fn push_idempotent_on_current_latest() {
         // Re-pushing the same revision returns success with the same latest.
         let response = handler(
             make_request(repository, main, revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -444,12 +522,15 @@ async fn unknown_branch_returns_not_found() {
         let hook_dispatcher = HookDispatcher::empty();
         let err = handler(
             make_request(repository, unknown, revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -459,8 +540,11 @@ async fn unknown_branch_returns_not_found() {
     .await;
 }
 
-#[tokio::test]
-async fn service_account_bypasses_protection() {
+/// Pushes to a protected branch as a caller holding `actions`, on `tier`.
+async fn push_to_protected_branch(
+    tier: Tier,
+    actions: &'static [&'static str],
+) -> Result<(), tonic::Status> {
     let repository = random::<RepositoryId>();
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
@@ -468,53 +552,6 @@ async fn service_account_bypasses_protection() {
     let mut notification_sender = MockNotificationSender::new();
     notification_sender
         .expect_branch_pushed()
-        .return_once(|_, _, _, _, _| ());
-    let notification_sender = Arc::new(notification_sender);
-    let instrument_provider = TestInstrumentProvider {};
-
-    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
-        let repository_context = Arc::new(RepositoryContext::new_server_context(
-            immutable_store.clone(),
-            mutable_store.clone(),
-            repository,
-        ));
-        let main = create_root_branch(&repository_context, "main").await;
-        branch::protect(repository_context.clone(), main)
-            .await
-            .expect("should protect");
-        let revision = build_revision(&repository_context, Hash::default(), 1).await;
-
-        let hook_dispatcher = HookDispatcher::empty();
-        let response = handler(
-            make_service_account_request(repository, main, revision),
-            immutable_store.clone(),
-            mutable_store.clone(),
-            notification_sender.clone(),
-            &hook_dispatcher,
-            DEFAULT_HISTORY_STEP_SIZE,
-            lore_server::grpc::server::RevisionListAcceleration::default(),
-            &instrument_provider,
-        )
-        .await
-        .expect("service account should bypass protection");
-        assert_eq!(
-            response.into_inner().revision_signature,
-            bytes::Bytes::from(revision)
-        );
-    }))
-    .await;
-}
-
-#[tokio::test]
-async fn push_to_deleted_branch_reinstates_name() {
-    let repository = random::<RepositoryId>();
-    let (immutable_store, mutable_store, execution) =
-        test_store_create().await.expect("Failed to create stores");
-
-    let mut notification_sender = MockNotificationSender::new();
-    notification_sender
-        .expect_branch_pushed()
-        .times(2)
         .returning(|_, _, _, _, _| ());
     let notification_sender = Arc::new(notification_sender);
     let instrument_provider = TestInstrumentProvider {};
@@ -524,6 +561,132 @@ async fn push_to_deleted_branch_reinstates_name() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        branch::protect(repository_context.clone(), main)
+            .await
+            .expect("should protect");
+        let revision = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let hook_dispatcher = HookDispatcher::empty();
+        handler(
+            tier.with_token(
+                make_request(repository, main, revision, false, false),
+                repository,
+                actions,
+            ),
+            tier.authorizer(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .map(|_| ())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn push_protected_action_bypasses_protection() {
+    for tier in TIERS {
+        push_to_protected_branch(tier, &[PUSH_PROTECTED])
+            .await
+            .unwrap_or_else(|err| panic!("{tier:?}: holder of the action should push: {err}"));
+    }
+}
+
+#[tokio::test]
+async fn push_to_protected_branch_without_the_action_is_denied() {
+    for tier in TIERS {
+        let err = push_to_protected_branch(tier, &["read", "write"])
+            .await
+            .expect_err("a caller without the action must not push");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{tier:?}");
+    }
+}
+
+#[tokio::test]
+async fn service_account_claim_no_longer_bypasses_protection() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let notification_sender = Arc::new(MockNotificationSender::new());
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        branch::protect(repository_context.clone(), main)
+            .await
+            .expect("should protect");
+        let revision = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let mut request = Tier::Global.with_token(
+            make_request(repository, main, revision, false, false),
+            repository,
+            &[],
+        );
+        request
+            .extensions_mut()
+            .insert(lore_server::auth::jwt::AuthorizationToken {
+                user_id: "service-bot".into(),
+                is_service_account: Some(true),
+                ..Default::default()
+            });
+
+        let hook_dispatcher = HookDispatcher::empty();
+        let err = handler(
+            request,
+            Tier::Global.authorizer(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect_err("the claim alone must not waive protection");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn push_to_deleted_branch_fails_not_found_and_leaves_it_deleted() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(1)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
@@ -531,19 +694,22 @@ async fn push_to_deleted_branch_reinstates_name() {
         let hook_dispatcher = HookDispatcher::empty();
         handler(
             make_request(repository, main, main_latest, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
         .expect("seed push should succeed");
 
-        // Create a child of main, then delete it. Pushing to the
-        // deleted id should reinstate the name → id mapping.
+        // Create a child of main, then delete it. A push to the deleted
+        // id fails as not found, which a client answers with a create.
         let child = create_child_branch(&repository_context, "feature", main, main_latest).await;
         branch::delete(repository_context.clone(), child)
             .await
@@ -559,25 +725,27 @@ async fn push_to_deleted_branch_reinstates_name() {
         );
 
         let child_revision = build_revision(&repository_context, main_latest, 2).await;
-        let response = handler(
+        let err = handler(
             make_request(repository, child, child_revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
-        .expect("push to deleted branch should reinstate and succeed");
-        assert!(!response.into_inner().revision_signature.is_empty());
-
-        // Name now points back to the original branch id.
-        let restored = branch::load_name_to_id_local(repository_context.clone(), "feature")
-            .await
-            .expect("name lookup after reinstate");
-        assert_eq!(BranchId::from(restored), child);
+        .expect_err("a push to a deleted branch fails");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let mapping = branch::load_name_to_id_local(repository_context.clone(), "feature").await;
+        assert!(
+            mapping.as_ref().is_err_and(|err| err.is_branch_not_found()),
+            "the push leaves the deleted name unmapped: {mapping:?}",
+        );
     }))
     .await;
 }
@@ -600,6 +768,7 @@ async fn push_to_deleted_branch_fails_when_name_taken() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
         let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
@@ -607,12 +776,15 @@ async fn push_to_deleted_branch_fails_when_name_taken() {
         let hook_dispatcher = HookDispatcher::empty();
         handler(
             make_request(repository, main, main_latest, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -629,17 +801,267 @@ async fn push_to_deleted_branch_fails_when_name_taken() {
         let stale_revision = build_revision(&repository_context, main_latest, 2).await;
         let err = handler(
             make_request(repository, original, stale_revision, false, false),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
         .expect_err("push to deleted branch with claimed name should fail");
         assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    }))
+    .await;
+}
+
+/// The branch that took the name of a deleted branch named `feature`.
+#[derive(Clone, Copy, Debug)]
+enum NameHolder {
+    /// Named `Feature`, the same name in another case.
+    InAnotherCase,
+    /// Named `feature`, with a metadata key that can't be read.
+    Unreadable,
+    /// Named `feature`, with a metadata key naming a blob the store doesn't hold.
+    MetadataMissing,
+    /// Named `other`, with `feature` mapped to it, as a restore under `feature` that hasn't
+    /// finished, or a leftover mapping, leaves it.
+    NamedOtherwise,
+}
+
+/// Pushes to a deleted branch named `feature` after a new branch took the name as `holder`
+/// describes. Answers the push's error code, and whether the name still maps to the new branch.
+async fn push_to_deleted_branch_whose_name_is_held(holder: NameHolder) -> (tonic::Code, bool) {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .return_once(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let hook_dispatcher = HookDispatcher::empty();
+        handler(
+            make_request(repository, main, main_latest, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("seed push should succeed");
+
+        let original = create_child_branch(&repository_context, "feature", main, main_latest).await;
+        branch::delete(repository_context.clone(), original)
+            .await
+            .expect("delete should succeed");
+        let holder_name = match holder {
+            NameHolder::InAnotherCase => "Feature",
+            NameHolder::Unreadable | NameHolder::MetadataMissing => "feature",
+            NameHolder::NamedOtherwise => "other",
+        };
+        let holder_id =
+            create_child_branch(&repository_context, holder_name, main, main_latest).await;
+        if let NameHolder::NamedOtherwise = holder {
+            branch::claim_name(
+                repository_context.clone(),
+                "feature",
+                BranchId::default(),
+                holder_id,
+            )
+            .await
+            .expect("feature maps to the branch named other");
+        }
+        let (metadata_key, metadata_key_type) = branch::mutable_key(
+            lore_revision::repository::SALT_LORE,
+            branch::METADATA,
+            repository,
+            holder_id,
+        );
+        let push_store = match holder {
+            NameHolder::InAnotherCase | NameHolder::NamedOtherwise => mutable_store.clone(),
+            NameHolder::Unreadable => FailingLoadStore::for_key(
+                mutable_store.clone(),
+                metadata_key,
+                StoreError::internal("injected metadata failure"),
+            ),
+            NameHolder::MetadataMissing => {
+                mutable_store
+                    .clone()
+                    .store(
+                        repository,
+                        metadata_key,
+                        random::<Hash>(),
+                        metadata_key_type,
+                    )
+                    .await
+                    .expect("the holder's metadata key names a blob the store doesn't hold");
+                mutable_store.clone()
+            }
+        };
+
+        let stale_revision = build_revision(&repository_context, main_latest, 2).await;
+        let code = handler(
+            make_request(repository, original, stale_revision, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            push_store,
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect_err("a push to a deleted branch whose name another branch holds fails")
+        .code();
+
+        let mapped = branch::load_name_to_id_local(repository_context.clone(), "feature")
+            .await
+            .expect("the name maps to a branch");
+        (code, BranchId::from(mapped) == holder_id)
+    }))
+    .await
+}
+
+/// A push to a deleted branch whose name a live branch holds in another case fails with
+/// `ALREADY_EXISTS`, as for the same case, and the name keeps naming that branch.
+#[tokio::test]
+async fn push_to_deleted_branch_fails_when_name_taken_in_another_case() {
+    assert_eq!(
+        push_to_deleted_branch_whose_name_is_held(NameHolder::InAnotherCase).await,
+        (tonic::Code::AlreadyExists, true)
+    );
+}
+
+/// A push to a deleted branch whose name maps to another branch with metadata fails with
+/// `ALREADY_EXISTS`, as the create the client would send next does, whatever the metadata holds:
+/// another name, or a blob the store doesn't hold. The name keeps naming that branch.
+#[tokio::test]
+async fn push_to_deleted_branch_fails_when_the_name_maps_to_a_branch_with_metadata() {
+    for holder in [NameHolder::NamedOtherwise, NameHolder::MetadataMissing] {
+        assert_eq!(
+            push_to_deleted_branch_whose_name_is_held(holder).await,
+            (tonic::Code::AlreadyExists, true),
+            "{holder:?}"
+        );
+    }
+}
+
+/// A push to a deleted branch whose name maps to a branch whose metadata key can't be read fails,
+/// and the name keeps naming that branch.
+#[tokio::test]
+async fn push_to_deleted_branch_fails_when_the_name_holder_is_unreadable() {
+    assert_eq!(
+        push_to_deleted_branch_whose_name_is_held(NameHolder::Unreadable).await,
+        (tonic::Code::Internal, true)
+    );
+}
+
+/// A push to a deleted branch whose name maps to an id without metadata fails as not found, as for
+/// a name nothing maps, and leaves the stale mapping as it is.
+#[tokio::test]
+async fn push_to_deleted_branch_over_a_stale_mapping_fails_not_found() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(1)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let hook_dispatcher = HookDispatcher::empty();
+        handler(
+            make_request(repository, main, main_latest, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("seed push should succeed");
+
+        let child = create_child_branch(&repository_context, "feature", main, main_latest).await;
+        branch::delete(repository_context.clone(), child)
+            .await
+            .expect("delete should succeed");
+        let stale = BranchId::from(uuid::Uuid::now_v7());
+        branch::claim_name(
+            repository_context.clone(),
+            "feature",
+            BranchId::default(),
+            stale,
+        )
+        .await
+        .expect("the deleted name is claimed for an id without metadata");
+
+        let child_revision = build_revision(&repository_context, main_latest, 2).await;
+        let err = handler(
+            make_request(repository, child, child_revision, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect_err("a push to a deleted branch fails");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let mapped = branch::load_name_to_id_local(repository_context.clone(), "feature")
+            .await
+            .expect("the stale mapping stays");
+        assert_eq!(BranchId::from(mapped), stale);
     }))
     .await;
 }
@@ -663,6 +1085,7 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            allow_all_repositories(),
         ));
         let main = create_root_branch(&repository_context, "main").await;
 
@@ -674,12 +1097,15 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
         for rev in [r1, r2] {
             handler(
                 make_request(repository, main, rev, false, false),
+                allow_all(),
                 immutable_store.clone(),
+                None,
                 mutable_store.clone(),
                 notification_sender.clone(),
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &instrument_provider,
             )
             .await
@@ -695,12 +1121,15 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
 
         let response = handler(
             make_request(repository, main, divergent, false, true),
+            allow_all(),
             immutable_store.clone(),
+            None,
             mutable_store.clone(),
             notification_sender.clone(),
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -742,4 +1171,408 @@ async fn create_child_branch(
     )
     .await
     .expect("Could not create child branch")
+}
+
+#[tokio::test]
+async fn pre_hook_sees_branch_name_and_service_account() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .return_once(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let revision = build_revision(&repository_context, Hash::default(), 1).await;
+
+        let mut request = make_request(repository, main, revision, false, false);
+        request.extensions_mut().insert(AuthorizationToken {
+            user_id: "ci-bot".into(),
+            is_service_account: Some(true),
+            ..AuthorizationToken::default()
+        });
+        let (hook_dispatcher, seen) = recording_dispatcher(false);
+        handler(
+            request,
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("push should succeed");
+
+        assert_eq!(
+            *seen.lock(),
+            vec![Seen {
+                branch_name: Some("main".into()),
+                is_service_account: Some("true".into()),
+            }]
+        );
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_push_to_deleted_branch_does_not_reinstate_name() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(1)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
+        handler(
+            make_request(repository, main, main_latest, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &HookDispatcher::empty(),
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("seed push should succeed");
+
+        let child = create_child_branch(&repository_context, "feature", main, main_latest).await;
+        branch::delete(repository_context.clone(), child)
+            .await
+            .expect("delete should succeed");
+
+        let (hook_dispatcher, seen) = recording_dispatcher(true);
+        let child_revision = build_revision(&repository_context, main_latest, 2).await;
+        let err = handler(
+            make_request(repository, child, child_revision, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect_err("a rejected push should fail");
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(seen.lock()[0].branch_name.as_deref(), Some("feature"));
+        assert!(
+            branch::load_name_to_id_local(repository_context.clone(), "feature")
+                .await
+                .is_err(),
+            "a rejected push must leave the deleted name unmapped",
+        );
+    }))
+    .await;
+}
+
+mod handler {
+    use std::collections::HashSet;
+
+    use async_trait::async_trait;
+    use lore_revision::repository::RepositoryMetadata;
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::HookError;
+    use lore_server::hooks::HookPoint;
+    use lore_server::hooks::traits::Hook;
+    use lore_server::hooks::traits::HookResponse;
+
+    use super::*;
+    use crate::store::test_support::RecordingReadStore;
+
+    /// Answers a push with the response context keys it was given, joined by `|`.
+    struct EchoResponseContext;
+
+    #[async_trait]
+    impl Hook for EchoResponseContext {
+        fn name(&self) -> &'static str {
+            "echo_response_context"
+        }
+
+        fn hook_points(&self) -> &'static [HookPoint] {
+            &[HookPoint::BranchPush]
+        }
+
+        fn response_handler(&self, ctx: &HookContext) -> Result<HookResponse, HookError> {
+            let keys = [
+                "branch_name",
+                "repository_name",
+                "default_branch_name",
+                "is_default_branch",
+            ];
+            let message = keys
+                .map(|key| ctx.get_metadata(key).unwrap_or("<absent>"))
+                .join("|");
+            Ok(HookResponse::with_message(message))
+        }
+    }
+
+    fn echo_dispatcher() -> HookDispatcher {
+        HookDispatcher::from_hooks_default(vec![(
+            "echo_response_context".to_string(),
+            Box::new(EchoResponseContext),
+        )])
+    }
+
+    async fn store_repository_metadata(
+        repository_context: &Arc<RepositoryContext>,
+        default_branch: BranchId,
+    ) {
+        let hash = lore_revision::repository::metadata_store(
+            repository_context.clone(),
+            RepositoryMetadata {
+                name: "game".to_string(),
+                description: String::new(),
+                default_branch,
+                default_branch_name: "main".to_string(),
+                creator: "test-creator".to_string(),
+                created: 1,
+            },
+        )
+        .await
+        .expect("store repository metadata");
+        lore_revision::repository::metadata_store_hash(repository_context.clone(), hash)
+            .await
+            .expect("store repository metadata hash");
+    }
+
+    #[tokio::test]
+    async fn the_response_hooks_read_the_branch_and_repository_names() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        let mut notification_sender = MockNotificationSender::new();
+        notification_sender
+            .expect_branch_pushed()
+            .times(2)
+            .returning(|_, _, _, _, _| ());
+        let notification_sender = Arc::new(notification_sender);
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_root_branch(&repository_context, "main").await;
+            store_repository_metadata(&repository_context, main).await;
+            let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
+            let feature =
+                create_child_branch(&repository_context, "feature", main, main_latest).await;
+            let feature_revision = build_revision(&repository_context, main_latest, 2).await;
+
+            let hook_dispatcher = echo_dispatcher();
+            let mut messages = Vec::new();
+            for (branch, revision) in [(main, main_latest), (feature, feature_revision)] {
+                let response = handler(
+                    make_request(repository, branch, revision, false, false),
+                    allow_all(),
+                    immutable_store.clone(),
+                    None,
+                    mutable_store.clone(),
+                    notification_sender.clone(),
+                    &hook_dispatcher,
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    lore_server::grpc::server::RevisionListAcceleration::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                    &instrument_provider,
+                )
+                .await
+                .expect("push should succeed");
+                messages.push(response.into_inner().message);
+            }
+
+            assert_eq!(
+                messages,
+                [
+                    Some("main|game|main|true".to_string()),
+                    Some("feature|game|main|false".to_string()),
+                ]
+            );
+        }))
+        .await;
+    }
+
+    /// A push reads each mutable-store key once, including the reads its response hooks need,
+    /// since every read is a store round trip. The first push to a branch has no latest
+    /// revision to read, and the next one does.
+    #[tokio::test]
+    async fn a_push_reads_each_mutable_store_key_once() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, inner_mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let recording = RecordingReadStore::new(inner_mutable_store);
+        let mutable_store: Arc<dyn lore_storage::MutableStore> = recording.clone();
+
+        let mut notification_sender = MockNotificationSender::new();
+        notification_sender
+            .expect_branch_pushed()
+            .times(2)
+            .returning(|_, _, _, _, _| ());
+        let notification_sender = Arc::new(notification_sender);
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_root_branch(&repository_context, "main").await;
+            store_repository_metadata(&repository_context, main).await;
+            let first = build_revision(&repository_context, Hash::default(), 1).await;
+            let second = build_revision(&repository_context, first, 2).await;
+
+            let hook_dispatcher = echo_dispatcher();
+            let push = |revision| {
+                handler(
+                    make_request(repository, main, revision, false, false),
+                    allow_all(),
+                    immutable_store.clone(),
+                    None,
+                    mutable_store.clone(),
+                    notification_sender.clone(),
+                    &hook_dispatcher,
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    lore_server::grpc::server::RevisionListAcceleration::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                    &instrument_provider,
+                )
+            };
+            for (revision, which) in [(first, "first"), (second, "second")] {
+                recording.take_loaded();
+                push(revision)
+                    .await
+                    .unwrap_or_else(|err| panic!("{which} push should succeed: {err}"));
+                let loaded = recording.take_loaded();
+
+                let distinct: HashSet<_> = loaded.iter().collect();
+                assert_eq!(
+                    distinct.len(),
+                    loaded.len(),
+                    "{which} push loaded keys: {loaded:?}"
+                );
+            }
+        }))
+        .await;
+    }
+
+    /// Protection is checked before the name of a deleted branch is mapped back, so a refused
+    /// push leaves the name unmapped.
+    #[tokio::test]
+    async fn a_push_refused_as_protected_leaves_a_deleted_name_unmapped() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        let mut notification_sender = MockNotificationSender::new();
+        notification_sender
+            .expect_branch_pushed()
+            .return_once(|_, _, _, _, _| ());
+        let notification_sender = Arc::new(notification_sender);
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_root_branch(&repository_context, "main").await;
+            let main_latest = build_revision(&repository_context, Hash::default(), 1).await;
+
+            let hook_dispatcher = HookDispatcher::empty();
+            handler(
+                make_request(repository, main, main_latest, false, false),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+            .expect("seed push should succeed");
+
+            let feature =
+                create_child_branch(&repository_context, "feature", main, main_latest).await;
+            branch::delete(repository_context.clone(), feature)
+                .await
+                .expect("delete should succeed");
+            branch::protect(repository_context.clone(), feature)
+                .await
+                .expect("should protect");
+
+            let feature_revision = build_revision(&repository_context, main_latest, 2).await;
+            let err = handler(
+                make_request(repository, feature, feature_revision, false, false),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+            .expect_err("a protected branch must not be pushed");
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+            let err = branch::load_name_to_id_local(repository_context.clone(), "feature")
+                .await
+                .expect_err("the name must stay unmapped");
+            assert!(err.is_branch_not_found(), "{err:?}");
+        }))
+        .await;
+    }
 }

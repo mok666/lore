@@ -3,6 +3,7 @@
 // Fixtures build filesystem state directly; what these test is how the helpers read it.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(target_os = "linux")]
 use std::fs::Metadata;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,8 @@ use lore_revision::node::NodeFileMode;
 use lore_revision::util::fs::*;
 use lore_revision::util::path::DepthPath;
 use lore_revision::util::path::RelativePath;
+
+use crate::helper::case_insensitive;
 
 fn temp_dir() -> lore_base::test_util::TempDir {
     lore_base::test_util::TempDir::new("lore-fs-test-")
@@ -138,19 +141,6 @@ fn depth_paths(paths: &[&str]) -> Vec<DepthPath> {
         .collect()
 }
 
-/// Whether the filesystem under the temporary directory holds one case variation of a name
-/// and answers lookups in any other. Windows and macOS do by default and Linux does not, but a
-/// mount can be either on any of them, so the tests below ask rather than assume — and the
-/// two behaviours are different enough that a test written for one is not a test of the
-/// other.
-fn case_insensitive(dir: &Path) -> bool {
-    let probe = dir.join("CaseProbe");
-    std::fs::write(&probe, b"").expect("write probe");
-    let insensitive = std::fs::metadata(dir.join("caseprobe")).is_ok();
-    std::fs::remove_file(&probe).expect("remove probe");
-    insensitive
-}
-
 /// A variation held beside the spelling asked for does not disturb resolving it. Where the
 /// platform settles the lookup this never reads the directory; where it declines,
 /// [`spelling_to_take`] answers the same. Only a case-sensitive filesystem can hold the two
@@ -173,6 +163,85 @@ async fn path_resolves_a_leaf_whose_case_variation_coexists() {
             .expect("the spelling asked for must settle the directory")
             .as_str()
     );
+}
+
+/// A path the file system holds under two spellings, none of them the one asked for, is refused as
+/// ambiguous, at the leaf and at a directory above a path both spellings hold, and the error names
+/// the path asked for. Only a case-sensitive filesystem can hold the two spellings.
+#[tokio::test]
+async fn a_path_held_under_two_other_spellings_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for directory in ["Assets", "ASSETS"] {
+        std::fs::create_dir_all(dir.path().join(directory).join("Rock.mesh"))
+            .expect("create a spelling");
+    }
+    std::fs::write(dir.path().join("Assets/Rock.mesh/a.txt"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh/a.txt"), b"a").expect("write");
+
+    for asked in ["assets", "assets/Rock.mesh/a.txt"] {
+        let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+        let err = filesystem_path(&operation, "", &path, None)
+            .await
+            .expect_err("two spellings, neither asked for, are ambiguous");
+        assert_eq!(ambiguous_path(&err), Some(asked), "{asked}: {err}");
+    }
+}
+
+/// A path the file system holds under two spellings below one spelling of a directory, where
+/// another spelling of the directory holds nothing of it, is refused as ambiguous, not as missing.
+#[tokio::test]
+async fn a_path_held_under_two_spellings_below_one_spelling_of_its_directory_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    std::fs::create_dir_all(dir.path().join("Assets")).expect("create a spelling");
+    std::fs::create_dir_all(dir.path().join("ASSETS")).expect("create a spelling");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/ROCK.MESH"), b"a").expect("write");
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("two spellings, neither asked for, are ambiguous");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// A path one spelling of a directory holds once, where another spelling of that directory holds it
+/// under two spellings, none of them the one asked for, is refused as ambiguous as a whole: the
+/// ambiguity below one spelling fails the path even though the other settles it.
+#[tokio::test]
+async fn an_ambiguity_below_one_spelling_fails_the_path_another_spelling_holds_once() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for file in ["ASSETS/rock.mesh", "Assets/ROCK.mesh", "Assets/Rock.MESH"] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a spelling");
+        std::fs::write(path, b"a").expect("write");
+    }
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("the ambiguity below one spelling fails the path");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// The path an [`AmbiguousSpelling`] error names, `None` for any other error.
+fn ambiguous_path(err: &std::io::Error) -> Option<&str> {
+    err.get_ref()?
+        .downcast_ref::<AmbiguousSpelling>()
+        .map(|ambiguous| ambiguous.0.as_str())
 }
 
 /// The path already in the case the filesystem holds it in - the case
@@ -452,8 +521,47 @@ fn only_a_file_carries_a_mode() {
     assert_eq!(0, mode_from_observed(false, None, EXEC));
 }
 
-/// An unlink keeps what it reads of the path's metadata, not the metadata, across the
-/// removal it awaits.
+/// The disk holds no unmergeability decision, so a mode rebuilt from it keeps the stored one beside
+/// the observed bit, and one rebuilt with no bit observed keeps the whole stored mode.
+#[test]
+fn an_observed_bit_keeps_the_stored_decision() {
+    for decision in [
+        NodeFileMode::UnmergeableSet.bits(),
+        NodeFileMode::UNMERGEABLE,
+        NodeFileMode::UnmergeableValue.bits(),
+    ] {
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, Some(true), decision)
+        );
+        assert_eq!(
+            decision,
+            mode_from_observed(true, Some(false), EXEC | decision)
+        );
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, None, EXEC | decision)
+        );
+        assert_eq!(0, mode_from_observed(false, Some(true), EXEC | decision));
+    }
+}
+
+/// A change of the decision alone changes a node's mode, as a change of the executable bit does,
+/// while the disk, which holds the executable bit alone, sees only the latter.
+#[test]
+fn a_decision_changes_the_mode_and_not_the_executable_bit() {
+    let decision = NodeFileMode::UNMERGEABLE;
+    assert!(mode_changed(0, decision));
+    assert!(mode_changed(NodeFileMode::UnmergeableSet.bits(), decision));
+    assert!(mode_changed(0, EXEC));
+    assert!(!mode_changed(EXEC | decision, EXEC | decision));
+    assert!(!executable_changed(0, decision));
+    assert!(!executable_changed(EXEC, EXEC | decision));
+    assert!(executable_changed(decision, EXEC | decision));
+}
+
+/// An unlink holds no `Metadata` across the removal it awaits: the stat it decides by is reduced
+/// to the kind, and the permissions a retry needs are read in a boxed future of their own.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unlink_holds_no_metadata() {
@@ -467,4 +575,551 @@ fn an_unlink_holds_no_metadata() {
         size_of_val(&removal),
         size_of_val(&query)
     );
+}
+
+/// A directory holding entries is kept as it stands: clearing its read-only flag could not let it
+/// be removed, and would leave it writable by everyone.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unlink_leaves_a_directory_holding_entries_as_it_stands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = temp_dir();
+    let directory = temp.path().join("held");
+    std::fs::create_dir(&directory).expect("create the directory");
+    std::fs::write(directory.join("entry"), b"held").expect("write the entry");
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+        .expect("set the directory's mode");
+
+    assert!(
+        unlink(&directory).await.is_err(),
+        "a directory holding entries is not removed"
+    );
+    let mode = std::fs::metadata(&directory)
+        .expect("the directory stays")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the directory keeps its mode");
+}
+
+/// A file whose user bit already carries the executable bit asked for is left as it is, group
+/// and other bits included, whether its mode is read from the file or given. Setting a mode moves
+/// the file's change time even when the mode stays the same, so a matching bit must leave the
+/// time where it was. Clearing the bit then clears it for user, group and others and moves the
+/// time, which shows the clock had advanced far enough for a change to be seen.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_whose_user_bit_already_matches_is_left_as_it_is() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let path = temp.path().join("tool");
+                std::fs::write(&path, b"tool").expect("write the file");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o744))
+                    .expect("set the file's mode");
+                let before = std::fs::metadata(&path).expect("stat the file");
+                wait_for_change_time_past(temp.path(), &before);
+
+                set_executable(&path, None, true)
+                    .await
+                    .expect("set the bit");
+                set_executable(&path, Some(&before), true)
+                    .await
+                    .expect("set the bit");
+                let kept = std::fs::metadata(&path).expect("stat the file");
+                assert_eq!(kept.mode() & 0o777, 0o744, "the group and other bits stay");
+                assert_eq!(
+                    (before.ctime(), before.ctime_nsec()),
+                    (kept.ctime(), kept.ctime_nsec()),
+                    "a matching user bit leaves the file untouched"
+                );
+
+                set_executable(&path, Some(&before), false)
+                    .await
+                    .expect("clear the bit");
+                let changed = std::fs::metadata(&path).expect("stat the file");
+                assert_eq!(
+                    changed.mode() & 0o777,
+                    0o644,
+                    "the bit is cleared for everyone"
+                );
+                assert_ne!(
+                    (before.ctime(), before.ctime_nsec()),
+                    (changed.ctime(), changed.ctime_nsec()),
+                    "a differing user bit is set"
+                );
+            },
+        )
+        .await;
+}
+
+/// Setting the executable bit of a path that holds nothing fails rather than passing unnoticed.
+#[cfg(unix)]
+#[tokio::test]
+async fn setting_the_executable_bit_of_a_missing_file_fails() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                assert!(
+                    set_executable(temp.path().join("absent"), None, true)
+                        .await
+                        .is_err()
+                );
+            },
+        )
+        .await;
+}
+
+/// An unlink removes a file and an empty directory, and answers a path that holds nothing as
+/// already removed.
+#[tokio::test]
+async fn an_unlink_removes_a_file_and_an_empty_directory() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let file = temp.path().join("file");
+                let directory = temp.path().join("directory");
+                std::fs::write(&file, b"removed").expect("write the file");
+                std::fs::create_dir(&directory).expect("create the directory");
+
+                unlink(&file).await.expect("the file is removed");
+                unlink(&directory).await.expect("the directory is removed");
+                unlink(temp.path().join("absent"))
+                    .await
+                    .expect("a path holding nothing is removed");
+
+                assert!(!file.exists(), "the file is gone");
+                assert!(!directory.exists(), "the directory is gone");
+            },
+        )
+        .await;
+}
+
+/// A recursive unlink removes a directory with all it holds, and a file on its own.
+#[tokio::test]
+async fn a_recursive_unlink_removes_a_tree_and_a_file() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let tree = temp.path().join("tree");
+                let file = temp.path().join("file");
+                std::fs::create_dir_all(tree.join("nested")).expect("create the tree");
+                std::fs::write(tree.join("nested").join("leaf"), b"removed")
+                    .expect("write the leaf");
+                std::fs::write(&file, b"removed").expect("write the file");
+
+                unlink_recursive(&tree).await.expect("the tree is removed");
+                unlink_recursive(&file).await.expect("the file is removed");
+
+                assert!(!tree.exists(), "the tree is gone");
+                assert!(!file.exists(), "the file is gone");
+            },
+        )
+        .await;
+}
+
+/// A directory whose mode keeps its entries from being removed is made writable by its owner and
+/// removed by the retry. A privileged process, which the mode does not keep, has no retry to
+/// show.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recursive_unlink_retries_a_directory_its_mode_keeps() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let directory = temp.path().join("kept");
+                std::fs::create_dir(&directory).expect("create the directory");
+                std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
+                let _locked = LockedDirectory::new(&directory, 0o555);
+                if !mode_keeps_entries(&directory) {
+                    return;
+                }
+
+                unlink_recursive(&directory)
+                    .await
+                    .expect("the retry removes the directory");
+
+                assert!(!directory.exists(), "the directory is gone");
+            },
+        )
+        .await;
+}
+
+/// A tree whose retry still fails is left as the retry made it: its top directory writable by
+/// its owner alone, and the directory below it as it was, nothing made writable by others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recursive_unlink_retry_adds_only_the_owners_write_permission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let top = temp.path().join("top");
+                let below = top.join("below");
+                std::fs::create_dir_all(&below).expect("create the tree");
+                std::fs::write(below.join("entry"), b"kept").expect("write the entry");
+                let _below = LockedDirectory::new(&below, 0o555);
+                let _top = LockedDirectory::new(&top, 0o555);
+                if !mode_keeps_entries(&below) {
+                    return;
+                }
+
+                assert!(
+                    unlink_recursive(&top).await.is_err(),
+                    "the entry below keeps the tree"
+                );
+
+                let mode = |path: &Path| {
+                    std::fs::metadata(path)
+                        .expect("the directory stays")
+                        .permissions()
+                        .mode()
+                        & 0o777
+                };
+                assert_eq!(
+                    0o755,
+                    mode(&top),
+                    "the top directory gains its owner's write"
+                );
+                assert_eq!(0o555, mode(&below), "the directory below keeps its mode");
+            },
+        )
+        .await;
+}
+
+/// A symbolic link standing where a directory was is removed as a link, by an unlink and a
+/// recursive unlink alike, and the directory it stands for keeps its entry and its mode.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unlink_removes_a_symbolic_link_to_a_directory_and_leaves_the_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let target = temp.path().join("target");
+                let link = temp.path().join("link");
+                let recursive_link = temp.path().join("recursive-link");
+                std::fs::create_dir(&target).expect("create the directory");
+                std::fs::write(target.join("entry"), b"kept").expect("write the entry");
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                    .expect("set the directory's mode");
+                std::os::unix::fs::symlink(&target, &link).expect("create the link");
+                std::os::unix::fs::symlink(&target, &recursive_link)
+                    .expect("create the second link");
+
+                unlink(&link).await.expect("the link is removed");
+                unlink_recursive(&recursive_link)
+                    .await
+                    .expect("the second link is removed");
+
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the link is gone"
+                );
+                assert!(
+                    std::fs::symlink_metadata(&recursive_link).is_err(),
+                    "the second link is gone"
+                );
+                assert_eq!(
+                    Some(b"kept".to_vec()),
+                    std::fs::read(target.join("entry")).ok(),
+                    "the directory keeps its entry"
+                );
+                let mode = std::fs::metadata(&target)
+                    .expect("the directory stays")
+                    .permissions()
+                    .mode();
+                assert_eq!(0o755, mode & 0o777, "the directory keeps its mode");
+            },
+        )
+        .await;
+}
+
+/// A symbolic link naming nothing is removed, not taken for a path holding nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unlink_removes_a_dangling_symbolic_link() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let link = temp.path().join("dangling");
+                std::os::unix::fs::symlink(temp.path().join("gone"), &link)
+                    .expect("create the link");
+
+                unlink(&link).await.expect("the link is removed");
+
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the link is gone"
+                );
+            },
+        )
+        .await;
+}
+
+/// A file whose directory's mode keeps it is refused and keeps its own mode: a file's own
+/// permissions never decide its removal on Unix, so nothing is retried and nothing is made
+/// writable.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unlink_leaves_the_mode_of_a_file_its_directory_keeps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let directory = temp.path().join("kept");
+                let file = directory.join("file");
+                std::fs::create_dir(&directory).expect("create the directory");
+                std::fs::write(&file, b"kept").expect("write the file");
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+                    .expect("set the file's mode");
+                let _locked = LockedDirectory::new(&directory, 0o555);
+                if !mode_keeps_entries(&directory) {
+                    return;
+                }
+
+                assert!(unlink(&file).await.is_err(), "the file is not removed");
+                let mode = std::fs::metadata(&file)
+                    .expect("the file stays")
+                    .permissions()
+                    .mode();
+                assert_eq!(0o644, mode & 0o777, "the file keeps its mode");
+            },
+        )
+        .await;
+}
+
+/// A directory a test sets to a mode that keeps its entries, given back its owner's full access
+/// when dropped, so the scratch space holding it is removed however the test ends.
+#[cfg(unix)]
+struct LockedDirectory(std::path::PathBuf);
+
+#[cfg(unix)]
+impl LockedDirectory {
+    fn new(directory: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))
+            .expect("set the directory's mode");
+        LockedDirectory(directory.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Whether the mode of `directory` keeps this process from adding an entry to it, which it does
+/// not for a privileged process.
+#[cfg(unix)]
+fn mode_keeps_entries(directory: &Path) -> bool {
+    let probe = directory.join("probe");
+    if std::fs::write(&probe, b"probe").is_err() {
+        return true;
+    }
+    std::fs::remove_file(&probe).expect("remove the probe");
+    false
+}
+
+/// A read-only empty directory, which Windows refuses to remove, is made writable and removed by
+/// the retry.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unlink_retries_a_read_only_empty_directory() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let directory = temp.path().join("read-only");
+                std::fs::create_dir(&directory).expect("create the directory");
+                let mut permissions = std::fs::metadata(&directory)
+                    .expect("stat the directory")
+                    .permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&directory, permissions)
+                    .expect("make the directory read-only");
+
+                unlink(&directory)
+                    .await
+                    .expect("the retry removes the directory");
+
+                assert!(!directory.exists(), "the directory is gone");
+            },
+        )
+        .await;
+}
+
+/// A junction, live or naming a directory that is gone, is removed as a link by an unlink and a
+/// recursive unlink alike, and the directory a live one stands for keeps its entry.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unlink_removes_a_junction_and_leaves_the_directory() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let target = temp.path().join("target");
+                let gone = temp.path().join("gone");
+                std::fs::create_dir(&target).expect("create the directory");
+                std::fs::write(target.join("entry"), b"kept").expect("write the entry");
+                std::fs::create_dir(&gone).expect("create the directory to remove");
+                let links = ["live", "recursive-live", "dangling", "recursive-dangling"]
+                    .map(|name| temp.path().join(name));
+                for (link, to) in links.iter().zip([&target, &target, &gone, &gone]) {
+                    junction(link, to);
+                }
+                std::fs::remove_dir(&gone).expect("remove the directory two junctions name");
+
+                unlink(&links[0])
+                    .await
+                    .expect("the live junction is removed");
+                unlink_recursive(&links[1])
+                    .await
+                    .expect("the second live junction is removed");
+                unlink(&links[2])
+                    .await
+                    .expect("the dangling junction is removed");
+                unlink_recursive(&links[3])
+                    .await
+                    .expect("the second dangling junction is removed");
+
+                for link in &links {
+                    assert!(
+                        std::fs::symlink_metadata(link).is_err(),
+                        "{} is gone",
+                        link.display()
+                    );
+                }
+                assert_eq!(
+                    Some(b"kept".to_vec()),
+                    std::fs::read(target.join("entry")).ok(),
+                    "the directory keeps its entry"
+                );
+            },
+        )
+        .await;
+}
+
+/// A junction whose own read-only attribute refuses its removal is removed by the retry, which
+/// clears the junction's attribute, and the read-only directory it stands for stays read-only
+/// with its entry.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unlink_removes_a_read_only_junction_and_leaves_its_target_read_only() {
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            async {
+                let temp = temp_dir();
+                let target = temp.path().join("target");
+                let link = temp.path().join("junction");
+                std::fs::create_dir(&target).expect("create the directory");
+                std::fs::write(target.join("entry"), b"kept").expect("write the entry");
+                junction(&link, &target);
+                let marked = std::process::Command::new("cmd")
+                    .args(["/C", "attrib", "+r"])
+                    .arg(&link)
+                    .arg("/L")
+                    .output()
+                    .expect("run attrib");
+                assert!(marked.status.success(), "attrib +r /L failed: {marked:?}");
+                let mut permissions = std::fs::metadata(&target)
+                    .expect("stat the directory")
+                    .permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&target, permissions)
+                    .expect("make the directory read-only");
+
+                unlink(&link).await.expect("the retry removes the junction");
+
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the junction is gone"
+                );
+                assert!(
+                    std::fs::metadata(&target)
+                        .expect("the directory stays")
+                        .permissions()
+                        .readonly(),
+                    "the directory stays read-only"
+                );
+                assert_eq!(
+                    Some(b"kept".to_vec()),
+                    std::fs::read(target.join("entry")).ok(),
+                    "the directory keeps its entry"
+                );
+            },
+        )
+        .await;
+}
+
+/// Creates a junction at `link` to the directory `target`, which Windows does without a privilege.
+/// `mklink` takes neither a verbatim path nor a forward separator, so it is given neither.
+#[cfg(windows)]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('/', "\\")
+    };
+    let created = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(plain(link))
+        .arg(plain(target))
+        .output()
+        .expect("run mklink");
+    assert!(created.status.success(), "mklink /J failed: {created:?}");
+}
+
+/// Stamps a probe in `dir` until the filesystem gives it a later change time than `metadata`
+/// carries, so that a change made from then on moves the time a file carries.
+#[cfg(unix)]
+fn wait_for_change_time_past(dir: &Path, metadata: &std::fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+
+    let probe = dir.join("probe");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        std::fs::write(&probe, b"probe").expect("stamp the probe");
+        let stamped = std::fs::metadata(&probe).expect("stat the probe");
+        if (stamped.ctime(), stamped.ctime_nsec()) > (metadata.ctime(), metadata.ctime_nsec()) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the filesystem clock must advance"
+        );
+    }
 }

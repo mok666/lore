@@ -23,6 +23,7 @@ use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageUploadItemCompleteEventData;
@@ -32,8 +33,6 @@ use lore_storage::options::ReadOptions;
 use lore_storage::read::load_fragment;
 use lore_storage::store_types::StoreMatch;
 use lore_storage::write::store_fragment;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -41,12 +40,21 @@ use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
 
 /// One upload item — the `(partition, address)` of locally-stored content to push to remote.
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug, PartialEq, Deserialize, Serialize, ValidateText)]
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreStorageUploadItem {
     /// Caller-chosen id echoed back in `UPLOAD_ITEM_COMPLETE`
     pub id: u64,
@@ -58,7 +66,16 @@ pub struct LoreStorageUploadItem {
 
 /// Arguments for `lore_storage_upload`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(upload_local)]
 pub struct LoreStorageUploadArgs {
     /// Open storage handle; must have been opened with `remote_config`
@@ -68,12 +85,12 @@ pub struct LoreStorageUploadArgs {
 }
 
 /// Push one or more `(partition, address)` entries to the remote store.
-pub async fn upload(
+pub fn upload(
     globals: LoreGlobalArgs,
     args: LoreStorageUploadArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, upload_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, upload_local)
 }
 
 async fn upload_local(
@@ -83,6 +100,7 @@ async fn upload_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
+    let stats = globals.stats();
     storage_call(
         globals,
         callback,
@@ -110,7 +128,7 @@ async fn upload_local(
 
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "upload", |item| {
+            crate::storage::fan_out_items!(items, "upload", stats = stats, |item| {
                 let session = reuse.session_for(&store, item.partition, true);
                 let store = store.clone();
                 async move { upload_item(store, &item, session).await }
@@ -210,7 +228,7 @@ fn emit_complete(
         id: item.id,
         address,
         already_durable,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

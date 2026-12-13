@@ -47,9 +47,10 @@ pub async fn remove_file_dependencies(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward::<DependencyError>("deserializing state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward::<DependencyError>("deserializing state")?;
 
     let mut removed = 0usize;
 
@@ -105,14 +106,7 @@ pub async fn remove_file_dependencies(
         .await?;
     }
 
-    flush_state(
-        &repository,
-        token,
-        &state,
-        current_revision,
-        staged_revision,
-    )
-    .await?;
+    flush_state(&repository, token, &state, current_revision).await?;
 
     Ok(RemoveResult { removed })
 }

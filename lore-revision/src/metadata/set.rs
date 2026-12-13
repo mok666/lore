@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use lore_base::lore_drain_tasks;
+use lore_base::lore_limit_drain_tasks;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use tokio::task::JoinSet;
@@ -38,7 +40,6 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::state;
 use crate::state::State;
-use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum SetError {
@@ -60,20 +61,6 @@ pub enum SetError {
     NotAuthorized,
     NotSupported,
     FileNotFound,
-}
-
-impl event::EventError for SetError {
-    fn translated(&self) -> crate::interface::LoreError {
-        match self {
-            SetError::InvalidArguments(_) => crate::interface::LoreError::InvalidArguments,
-            SetError::Disconnected(_) => crate::interface::LoreError::Connection,
-            _ => crate::interface::LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 pub(crate) async fn set_revision(
@@ -104,9 +91,10 @@ pub(crate) async fn set_revision(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward_any::<SetError>("Failed to deserialize state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward_any::<SetError>("Failed to deserialize state")?;
 
     let metadata_hash = if current_revision == staged_revision {
         Hash::default()
@@ -138,31 +126,25 @@ pub(crate) async fn set_revision(
         }
     }
 
-    state.set_metadata_hash(
-        metadata
-            .serialize(repository.clone())
-            .await
-            .forward::<SetError>("Failed to write metadata")?,
-    );
+    let metadata_hash = metadata
+        .serialize(repository.clone())
+        .await
+        .forward::<SetError>("Failed to write metadata")?;
+
+    // Re-parenting a state of the current revision drops that revision's metadata, so the
+    // metadata built above is set after it.
+    state.reparent_onto(current_revision);
+    state.set_metadata_hash(metadata_hash);
 
     // Serialize the new current state
-    if state.is_dirty() {
-        state.set_revision_number(0);
-        state.set_parent_self(current_revision);
+    let signature = state
+        .serialize(repository.clone(), token)
+        .await
+        .forward_any::<SetError>("Failed to serialize revision state")?;
 
-        if staged_revision == current_revision {
-            state.set_parent_other(Hash::default());
-        }
-
-        let signature = state
-            .serialize(repository.clone(), token)
-            .await
-            .forward_any::<SetError>("Failed to serialize revision state")?;
-
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<SetError>("Failed to serialize staged revision anchor")?;
-    }
+    crate::instance::store_staged_anchor(&repository, signature)
+        .await
+        .forward::<SetError>("Failed to serialize staged revision anchor")?;
 
     event::metadata::send(&metadata);
 
@@ -190,18 +172,11 @@ async fn set_file_task(
     formats: &[MetadataType],
     events: bool,
 ) -> Result<(), SetError> {
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
-        .forward::<SetError>("Invalid path")?;
-
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let node = super::file_node_outside_links(&state, &repository, path)
         .await
-        .forward_any::<SetError>("Invalid node")?;
-    if !node_link.is_valid() {
-        return Err(SetError::internal("Invalid node"));
-    }
+        .forward_any::<SetError>("finding the path's node")?;
 
-    let metadata_node = node::node_to_file_metadata(node_link.node);
+    let metadata_node = node::node_to_file_metadata(node);
     let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
     let metadata_node_index = NodeFileMetadata::index(metadata_node);
 
@@ -259,7 +234,6 @@ async fn set_file_task(
 
         if dirtied {
             state.block_file_metadata_modified(metadata_block, metadata_block_index);
-            state.mark_dirty();
         }
 
         break;
@@ -342,9 +316,10 @@ pub async fn set_file(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward_any::<SetError>("Failed to deserialize state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward_any::<SetError>("Failed to deserialize state")?;
 
     let addresses = binary_payload_addresses(&repository, values, formats).await?;
 
@@ -352,9 +327,11 @@ pub async fn set_file(
 
     const MAX_TASK_COUNT: usize = 1000;
 
+    // Nothing reaches the staged anchor until every task has succeeded, so a batch that fails on
+    // one path, such as one inside a link, sets none of them.
     let mut offset = 0;
     let mut tasks = JoinSet::new();
-    let mut failure = None;
+    let mut dispatched = Ok(());
     for (index, path) in paths.iter().enumerate() {
         let count = entries[index] as usize;
 
@@ -391,36 +368,20 @@ pub async fn set_file(
             }
         });
 
-        while tasks.len() > MAX_TASK_COUNT {
-            if let Some(result) = tasks.join_next().await {
-                failure = failure.or(result.internal("task failed").err());
-            }
-        }
-
-        if failure.is_some() {
+        dispatched =
+            lore_limit_drain_tasks!(tasks, MAX_TASK_COUNT, SetError::internal("task failed"));
+        if dispatched.is_err() {
             break;
         }
 
         offset += count;
     }
 
-    while let Some(result) = tasks.join_next().await {
-        failure = failure.or(result.internal("task failed").err());
-    }
-
-    if let Some(err) = failure {
-        return Err(err.into());
-    }
+    dispatched.and(lore_drain_tasks!(tasks, SetError::internal("task failed")))?;
 
     // Serialize the new current state
     if state.is_dirty() {
-        state.set_revision_number(0);
-        state.set_parent_self(current_revision);
-
-        if staged_revision == current_revision {
-            state.set_parent_other(Hash::default());
-            state.set_metadata_hash(Hash::default());
-        }
+        state.reparent_onto(current_revision);
 
         let signature = state
             .serialize(repository.clone(), token)

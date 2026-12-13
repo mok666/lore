@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::branch;
@@ -12,14 +12,12 @@ use crate::change::NodeChange;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
 use crate::infer::infer_is_diffable_by_slice;
-use crate::interface::LoreError;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::lore::execution_context;
@@ -27,6 +25,7 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::merge::merge3_text;
 use crate::node::NodeFlags;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::revision;
 use crate::state;
@@ -42,6 +41,8 @@ pub const DEFAULT_CONTEXT_LINES: u32 = 3;
 
 #[error_set]
 pub enum DiffError {
+    Cancelled,
+    LinkPinsDiverge,
     InvalidArguments,
     InvalidPath,
     RevisionNotFound,
@@ -88,26 +89,11 @@ pub enum DiffError {
     MissingIdentity,
 }
 
-impl EventError for DiffError {
-    fn translated(&self) -> LoreError {
-        match self {
-            DiffError::InvalidArguments(_) | DiffError::InvalidPath(_) => {
-                LoreError::InvalidArguments
-            }
-            DiffError::RevisionNotFound(_) | DiffError::NotFound(_) => LoreError::NotFound,
-            DiffError::FileNotFound(_) => LoreError::FileNotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for the event carrying the diff of a single file.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileDiffEventData {
     /// Path of the file.
@@ -167,12 +153,14 @@ pub async fn diff(
         )
         .await
         .map_err(|err| {
-            DiffError::RevisionNotFound(
-                RevisionNotFound {
-                    revision: signature.clone(),
-                }
-                .chain_err_from(err, "source revision not found"),
-            )
+            forward_refusal_or(err, "resolving the source revision", |err| {
+                DiffError::RevisionNotFound(
+                    RevisionNotFound {
+                        revision: signature.clone(),
+                    }
+                    .chain_err_from(err, "source revision not found"),
+                )
+            })
         })?
     } else {
         let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
@@ -191,12 +179,14 @@ pub async fn diff(
             )
             .await
             .map_err(|err| {
-                DiffError::RevisionNotFound(
-                    RevisionNotFound {
-                        revision: signature.clone(),
-                    }
-                    .chain_err_from(err, "target revision not found"),
-                )
+                forward_refusal_or(err, "resolving the target revision", |err| {
+                    DiffError::RevisionNotFound(
+                        RevisionNotFound {
+                            revision: signature.clone(),
+                        }
+                        .chain_err_from(err, "target revision not found"),
+                    )
+                })
             })?,
         )
     } else {
@@ -979,6 +969,58 @@ async fn emit_move_diff(
     Ok(())
 }
 
+/// One entry of a walk over a patch: the start of a hunk, or one line of the
+/// hunk in progress numbered on each side it exists on.
+#[derive(Clone, Copy)]
+pub(crate) enum PatchEntry {
+    /// The start of a hunk, carrying the lines it spans on each side.
+    HunkStart {
+        old_range: diffy::HunkRange,
+        new_range: diffy::HunkRange,
+    },
+    /// A line present unchanged on both sides, 1-based on each.
+    Context { old: usize, new: usize },
+    /// A line present on the old side alone, 1-based.
+    Delete { old: usize },
+    /// A line present on the new side alone, 1-based.
+    Insert { new: usize },
+}
+
+/// Walk each hunk of `patch` in order, reporting its start and then each of its
+/// lines.
+///
+/// diffy reports the kind of every line and the range of every hunk, but no
+/// per-line numbers, so the numbering is counted here. Each number is 1-based
+/// and indexes the side of the patch it names.
+pub(crate) fn walk_patch(patch: &diffy::Patch<'_, str>, mut visit: impl FnMut(PatchEntry)) {
+    for hunk in patch.hunks() {
+        visit(PatchEntry::HunkStart {
+            old_range: hunk.old_range(),
+            new_range: hunk.new_range(),
+        });
+
+        let mut old = hunk.old_range().start();
+        let mut new = hunk.new_range().start();
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Context(_) => {
+                    visit(PatchEntry::Context { old, new });
+                    old += 1;
+                    new += 1;
+                }
+                diffy::Line::Delete(_) => {
+                    visit(PatchEntry::Delete { old });
+                    old += 1;
+                }
+                diffy::Line::Insert(_) => {
+                    visit(PatchEntry::Insert { new });
+                    new += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Normalise `old` and `new` per-line for comparison, run diffy, then re-emit
 /// the unified diff with original (un-normalised) line content. Returns
 /// `None` when no hunks remain after normalisation (i.e. the files are equal
@@ -998,14 +1040,8 @@ fn format_patch_preserving_originals(
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
 
-    let old_norm: String = old_lines
-        .iter()
-        .map(|l| normalise_line(l, ignore_eol, ignore_inline))
-        .collect();
-    let new_norm: String = new_lines
-        .iter()
-        .map(|l| normalise_line(l, ignore_eol, ignore_inline))
-        .collect();
+    let old_norm = normalise_text(old, ignore_eol, ignore_inline);
+    let new_norm = normalise_text(new, ignore_eol, ignore_inline);
 
     let patch = diffy::DiffOptions::new()
         .set_context_len(context_lines as usize)
@@ -1019,94 +1055,88 @@ fn format_patch_preserving_originals(
     out.push_str("--- original\n");
     out.push_str("+++ modified\n");
 
-    for hunk in patch.hunks() {
-        out.push_str(&format!(
-            "@@ -{} +{} @@\n",
-            hunk.old_range(),
-            hunk.new_range()
-        ));
-        let mut old_idx = hunk.old_range().start();
-        let mut new_idx = hunk.new_range().start();
-
-        for line in hunk.lines() {
-            match line {
-                diffy::Line::Context(_) => {
-                    let orig = old_lines
-                        .get(old_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, ' ', orig);
-                    old_idx += 1;
-                    new_idx += 1;
-                }
-                diffy::Line::Delete(_) => {
-                    let orig = old_lines
-                        .get(old_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, '-', orig);
-                    old_idx += 1;
-                }
-                diffy::Line::Insert(_) => {
-                    let orig = new_lines
-                        .get(new_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, '+', orig);
-                    new_idx += 1;
-                }
-            }
+    walk_patch(&patch, |entry| match entry {
+        PatchEntry::HunkStart {
+            old_range,
+            new_range,
+        } => out.push_str(&format!("@@ -{old_range} +{new_range} @@\n")),
+        PatchEntry::Context { old, .. } => {
+            write_patch_line(&mut out, ' ', line_at(&old_lines, old));
         }
-    }
+        PatchEntry::Delete { old } => {
+            write_patch_line(&mut out, '-', line_at(&old_lines, old));
+        }
+        PatchEntry::Insert { new } => {
+            write_patch_line(&mut out, '+', line_at(&new_lines, new));
+        }
+    });
 
     Some(out)
 }
 
-/// Per-line normalisation. Keeps the trailing `\n` (if present) so the line
-/// count is preserved between original and normalised content. `\r` is
-/// treated as whitespace so the EOL/inline rules apply uniformly to LF and
-/// CRLF inputs.
+/// The whole of one side, normalised a line at a time under the whitespace
+/// rules the caller selected, and `text` itself where no rule is selected.
+///
+/// The normalised side holds as many lines as the original, so a comparison of
+/// two normalised sides reports line numbers that index back into the originals.
 #[lore_macro::test_pub]
-fn normalise_line(line: &str, ignore_eol: bool, ignore_inline: bool) -> String {
+pub(crate) fn normalise_text(text: &str, ignore_eol: bool, ignore_inline: bool) -> Cow<'_, str> {
+    if !ignore_eol && !ignore_inline {
+        return Cow::Borrowed(text);
+    }
+
+    // Normalising never lengthens a line, so one buffer the size of the input
+    // holds the result, and each line is written into it directly.
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        push_normalised_line(&mut out, line, ignore_eol, ignore_inline);
+    }
+    Cow::Owned(out)
+}
+
+/// Appends `line` to `out`, normalised. Keeps the trailing `\n` (if present)
+/// so the line count is preserved between original and normalised content.
+/// `\r` is treated as whitespace so the EOL/inline rules apply uniformly to LF
+/// and CRLF inputs.
+///
+/// Inline collapsing replaces runs of ASCII space, tab and CR with one space. It
+/// does not invent whitespace where there was none, and does not touch the
+/// terminator.
+fn push_normalised_line(out: &mut String, line: &str, ignore_eol: bool, ignore_inline: bool) {
     let (content, terminator) = match line.strip_suffix('\n') {
         Some(rest) => (rest, "\n"),
         None => (line, ""),
     };
 
-    let mut work = if ignore_inline {
-        collapse_inline_whitespace(content)
+    let start = out.len();
+    if ignore_inline {
+        let mut in_whitespace = false;
+        for c in content.chars() {
+            if c == ' ' || c == '\t' || c == '\r' {
+                if !in_whitespace {
+                    out.push(' ');
+                    in_whitespace = true;
+                }
+            } else {
+                out.push(c);
+                in_whitespace = false;
+            }
+        }
     } else {
-        content.to_string()
-    };
+        out.push_str(content);
+    }
 
     if ignore_eol {
-        let trimmed_len = work.trim_end_matches([' ', '\t', '\r']).len();
-        work.truncate(trimmed_len);
+        let trimmed_len = out[start..].trim_end_matches([' ', '\t', '\r']).len();
+        out.truncate(start + trimmed_len);
     }
 
-    work.push_str(terminator);
-    work
+    out.push_str(terminator);
 }
 
-/// Collapses runs of ASCII space/tab/CR to a single space. Does not invent
-/// whitespace where there was none, and does not touch newline characters
-/// (callers strip the terminator before invoking). Folding `\r` in keeps
-/// LF and CRLF line endings on equal footing for inline comparison.
-fn collapse_inline_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for c in s.chars() {
-        if c == ' ' || c == '\t' || c == '\r' {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(c);
-            in_ws = false;
-        }
-    }
-    out
+/// One 1-based line of a side of a diff, and `""` past its end.
+fn line_at<'a>(lines: &[&'a str], number: usize) -> &'a str {
+    lines.get(number.saturating_sub(1)).copied().unwrap_or("")
 }
 
 /// Writes one unified-diff line. Every hunk-body line begins with its sentinel
@@ -1126,7 +1156,7 @@ fn write_patch_line(out: &mut String, sign: char, line: &str) {
 /// bytes were detected as binary (non-text) content. Binary content carries no
 /// text — it is never rendered through the diff/merge pipeline.
 #[lore_macro::test_pub]
-enum DiffContent {
+pub(crate) enum DiffContent {
     Text(String),
     Binary,
 }
@@ -1140,7 +1170,7 @@ impl DiffContent {
     }
 
     #[lore_macro::test_pub]
-    fn is_binary(&self) -> bool {
+    pub(crate) fn is_binary(&self) -> bool {
         matches!(self, DiffContent::Binary)
     }
 
@@ -1148,10 +1178,20 @@ impl DiffContent {
     /// on `is_binary()` before reaching this, so the binary case is never read
     /// in practice.
     #[lore_macro::test_pub]
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         match self {
             DiffContent::Text(s) => s,
             DiffContent::Binary => "",
+        }
+    }
+
+    /// The decoded text for a text side, taken out of the content; empty for
+    /// binary.
+    #[lore_macro::test_pub]
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            DiffContent::Text(s) => s,
+            DiffContent::Binary => String::new(),
         }
     }
 }
@@ -1182,39 +1222,47 @@ async fn diff_read_file(
     let state = match side {
         DiffSide::Revision(state) => state,
         DiffSide::Working(operation) => {
-            let content = operation
+            let source = operation
                 .content_source(relative_path)
-                .read_all()
+                .await
+                .forward::<DiffError>("naming the content of the file to diff")?;
+            let content = immutable::read_source(&repository, &source)
                 .await
                 .forward_any::<DiffError>("Failed reading file for diff")?;
             return Ok(make_diff_content(&content));
         }
     };
 
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let (node, (repository, state)) = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
-        .map_err(|_err| {
-            DiffError::from(FileNotFound {
-                resource: relative_path.to_string(),
+        .map_err(|err| {
+            forward_refusal_or(err, "finding the file to diff", |_err| {
+                DiffError::from(FileNotFound {
+                    resource: relative_path.to_string(),
+                })
             })
-        })?;
+        })?
+        .held((repository, state.clone()))
+        .into_parts();
 
-    let (repository, state) = if node_link.repository != repository.id {
-        let repository = repository.to_link_context(node_link.repository).await;
-        let state = state::State::deserialize(repository.clone(), node_link.revision)
-            .await
-            .forward::<DiffError>("Failed deserializing revision state")?;
-        (repository, state)
-    } else {
-        (repository, state.clone())
-    };
+    read_node_content(repository, &state, node, relative_path).await
+}
 
-    let Ok(node) = state.node(repository.clone(), node_link.node).await else {
-        return Err(DiffError::from(FileNotFound {
-            resource: relative_path.to_string(),
-        }));
-    };
+/// Read and classify the content of one file node in a revision.
+///
+/// The read falls through to the remote, so a sparse instance holding no local
+/// payload still answers. `relative_path` names the file in the errors alone.
+pub(crate) async fn read_node_content(
+    repository: Arc<RepositoryContext>,
+    state: &Arc<State>,
+    node_id: NodeID,
+    relative_path: &RelativePath,
+) -> Result<DiffContent, DiffError> {
+    let node = state
+        .node(repository.clone(), node_id)
+        .await
+        .forward::<DiffError>("reading the file's node")?;
 
     if !node.is_file() {
         return Err(DiffError::internal(format!(
@@ -1226,13 +1274,42 @@ async fn diff_read_file(
         repository.clone(),
         node.address,
         None,
-        read_options_from_repository(&repository)
-            .with_decompress()
-            .with_verify()
-            .with_remote(),
+        read_options_from_repository(&repository).with_decompress(),
     )
     .await
     .forward::<DiffError>("Failed reading data for diff")?;
 
     Ok(make_diff_content(&content))
+}
+
+/// Read and classify the content of one file as the working tree holds it, and
+/// `None` where the working tree holds no file at that path.
+///
+/// A path the instance never materialized, one a view filter leaves out and one
+/// removed on disk are all no file, and so is a directory.
+pub(crate) async fn read_working_content(
+    repository: Arc<RepositoryContext>,
+    relative_path: &RelativePath,
+) -> Result<Option<DiffContent>, DiffError> {
+    with_operation(repository.file_system(), async |operation| {
+        let info = operation
+            .file_info(relative_path)
+            .await
+            .forward_any::<DiffError>("Failed reading working tree file information")?;
+
+        if !info.is_file() {
+            return Ok(None);
+        }
+
+        let source = operation
+            .content_source(relative_path)
+            .await
+            .forward::<DiffError>("naming the content of the working tree file")?;
+        let content = immutable::read_source(&repository, &source)
+            .await
+            .forward_any::<DiffError>("Failed reading file from the working tree")?;
+
+        Ok(Some(make_diff_content(&content)))
+    })
+    .await
 }

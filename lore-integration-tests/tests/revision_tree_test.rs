@@ -33,7 +33,6 @@ mod support {
     use lore_revision::event::LoreEvent;
     use lore_revision::event::revision_tree::LoreRevisionTreeInfoEventData;
     use lore_revision::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
-    use lore_revision::interface::LoreError;
     use lore_revision::interface::LoreEventCallback;
     use lore_revision::interface::LoreGlobalArgs;
     use lore_revision::interface::LoreMetadata;
@@ -46,7 +45,7 @@ mod support {
     /// The status a batch rejected during validation completes with. Asserted
     /// exactly rather than as "not zero", so a rejection that instead blew up in
     /// the apply phase — leaving part of the batch applied — fails the test.
-    pub(super) const REJECTED_STATUS: i32 = LoreError::InvalidArguments as i32;
+    pub(super) const REJECTED_STATUS: i32 = LoreErrorCode::InvalidArguments as i32;
 
     #[derive(Debug, Clone, PartialEq)]
     pub(super) enum Captured {
@@ -288,7 +287,11 @@ mod support {
         let (sink, callback) = make_sink();
         let status = close(
             LoreGlobalArgs::default(),
-            LoreRevisionTreeCloseArgs { id: 1, handle },
+            LoreRevisionTreeCloseArgs {
+                id: 1,
+                handle,
+                ..Default::default()
+            },
             callback,
         )
         .await;
@@ -893,7 +896,10 @@ mod add_tests {
     /// reference to an entry that is a link, and two entries claiming one name
     /// under a parent the same batch creates.
     ///
-    /// The last four are names the node name table refuses. They are checked
+    /// The rest are names the node name table refuses, among them the
+    /// repository's own directory in any ASCII case, and a name over the
+    /// length bound, which rejects its batch as oversized rather than as an
+    /// invalid argument. They are checked
     /// here rather than at write time, so they fail as a rejection with nothing
     /// created — including when the offending entry sits between valid ones,
     /// which is the case that would otherwise apply part of the batch.
@@ -952,8 +958,16 @@ mod add_tests {
             (16, vec![entry(16, ROOT_NODE, "a\\b", LoreNodeType::File)]),
             (17, vec![entry(17, ROOT_NODE, "\0lead", LoreNodeType::File)]),
             (
-                18,
-                vec![entry(18, ROOT_NODE, &oversize, LoreNodeType::File)],
+                22,
+                vec![entry(22, ROOT_NODE, ".urc", LoreNodeType::Directory)],
+            ),
+            (23, vec![entry(23, ROOT_NODE, ".LORE", LoreNodeType::File)]),
+            (
+                25,
+                vec![
+                    entry(24, ROOT_NODE, "dir", LoreNodeType::Directory),
+                    nested_entry(25, 0, ".Urc", LoreNodeType::Directory),
+                ],
             ),
             (
                 20,
@@ -977,6 +991,22 @@ mod add_tests {
                 "got {events:?}"
             );
         }
+
+        let (status, events) = run_add(
+            handle,
+            vec![entry(18, ROOT_NODE, &oversize, LoreNodeType::File)],
+        )
+        .await;
+        assert_eq!(
+            status,
+            LoreErrorCode::Oversized as i32,
+            "a name over the length bound must reject its batch, got {events:?}"
+        );
+        assert_eq!(
+            add_completes(&events),
+            vec![(18, INVALID_NODE, LoreErrorCode::Oversized)],
+            "got {events:?}"
+        );
 
         assert!(
             child_names(handle, ROOT_NODE).await.is_empty(),
@@ -3436,6 +3466,7 @@ mod lifecycle_tests {
                 handle: lore::storage::handle::LoreStore {
                     handle_id: store_handle_id,
                 },
+                ..Default::default()
             },
             callback,
         )
@@ -3602,6 +3633,7 @@ mod interop_tests {
                     },
                     remote_write: 0,
                     local_cache: 0,
+                    remote_query: 0,
                     fixed_size_chunk: 0,
                 }]),
             },

@@ -14,32 +14,38 @@ use lore_revision::metadata::MetadataType;
 use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use lore_storage::hash;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
+use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::flatten_denial;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
-use crate::grpc::no_repository_access_status;
+use crate::grpc::repository_metadata::authorize_unmergeable;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// `lore.repository.v1.RepositoryService.RepositoryMetadataSet` handler.
 ///
 /// Compare-and-swap update of the repository metadata pointer.
-/// Validates that the proposed metadata blob (a) preserves all read-only
-/// fields and (b) references only existing immutable blobs for any
-/// Address-typed entries, then performs a CAS on the mutable store.
+/// Refuses a caller without `write` before reading anything, then validates
+/// that the proposed metadata blob (a) preserves all read-only fields, that
+/// (b) where it changes the unmergeable key, the caller administers the
+/// repository and the key is held once and as text
+/// ([`authorize_unmergeable`]), and that (c) it references only existing
+/// immutable blobs for any Address-typed entries, then performs a CAS on the
+/// mutable store.
 ///
-/// CAS hit / miss is signalled in-band by comparing
-/// `response.metadata` to `request.updated`; the gRPC status is always
-/// `Ok` unless an internal failure prevents the CAS from being attempted
-/// at all.
+/// A refused write answers its own status. A CAS miss answers `Ok` with
+/// the stored pointer, so a caller tells a hit from a miss by comparing
+/// `response.metadata` to `request.updated`.
 #[tracing::instrument(name = "RepositoryMetadataSet::v1::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataSetRequest>,
@@ -64,6 +70,7 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         repository_id.into(),
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
@@ -72,10 +79,10 @@ pub async fn handler(
                 .check_repository_access(
                     get_verified_token(&extensions).as_ref(),
                     repository_id.into(),
-                    None,
+                    Action::Write,
                 )
                 .await
-                .map_err(|_err| no_repository_access_status())?;
+                .map_err(flatten_denial)?;
 
             let current_metadata = if !expected.is_zero() {
                 Metadata::deserialize(repository.clone(), expected)
@@ -104,6 +111,14 @@ pub async fn handler(
                 })?;
 
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+            authorize_unmergeable(
+                &authorizer,
+                &extensions,
+                repository_id.into(),
+                &current_metadata,
+                &proposed_metadata,
+            )
+            .await?;
             validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
 
             let metadata_key = hash::hash_function_arg(

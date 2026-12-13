@@ -21,23 +21,23 @@
 //! the leftmost host label of a public endpoint becomes `<account>`, and the keys are only ever
 //! named, never shown. Every object this run creates is deleted before it exits.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use aws_sdk_s3::config::Credentials;
-use aws_sdk_s3::config::RequestChecksumCalculation;
-use aws_sdk_s3::config::SharedCredentialsProvider;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use bytes::Bytes;
-use lore_aws::SdkError;
+use lore_aws::aws::creds::Credentials;
+use lore_aws::aws::error::AwsCallError;
+use lore_aws::aws::item::ByteStr;
+use lore_aws::aws::s3::ObjectMetadata;
 use lore_aws::aws_error::AwsError;
 use lore_aws::clients::AwsClientBuilder;
+use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
-use lore_aws::s3::S3Impl;
+use lore_aws::s3::S3;
+use lore_aws::s3::S3Error;
 use lore_cloudflare::R2Credentials;
 use lore_cloudflare::R2Settings;
 
@@ -127,8 +127,11 @@ async fn run() -> Result<(), String> {
 ///
 /// If it does not, `get_metadata` cannot read a fragment from a HEAD and has to fall back to a
 /// `GetObject` — which reads the payload to learn its shape, the cost the metadata avoids.
-async fn item_1_metadata(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
-    let metadata = HashMap::from([(FRAGMENT_KEY.to_string(), FRAGMENT_VALUE.to_string())]);
+async fn item_1_metadata(client: &S3, bucket: &str, key: &str, table: &mut Table) {
+    let metadata = ObjectMetadata::from([(
+        ByteStr::from_static(FRAGMENT_KEY),
+        ByteStr::from_static(FRAGMENT_VALUE),
+    )]);
 
     let put = client
         .put_object(
@@ -151,11 +154,8 @@ async fn item_1_metadata(client: &S3Impl, bucket: &str, key: &str, table: &mut T
 
     match client.head_object(bucket, key).await {
         Ok(head) => {
-            let returned = head
-                .metadata()
-                .and_then(|metadata| metadata.get(FRAGMENT_KEY))
-                .cloned();
-            let count = head.metadata().map_or(0, HashMap::len);
+            let returned = head.metadata().get(FRAGMENT_KEY).map(str::to_string);
+            let count = head.metadata().iter().count();
 
             let value = match &returned {
                 Some(value) => format!("{FRAGMENT_KEY} = {value} (metadata {count} 件)"),
@@ -191,33 +191,36 @@ async fn item_1_metadata(client: &S3Impl, bucket: &str, key: &str, table: &mut T
 ///
 /// The store reads a payload in pieces, so a `Range` that is ignored (or answered 200 with the
 /// whole object) would make every read the size of the payload it is trying to avoid.
-async fn item_2_range(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_2_range(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     match client.get_object(bucket, key, Some(0..RANGE_END)).await {
-        Ok(output) => {
-            let content_range = output.content_range().unwrap_or("<無し>").to_string();
+        Ok(mut output) => {
             let content_length = output.content_length();
-            let body = output.body.collect().await.map(|bytes| bytes.into_bytes());
-
-            let body_length = match &body {
-                Ok(bytes) => bytes.len().to_string(),
-                Err(error) => format!("body の読み取りに失敗: {error}"),
-            };
-
-            let value = format!(
-                "{content_range}; Content-Length={content_length:?}; body={body_length} bytes"
-            );
-
-            let verdict = match (&body, content_length) {
-                (Ok(bytes), Some(length))
-                    if bytes.len() == RANGE_END && length == RANGE_END as i64 =>
-                {
-                    if content_range.starts_with("bytes 0-1023/") {
-                        "206 で 1024 bytes (想定どおり)".to_string()
-                    } else {
-                        "部分 body だが Content-Range が想定と違う".to_string()
+            let mut body_bytes = Vec::new();
+            let mut body_err = None;
+            while let Some(chunk) = output.body.next().await {
+                match chunk {
+                    Ok(chunk) => body_bytes.extend_from_slice(&chunk),
+                    Err(error) => {
+                        body_err = Some(error.to_string());
+                        break;
                     }
                 }
-                (Ok(bytes), _) if bytes.len() == PAYLOAD_LEN => {
+            }
+
+            let body_length = match &body_err {
+                None => body_bytes.len().to_string(),
+                Some(error) => format!("body の読み取りに失敗: {error}"),
+            };
+
+            let value = format!("Content-Length={content_length:?}; body={body_length} bytes");
+
+            let verdict = match (&body_err, content_length) {
+                (None, Some(length))
+                    if body_bytes.len() == RANGE_END && length == RANGE_END as u64 =>
+                {
+                    "206 で 1024 bytes (想定どおり)".to_string()
+                }
+                (None, _) if body_bytes.len() == PAYLOAD_LEN => {
                     "Range が無視され全 body が返った → 途中読みができない".to_string()
                 }
                 _ => "部分 body になっていない".to_string(),
@@ -234,45 +237,24 @@ async fn item_2_range(client: &S3Impl, bucket: &str, key: &str, table: &mut Tabl
     }
 }
 
-/// Item 3: does the SDK's default checksum survive R2?
-///
-/// `WhenSupported` makes aws-sdk-s3 attach a CRC-32 over the whole object. Cloudflare's table
-/// lists CRC-32 as a composite checksum and gives full-object support only to CRC-64/NVME, so this
-/// may come back refused. The fallback — the same service config with `WhenRequired` — is measured
-/// with a client derived from the first, so a difference between the two rows is the checksum and
-/// nothing else.
-async fn item_3_checksum(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+/// Item 3: does `lore-aws`'s built-in S3 client checksum survive R2?
+async fn item_3_checksum(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let payload = Bytes::from(vec![5u8; 256]);
 
-    match client.put_object(bucket, key, payload.clone(), None).await {
+    match client.put_object(bucket, key, payload, None).await {
         Ok(_) => table.push(
             ITEM_3,
-            "put_object (SDK 既定 = WhenSupported)",
+            "put_object (lore-aws 既定 checksum)",
             "成功",
-            "通る (CRC-32 の FULL_OBJECT を R2 が受ける)",
+            "通る (lore-aws の署名・checksum を R2 が受ける)",
         ),
         Err(error) => {
-            let described = describe_aws_error(&error);
-
-            let requiring = client_requiring_checksums(client);
-            let fallback = requiring.put_object(bucket, key, payload, None).await;
-
-            let (value, verdict) = match fallback {
-                Ok(_) => (
-                    format!("既定 (WhenSupported): {described}; WhenRequired: 成功"),
-                    "既定は拒否され、WhenRequired で通る → store の client に設定が要る"
-                        .to_string(),
-                ),
-                Err(error) => (
-                    format!(
-                        "既定 (WhenSupported): {described}; WhenRequired: {}",
-                        describe_aws_error(&error)
-                    ),
-                    "両方失敗 → checksum 以外の原因を先に見る".to_string(),
-                ),
-            };
-
-            table.push(ITEM_3, "put_object", value, verdict);
+            table.push(
+                ITEM_3,
+                "put_object (lore-aws 既定 checksum)",
+                describe_aws_error(&error),
+                "失敗 → checksum や署名の互換性を見る",
+            );
         }
     }
 }
@@ -283,10 +265,10 @@ async fn item_3_checksum(client: &S3Impl, bucket: &str, key: &str, table: &mut T
 /// The store's `delete_payload` drops the version sweep the AWS one does, on the assumption that
 /// R2 has no versioning. A `ListObjectVersions` that succeeds would be that assumption breaking,
 /// and a delete that leaves a readable object would be worse.
-async fn item_4_versioning(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_4_versioning(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let versions_before = client.list_versions(bucket, key).await;
     let before = match &versions_before {
-        Ok(output) => format!("成功 ({} versions)", output.versions().len()),
+        Ok(output) => format!("成功 ({} versions)", output.versions.len()),
         Err(error) => format!("失敗: {}", describe_aws_error(error)),
     };
 
@@ -303,7 +285,7 @@ async fn item_4_versioning(client: &S3Impl, bucket: &str, key: &str, table: &mut
     };
 
     let versions_after = match client.list_versions(bucket, key).await {
-        Ok(output) => format!("成功 ({} versions)", output.versions().len()),
+        Ok(output) => format!("成功 ({} versions)", output.versions.len()),
         Err(error) => format!("失敗: {}", describe_aws_error(&error)),
     };
 
@@ -343,12 +325,12 @@ async fn item_4_versioning(client: &S3Impl, bucket: &str, key: &str, table: &mut
 /// also the one item that can say the bucket is not there, which is the difference between a
 /// measurement and a page of 404s — so it reports that back to the caller.
 async fn item_5_placement(
-    client: &S3Impl,
+    client: &S3,
     settings: &R2Settings,
     bucket: &str,
     table: &mut Table,
 ) -> Option<bool> {
-    let head = client.bucket_exists(bucket.to_string()).await;
+    let head = client.bucket_exists(bucket).await;
     let configured = match &head {
         Ok(true) => "head_bucket = 200".to_string(),
         Ok(false) => "head_bucket = 404 (bucket が無い)".to_string(),
@@ -357,7 +339,7 @@ async fn item_5_placement(
 
     let without_region = settings.clone().with_region(None);
     let omitted = match build_client(&without_region).await {
-        Ok(client) => match client.bucket_exists(bucket.to_string()).await {
+        Ok(client) => match client.bucket_exists(bucket).await {
             Ok(true) => "region を省いても 200".to_string(),
             Ok(false) => "region を省くと 404".to_string(),
             Err(error) => format!("region を省くと {}", describe_aws_error(&error)),
@@ -391,7 +373,7 @@ async fn item_5_placement(
 /// Cloudflare's table gives a key one write per second. Content-addressed payloads make a repeated
 /// PUT safe, so the store's answer to a 429 is to hand `SlowDown` to the caller rather than to
 /// retry — this says whether that path is reachable at all.
-async fn item_6_duplicate_put(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_6_duplicate_put(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let payload = Bytes::from(vec![9u8; 128]);
 
     let started = Instant::now();
@@ -426,7 +408,7 @@ async fn item_6_duplicate_put(client: &S3Impl, bucket: &str, key: &str, table: &
 ///
 /// A deletion is idempotent, so an object whose own item already deleted it is deleted again here
 /// on purpose: the point is that the bucket has nothing of ours when the process exits.
-async fn cleanup(client: &S3Impl, bucket: &str, keys: &[&str], table: &mut Table) {
+async fn cleanup(client: &S3, bucket: &str, keys: &[&str], table: &mut Table) {
     let mut deleted = Vec::new();
     for key in keys {
         match client.delete_object(bucket, key, None).await {
@@ -487,12 +469,12 @@ fn settings_from_environment() -> Result<R2Settings, String> {
 ///
 /// The bucket is not checked here: `head_bucket` is one of the measured items, and it has to be
 /// able to fail without taking the rest of the probe with it.
-async fn build_client(settings: &R2Settings) -> Result<S3Impl, String> {
+async fn build_client(settings: &R2Settings) -> Result<S3, String> {
     settings
         .validate()
         .map_err(|message| format!("the R2 settings are invalid: {message}"))?;
 
-    // The keys the deployment configured, and nothing else. There is no fallback to the SDK's own
+    // The keys the deployment configured, and nothing else. There is no fallback to the default
     // chain: on a machine with an instance profile, a fallback would read and write somebody
     // else's bucket.
     let credentials = Credentials::new(
@@ -500,12 +482,12 @@ async fn build_client(settings: &R2Settings) -> Result<S3Impl, String> {
         settings.credentials().secret_access_key(),
         None,
         None,
-        "lore-cloudflare-probe",
     );
 
     AwsClientBuilder::builder()
         .with_http_settings(settings.http_settings())
-        .with_credentials_provider(SharedCredentialsProvider::new(credentials))
+        .for_store(StoreKind::Immutable)
+        .with_static_credentials(credentials)
         .maybe_endpoint(settings.endpoint_url().map(str::to_string))
         .maybe_region(settings.region().map(str::to_string))
         .with_timeout_config(
@@ -514,7 +496,6 @@ async fn build_client(settings: &R2Settings) -> Result<S3Impl, String> {
                 .build(),
         )
         .build_config()
-        .await
         .with_slow_operation_threshold(settings.slow_operation_threshold_millis())
         .s3_with_path_style(settings.force_path_style())
         .build()
@@ -525,25 +506,6 @@ async fn build_client(settings: &R2Settings) -> Result<S3Impl, String> {
                 settings.bucket()
             )
         })
-}
-
-/// The same service config with one setting changed, so a checksum failure is told apart from
-/// everything else that could fail a PUT.
-///
-/// `to_builder` keeps the HTTP client, the endpoint and the credentials of the client built by the
-/// store's own chain, which is what makes the two rows comparable.
-fn client_requiring_checksums(client: &S3Impl) -> S3Impl {
-    let config = client
-        .sdk_client()
-        .config()
-        .to_builder()
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .build();
-
-    S3Impl::new(
-        aws_sdk_s3::Client::from_conf(config),
-        Duration::from_millis(REQUEST_TIMEOUT_MILLIS),
-    )
 }
 
 /// One key per measured object, under `probe/`, stamped and salted so two runs cannot collide.
@@ -563,55 +525,37 @@ fn probe_keys() -> (String, String, String) {
 }
 
 /// Whether an error is an S3 "no such object".
-fn is_not_found<E, O>(error: &Result<O, AwsError<SdkError<E>>>) -> bool
-where
-    E: ProvideErrorMetadata + std::fmt::Debug,
-{
+fn is_not_found<O>(error: &Result<O, S3Error>) -> bool {
     matches!(error, Err(error) if status_of(error) == Some(404))
 }
 
 /// Whether an error is R2's overload answer, which the store turns into `SlowDown`.
-fn is_throttled<E, O>(error: &Result<O, AwsError<SdkError<E>>>) -> bool
-where
-    E: ProvideErrorMetadata + std::fmt::Debug,
-{
+fn is_throttled<O>(error: &Result<O, S3Error>) -> bool {
     matches!(error, Err(error) if matches!(status_of(error), Some(429 | 500..=599)))
 }
 
 /// The HTTP status an S3 failure carried, when the failure reached the service at all.
-fn status_of<E>(error: &AwsError<SdkError<E>>) -> Option<u16>
-where
-    E: ProvideErrorMetadata + std::fmt::Debug,
-{
-    let AwsError::AwsSdkError(sdk_error) = error else {
+fn status_of(error: &S3Error) -> Option<u16> {
+    let AwsError::Aws(AwsCallError::Service(service)) = error else {
         return None;
     };
-
-    match &**sdk_error {
-        SdkError::ServiceError(service) => Some(service.raw().status().as_u16()),
-        _ => None,
-    }
+    Some(service.status.as_u16())
 }
 
 /// A failure in one line: the status and code R2 answered with, or what went wrong before there
 /// was an answer. Never the request, which would carry the signature.
-fn describe_aws_error<E>(error: &AwsError<SdkError<E>>) -> String
-where
-    E: ProvideErrorMetadata + std::fmt::Debug,
-{
-    let AwsError::AwsSdkError(sdk_error) = error else {
+fn describe_aws_error(error: &S3Error) -> String {
+    let AwsError::Aws(call_error) = error else {
         return format!("{error:?}");
     };
 
-    match &**sdk_error {
-        SdkError::ServiceError(service) => format!(
-            "HTTP {} ({})",
-            service.raw().status().as_u16(),
-            service.err().code().unwrap_or("<code 無し>")
-        ),
-        SdkError::TimeoutError(_) => "timeout".to_string(),
-        SdkError::DispatchFailure(_) => "dispatch failure (接続できない)".to_string(),
-        other => format!("{other:?}"),
+    match call_error {
+        AwsCallError::Service(service) => {
+            format!("HTTP {} ({})", service.status.as_u16(), service.code_str())
+        }
+        AwsCallError::Timeout => "timeout".to_string(),
+        AwsCallError::Transport(transport) => format!("transport failure ({transport})"),
+        AwsCallError::Credentials { detail, .. } => format!("credentials failure ({detail})"),
     }
 }
 

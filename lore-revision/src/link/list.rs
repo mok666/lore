@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use super::LinkError;
@@ -72,9 +71,14 @@ async fn list_recursive(
 
         let resolved_branch = link_reference.resolve_branch(parent_branch);
 
-        let described =
-            super::describe_link(link_context.clone(), link_reference.signature, &local_node)
-                .await?;
+        let Some(described) = super::skip_denied(
+            (link_reference.repository, &full_path),
+            super::describe_link(link_context.clone(), link_reference.signature, &local_node),
+        )
+        .await?
+        else {
+            continue;
+        };
 
         event::LoreEvent::LinkEntry(LoreLinkEntryEventData {
             link: link_reference.repository,
@@ -108,7 +112,7 @@ async fn list_recursive(
 
 /// Data for an event describing a link that has staged changes.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLinkStagedEntryEventData {
     /// Path of the link within the parent repository.
@@ -121,7 +125,7 @@ pub struct LoreLinkStagedEntryEventData {
 
 #[derive(Clone, Debug)]
 pub struct StagedLinkInfo {
-    pub path: String,
+    pub mount_path: String,
     pub repository: RepositoryId,
     pub staged_file_count: u64,
 }
@@ -190,9 +194,15 @@ async fn list_staged_recursive(
         };
 
         let link_repository = repository.to_link_context(link_ref.repository).await;
-        let link_state = State::deserialize(link_repository.clone(), link_ref.signature)
-            .await
-            .forward::<LinkError>("Failed deserializing state node block")?;
+        let Some(link_state) = super::skip_denied(
+            (link_ref.repository, &full_path),
+            State::deserialize(link_repository.clone(), link_ref.signature),
+        )
+        .await
+        .forward::<LinkError>("Failed deserializing state")?
+        else {
+            continue;
+        };
 
         if node.is_staged() && !node.is_staged_add() {
             let staged_file_count = crate::state::count_staged_files(
@@ -200,7 +210,8 @@ async fn list_staged_recursive(
                 link_state.clone(),
                 node.child,
             )
-            .await;
+            .await
+            .count;
 
             event::LoreEvent::LinkStagedEntry(LoreLinkStagedEntryEventData {
                 path: LoreString::from_str(&full_path),
@@ -210,7 +221,7 @@ async fn list_staged_recursive(
             .send();
 
             result.push(StagedLinkInfo {
-                path: full_path.clone(),
+                mount_path: full_path.clone(),
                 repository: link_ref.repository,
                 staged_file_count,
             });

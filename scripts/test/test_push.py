@@ -4,11 +4,18 @@ import logging
 import os
 
 import pytest
-from lore_parsers import parse_push_stats_json, parse_revision_list_json
+from error_types import LoreException
+from lore_parsers import parse_jsonl, parse_push_stats_json, parse_revision_list_json
 
 from lore import Lore
 
 logger = logging.getLogger(__name__)
+
+# Size of each of the three large files in `test_push`: many dozens of
+# fragments, and deliberately not a multiple of any block size. It was ten times
+# this, a gigabyte of random data written, pushed, cloned and compared, which
+# made the test one of the slowest in the suite without covering more.
+LARGE_FILE_SIZE = 34567890
 
 
 @pytest.mark.smoke
@@ -29,7 +36,7 @@ def test_push(new_lore_repo):
 
     # Generate a larger file
     with repo.open_file(large_file, "w+b") as output_file:
-        output_file.write(os.urandom(345678901))
+        output_file.write(os.urandom(LARGE_FILE_SIZE))
 
     # Stage the files
     repo.stage(scan=True)
@@ -42,7 +49,7 @@ def test_push(new_lore_repo):
 
     # Generate another large file
     with repo.open_file(my_feature_file, "w+b") as output_file:
-        output_file.write(os.urandom(345678901))
+        output_file.write(os.urandom(LARGE_FILE_SIZE))
 
     # Stage the repository again
     repo.stage(scan=True)
@@ -55,7 +62,7 @@ def test_push(new_lore_repo):
 
     # Generate another large file
     with repo.open_file(my_mega_feature_file, "w+b") as output_file:
-        output_file.write(os.urandom(345678901))
+        output_file.write(os.urandom(LARGE_FILE_SIZE))
 
     # Stage the repository again
     repo.stage(scan=True)
@@ -281,8 +288,9 @@ def test_push_fast_forward_merge_conflict(new_lore_repo):
     clone_b.push()
 
     # Fast-forward merge push should fail due to conflict in server-side diff3
-    with pytest.raises(Exception):
+    with pytest.raises(LoreException) as refused:
         repo.push(fast_forward_merge=True)
+    assert refused.value.returncode == 41, "the server's refusal exits with BranchAdvanced"
 
 
 @pytest.mark.smoke
@@ -366,6 +374,112 @@ def test_push_fast_forward_merge_non_merge(new_lore_repo):
     assert ff_metadata.strip(), (
         "Expected 'fast-forward-merge' metadata on the server-created revision"
     )
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_of_several_revisions_keeps_the_merged_changes(new_lore_repo):
+    """Two revisions pushed with a fast-forward merge after another instance pushed two of its
+    own. A fresh clone of the remote's latest has both instances' changes, and so does the instance
+    once it syncs."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("First", {"a.txt": "first"})
+    other = repo.clone()
+    repo.write_commit_push("Mine", {"b.txt": "mine"}, offline=True)
+    repo.write_commit_push("Mine again", {"b.txt": "mine again"}, offline=True)
+    other.write_commit_push("Theirs", {"c.txt": "theirs"})
+    other.write_commit_push("Theirs again", {"c.txt": "theirs again"})
+
+    repo.push(fast_forward_merge=True)
+
+    verify = repo.clone()
+    assert _collect_repo_files(verify) == {"a.txt", "b.txt", "c.txt"}
+    with verify.open_file("b.txt", "r") as f:
+        assert f.read() == "mine again"
+    with verify.open_file("c.txt", "r") as f:
+        assert f.read() == "theirs again"
+    repo.sync()
+    assert _collect_repo_files(repo) == {"a.txt", "b.txt", "c.txt"}
+    with repo.open_file("c.txt", "r") as f:
+        assert f.read() == "theirs again"
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_of_a_conflicting_later_revision_keeps_it(new_lore_repo):
+    """Two revisions pushed with a fast-forward merge after another instance changed the file the
+    second changes: the remote merges the first and refuses the second, the push fails, and the
+    branch's local latest stays at the second: status reports it diverged, and a sync merges it
+    rather than discarding it."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("First", {"a.txt": "first", "c.txt": "first"})
+    other = repo.clone()
+    repo.write_commit_push("Mine", {"b.txt": "mine"}, offline=True)
+    repo.write_commit_push("Mine on c", {"c.txt": "mine"}, offline=True)
+    mine_on_c = repo.branch_info("main").local_latest
+    other.write_commit_push("Theirs on c", {"c.txt": "theirs"})
+
+    with pytest.raises(Exception):
+        repo.push(fast_forward_merge=True)
+
+    after = repo.branch_info("main")
+    merged = repo.revision_info(after.remote_latest, remote=True)
+    assert after.local_latest == mine_on_c
+    assert merged.message == "Mine"
+    assert merged.merge != ""
+    status = parse_jsonl(repo.status(json=True), "repositoryStatusRevision")[0]
+    assert (status["isLocalAhead"], status["isRemoteAhead"]) == (1, 1)
+
+    repo.sync(check=False)
+    with repo.open_file("b.txt", "r") as f:
+        assert f.read() == "mine"
+    with repo.open_file("c.txt", "r") as f:
+        conflicted = f.read()
+    assert "mine" in conflicted and "theirs" in conflicted, conflicted
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_case_rename(new_lore_repo):
+    """A fast-forward merge of a revision that renames a directory only in case
+    keeps the new name and every file below it, an instance that pushed the
+    other side renames the directory on disk when it syncs, and a revision
+    committed on top of the merge records no move. The follow-up stages online,
+    as a sync doesn't cache the file metadata blocks an offline stage reads."""
+    repo: Lore = new_lore_repo()
+    repo.make_dirs("Docs")
+    for path in ["Config.txt", "Docs/Guide.txt", "Docs/notes.txt"]:
+        with repo.open_file(path, "w+") as f:
+            f.write(f"initial {path}\n")
+    repo.stage(scan=True)
+    repo.commit("Initial", offline=True)
+    repo.push()
+
+    repo.move("Docs", "docs")
+    repo.stage(scan=True, case="rename", offline=True)
+    repo.commit("Rename in case", offline=True)
+
+    clone_b = repo.clone()
+    with clone_b.open_file("other.txt", "w+") as f:
+        f.write("concurrent\n")
+    clone_b.stage(scan=True, offline=True)
+    clone_b.commit("Concurrent push", offline=True)
+    clone_b.push()
+
+    repo.push(fast_forward_merge=True)
+
+    expected = {"Config.txt", "docs/Guide.txt", "docs/notes.txt", "other.txt"}
+    assert _collect_repo_files(repo.clone()) == expected
+    repo.sync()
+    assert _collect_repo_files(repo) == expected
+    clone_b.sync()
+    assert _collect_repo_files(clone_b) == expected
+
+    with repo.open_file("follow.txt", "w+") as f:
+        f.write("follow\n")
+    repo.stage(scan=True)
+    repo.commit("Follow-up", offline=True)
+    deltas = parse_jsonl(
+        repo.revision_info(delta=True, json=True, offline=True), "revisionInfoDelta"
+    )
+    assert [delta for delta in deltas if delta["action"] == "move"] == [], deltas
 
 
 @pytest.mark.smoke
@@ -707,3 +821,74 @@ def test_push_uploads_a_line_merged_into_a_merged_line(new_lore_repo):
         assert input_file.read() == "side\n", (
             f"revision {side_commit} realized the wrong content"
         )
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_records_the_merge_a_client_records(new_lore_repo):
+    """A fast-forward merge of a revision that moves a file and edits another, onto a
+    latest that edits a third, records what a client merge records: a second instance
+    that syncs holds the merged tree, the moved file's history records the move at the
+    merge revision and the add before it, the pushed edit is recorded at the merge
+    revision and the edit on latest at latest, and the merge revision's delta records
+    the move and the pushed edit and nothing the latest already holds."""
+    repo: Lore = new_lore_repo()
+    repo.make_dirs("Dir")
+    for path in ["Dir/a.txt", "Dir/b.txt", "Top.txt"]:
+        with repo.open_file(path, "w+") as f:
+            f.write(f"{path}\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit("Base", offline=True)
+    repo.push()
+    base = repo.revision_info().signature
+
+    other = repo.clone()
+    with other.open_file("Top.txt", "w+") as f:
+        f.write("latest\n")
+    other.stage(scan=True, offline=True)
+    other.commit("Edit on latest", offline=True)
+    other.push()
+    latest = other.revision_info().signature
+
+    repo.move("Dir/a.txt", "Dir/z.txt")
+    repo.file_stage_move("Dir/a.txt", "Dir/z.txt", offline=True)
+    with repo.open_file("Dir/b.txt", "w+") as f:
+        f.write("pushed\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit("Move and edit", offline=True)
+    pushed = repo.revision_info().signature
+    repo.push(fast_forward_merge=True)
+
+    other.sync()
+    merged = other.revision_info()
+    assert merged.merge.split() == [latest, pushed]
+    assert _collect_repo_files(other) == {"Dir/z.txt", "Dir/b.txt", "Top.txt"}
+    with other.open_file("Dir/b.txt", "r") as f:
+        assert f.read() == "pushed\n"
+    with other.open_file("Top.txt", "r") as f:
+        assert f.read() == "latest\n"
+
+    def history(path: str) -> list[tuple[str, str, str, str]]:
+        entries = parse_jsonl(other.file_history(path, json=True), "fileHistory")
+        return [
+            (entry["revision"], entry["action"], entry["path"], entry["fromPath"])
+            for entry in entries
+        ]
+
+    assert history("Dir/z.txt") == [
+        (merged.signature, "move", "Dir/z.txt", "Dir/a.txt"),
+        (base, "add", "Dir/a.txt", ""),
+    ]
+    assert [entry[0] for entry in history("Dir/b.txt")] == [merged.signature, base]
+    assert [entry[0] for entry in history("Top.txt")] == [latest, base]
+
+    deltas = parse_jsonl(
+        other.revision_info(delta=True, json=True, offline=True), "revisionInfoDelta"
+    )
+    files = {
+        delta["path"]: (delta["action"], delta["fromPath"])
+        for delta in deltas
+        if delta["path"] in ("Dir/z.txt", "Dir/b.txt", "Top.txt")
+    }
+    assert files["Dir/z.txt"] == ("move", "Dir/a.txt"), deltas
+    assert "Dir/b.txt" in files, deltas
+    assert "Top.txt" not in files, deltas

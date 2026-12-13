@@ -21,6 +21,13 @@
 //! `GET_ITEM_COMPLETE`, no `GET_DATA`, and `streaming` ignored. Content exceeding the buffer's
 //! stated capacity fails the item with `Oversized`.
 //!
+//! With `fragments` set the leaves arrive as stored: `GET_HEADER`, then one
+//! `GET_FRAGMENT { id, address, offset, fragment, bytes }` per leaf in content order, then
+//! `GET_ITEM_COMPLETE`. `fragment` describes `bytes`. No leaf is expanded or checked against its
+//! hash. `offset` and the byte-count backstop count content, as in streaming mode. A hole of the
+//! content arrives as a `LORE_EVENT_STORAGE_GET_FRAGMENT` whose fragment has a `size_payload` of
+//! zero and no payload, covering `size_content` bytes that read as zeros.
+//!
 //! `address` is the resolved address (`{ resolved_hash, context }`), so callers may cache the
 //! key->hash mapping from the event stream.
 //!
@@ -38,24 +45,25 @@ use std::sync::Arc;
 use bytes::Bytes;
 use lore_base::types::Address;
 use lore_base::types::Context;
+use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
 use lore_revision::event::LoreBytes;
 use lore_revision::event::LoreBytesMut;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::lore::execution_context;
 use lore_revision::store::event::LoreStorageGetDataEventData;
+use lore_revision::store::event::LoreStorageGetFragmentEventData;
 use lore_revision::store::event::LoreStorageGetHeaderEventData;
 use lore_revision::store::event::LoreStorageGetItemCompleteEventData;
 use lore_storage::StorageError;
 use lore_storage::read::read_resolved;
 use lore_storage::read::read_resolved_stream;
 use lore_transport::quic::storage_service::get_resolved_flags;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -63,12 +71,20 @@ use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
 
 /// One get-resolved item — the mutable key to resolve and the context to read it in.
 #[repr(C)]
-#[derive(Copy, Clone, Default, PartialEq, Deserialize, Serialize, ValidateText)]
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreStorageGetResolvedItem {
     /// Caller-chosen id echoed back in every event for this item
     pub id: u64,
@@ -86,17 +102,25 @@ pub struct LoreStorageGetResolvedItem {
     /// partway reports the failure on `GET_ITEM_COMPLETE` rather than ending short with a
     /// success code
     pub streaming: u8,
-    /// Cache fetched bytes back to the local store even without the producer's
-    /// `PayloadLocalCachePriority` hint
+    /// Cache fetched bytes in the local store, as they always are for a fragment written with
+    /// `PayloadLocalCachePriority` or one of revision state. A fetched fragment whose bytes are not
+    /// cached is still written to the local store as an entry without its payload, so a put of
+    /// the same content uploads nothing. Either is marked stored durable
     pub local_cache: u8,
+    /// Deliver one `GET_FRAGMENT` per leaf fragment in content order in place of `GET_DATA`, each
+    /// carrying the leaf's fragment and its payload as stored, with `streaming` ignored. No leaf
+    /// is expanded or checked against its hash. A hole of the content arrives as a `GET_FRAGMENT`
+    /// whose fragment has a `size_payload` of zero and no payload, covering `size_content` bytes
+    /// that read as zeros. An item with `data_out` supplied rejects with `INVALID_ARGUMENTS`
+    pub fragments: u8,
     /// Writable buffer receiving the content, `len` stating its capacity. Zero-initialized selects
-    /// `GET_DATA` delivery.
+    /// delivery in events.
     ///
     /// The capacity is the limit: content exceeding it fails the item with
     /// `Oversized` rather than truncating. `GET_HEADER` reports the content
     /// size, no `GET_DATA` follows, and `streaming` is ignored. The buffer holds unspecified bytes
     /// when the item fails.
-    #[serde(skip)]
+    #[bitcode(skip)]
     pub data_out: LoreBytesMut,
 }
 
@@ -106,6 +130,7 @@ impl core::fmt::Debug for LoreStorageGetResolvedItem {
             .field("id", &self.id)
             .field("streaming", &self.streaming)
             .field("local_cache", &self.local_cache)
+            .field("fragments", &self.fragments)
             .field("data_out", &self.data_out)
             .finish()
     }
@@ -113,7 +138,16 @@ impl core::fmt::Debug for LoreStorageGetResolvedItem {
 
 /// Arguments for `lore_storage_get_resolved`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(get_resolved_local)]
 pub struct LoreStorageGetResolvedArgs {
     /// Open storage handle
@@ -123,12 +157,12 @@ pub struct LoreStorageGetResolvedArgs {
 }
 
 /// Resolve one or more mutable keys and read the content they point at.
-pub async fn get_resolved(
+pub fn get_resolved(
     globals: LoreGlobalArgs,
     args: LoreStorageGetResolvedArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, get_resolved_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, get_resolved_local)
 }
 
 async fn get_resolved_local(
@@ -151,24 +185,30 @@ async fn get_resolved_local(
             }
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
+            let mut lent = crate::storage::lent::LentBuffers::default();
 
-            crate::storage::fan_out_items!(items, "get_resolved", |item| {
+            let result = crate::storage::fan_out_items!(items, "get_resolved", |item| {
                 let session = reuse.session_for(&store, item.partition, !effective.no_remote);
                 let store = store.clone();
-                async move { get_resolved_item(store, &item, effective, session).await }
-            })
+                let lender = lent.lender(&item.data_out);
+                async move { get_resolved_item(store, &item, effective, session, lender).await }
+            });
+            lent.returned().await;
+            result
         },
     )
     .await
 }
 
-/// Resolve and read one item, emitting the `HEADER` / `DATA` / `ITEM_COMPLETE` sequence.
-/// Returns the item's own error so the call-level reduction can pick the dominant failure.
+/// Resolve and read one item, emitting its `HEADER` ... `ITEM_COMPLETE` sequence, into the item's
+/// `data_out` through `lender` when it supplies one. Returns the item's own error so the call-level
+/// reduction can pick the dominant failure.
 async fn get_resolved_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageGetResolvedItem,
     effective: crate::storage::store::EffectiveFlags,
     remote_session: Option<Arc<lore_transport::StorageSession>>,
+    lender: Option<crate::storage::lent::ItemLender>,
 ) -> Result<(), StorageError> {
     if item.partition == Partition::default() {
         return emit_item_complete(
@@ -191,12 +231,41 @@ async fn get_resolved_item(
         read_options = read_options.with_cache();
     }
 
-    if item.data_out.is_supplied() {
-        return get_resolved_item_into(store, item, read_options, remote_session).await;
+    if item.fragments != 0 {
+        if item.data_out.is_supplied() {
+            return emit_item_complete(
+                item,
+                Address::default(),
+                Err(invalid_item("fragment delivery has no caller-buffer form")),
+            );
+        }
+        return get_resolved_item_streaming(
+            store,
+            item,
+            fragments_read_options(read_options),
+            remote_session,
+            emit_fragment,
+        )
+        .await;
+    }
+
+    if let Some(lender) = lender {
+        return get_resolved_item_into(store, item, read_options, remote_session, lender).await;
     }
 
     if item.streaming != 0 {
-        return get_resolved_item_streaming(store, item, read_options, remote_session).await;
+        return get_resolved_item_streaming(
+            store,
+            item,
+            read_options,
+            remote_session,
+            |item, address, (_fragment, bytes), offset| {
+                let len = bytes.len() as u64;
+                emit_data(item, address, bytes, offset);
+                len
+            },
+        )
+        .await;
     }
 
     match read_resolved(
@@ -226,6 +295,13 @@ async fn get_resolved_item(
     }
 }
 
+/// The read options of `fragments` delivery: payloads as stored, from a remote trusted, as the
+/// caller checks what it takes, so no leaf is decoded or hashed on its way.
+#[lore_macro::test_pub]
+fn fragments_read_options(options: lore_storage::ReadOptions) -> lore_storage::ReadOptions {
+    options.no_decompress().trusting_remote()
+}
+
 /// Counterpart of [`get_resolved_item`] delivering the content into `data_out`. Emits
 /// `GET_HEADER` with the number of bytes written, then `GET_ITEM_COMPLETE`; content exceeding the
 /// stated capacity fails the item rather than truncating.
@@ -234,13 +310,9 @@ async fn get_resolved_item_into(
     item: &LoreStorageGetResolvedItem,
     read_options: lore_storage::ReadOptions,
     remote_session: Option<Arc<lore_transport::StorageSession>>,
+    lender: crate::storage::lent::ItemLender,
 ) -> Result<(), StorageError> {
-    // SAFETY: `data_out` names caller memory that stays valid, and untouched by anyone else, for
-    // the duration of the call this future is wholly within. `len` bounds the read.
-    let mut dst = unsafe {
-        lore_storage::CallerBuffer::new(item.data_out.ptr.cast::<u8>(), item.data_out.len)
-    };
-
+    let mut dst = lender.lend(&item.data_out);
     match lore_storage::read_resolved_into_buffer(
         store.immutable.clone(),
         store.mutable.clone(),
@@ -266,16 +338,18 @@ async fn get_resolved_item_into(
     }
 }
 
-/// Streaming counterpart of [`get_resolved_item`]: one `GET_DATA` per leaf instead of a single
-/// reassembled buffer, mirroring `get`'s streaming worker. The resolved address is not known
-/// until the key resolves, so `GET_HEADER` follows the resolve rather than preceding it.
+/// Streaming counterpart of [`get_resolved_item`]: one event per leaf instead of a single
+/// reassembled buffer, mirroring `get`'s streaming worker. `emit` sends a leaf at the content offset
+/// given and returns the content it covers. The resolved address is not known until the key
+/// resolves, so `GET_HEADER` follows the resolve rather than preceding it.
 async fn get_resolved_item_streaming(
     store: Arc<StoreInternal>,
     item: &LoreStorageGetResolvedItem,
     read_options: lore_storage::options::ReadOptions,
     remote_session: Option<Arc<lore_transport::StorageSession>>,
+    emit: impl Fn(&LoreStorageGetResolvedItem, Address, (Fragment, Bytes), u64) -> u64,
 ) -> Result<(), StorageError> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, lore_storage::StorageError>>(256);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Fragment, Bytes), StorageError>>(256);
     let stream_future = read_resolved_stream(
         store.immutable.clone(),
         store.mutable.clone(),
@@ -301,13 +375,9 @@ async fn get_resolved_item_streaming(
 
     let mut offset: u64 = 0;
     let mut result: Result<(), StorageError> = Ok(());
-    while let Some(chunk) = rx.recv().await {
-        match chunk {
-            Ok(chunk) => {
-                let len = chunk.len() as u64;
-                emit_data(item, address, chunk, offset);
-                offset += len;
-            }
+    while let Some(leaf) = rx.recv().await {
+        match leaf {
+            Ok(leaf) => offset += emit(item, address, leaf, offset),
             Err(err) => {
                 result = Err(err);
                 break;
@@ -348,6 +418,29 @@ fn emit_data(item: &LoreStorageGetResolvedItem, address: Address, bytes: Bytes, 
     execution_context().dispatcher.send_with_bytes(event, bytes);
 }
 
+/// Emit `GET_FRAGMENT` with the payload attached as the callback-lifetime keepalive, as
+/// [`emit_data`] does. Returns the content the leaf covers.
+fn emit_fragment(
+    item: &LoreStorageGetResolvedItem,
+    address: Address,
+    (fragment, bytes): (Fragment, Bytes),
+    offset: u64,
+) -> u64 {
+    let data = LoreBytes {
+        ptr: bytes.as_ptr().cast(),
+        len: bytes.len(),
+    };
+    let event = LoreEvent::StorageGetFragment(LoreStorageGetFragmentEventData {
+        id: item.id,
+        address,
+        offset,
+        fragment,
+        bytes: data,
+    });
+    execution_context().dispatcher.send_with_bytes(event, bytes);
+    fragment.size_content
+}
+
 /// Emit the item's terminal event and return the outcome that was sent.
 fn emit_item_complete(
     item: &LoreStorageGetResolvedItem,
@@ -357,7 +450,7 @@ fn emit_item_complete(
     LoreEvent::StorageGetItemComplete(LoreStorageGetItemCompleteEventData {
         id: item.id,
         address,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

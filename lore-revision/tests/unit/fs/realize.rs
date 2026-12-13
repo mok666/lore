@@ -1,32 +1,56 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+#[cfg(target_os = "linux")]
+use lore_base::types::FragmentFlags;
 use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
+use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
 use lore_revision::fs::realize::*;
+use lore_revision::lore::RepositoryId;
+use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
+#[cfg(target_family = "unix")]
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::sync::SyncError;
+use lore_revision::revision::sync::SyncOptions;
+use lore_revision::revision::sync::SyncRealizeStats;
+use lore_revision::revision::sync::SyncVerifyArgs;
 use lore_revision::state;
+use lore_revision::state::Mark;
 use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
+use lore_revision::state::step_counting;
 use lore_revision::util;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::hash;
 use zerocopy::FromZeros;
 
-use crate::repository::test_helpers::RepositoryContextCreationArgsExt;
-use crate::repository::test_helpers::default_repository_creation_args;
+use crate::fs::filesystem_provider::TestFilesystemProvider;
+use crate::fs::filesystem_provider::test_repository_over;
+use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::in_memory;
+use crate::helper::in_memory::directory;
+use crate::helper::in_memory::file;
+use crate::repository::test_helpers::file_node;
+#[cfg(target_os = "linux")]
+use crate::repository::test_helpers::store_fragment;
+use crate::repository::test_helpers::stored_as_list;
+use crate::repository::test_helpers::working_tree_repository;
+use crate::repository::test_helpers::working_tree_repository_filtered;
+use crate::repository::test_helpers::working_tree_repository_over;
 
 async fn with_execution<F: Future>(body: F) -> F::Output {
     let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
@@ -38,43 +62,10 @@ async fn with_execution<F: Future>(body: F) -> F::Output {
         .await
 }
 
-async fn working_tree_repository(path: &Path) -> Arc<RepositoryContext> {
-    let immutable_store = lore_storage::local::immutable_store::create(
-        None::<&str>,
-        lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
-        false,
-        lore_storage::ImmutableStoreSettings::default(),
-    )
-    .await
-    .expect("in-memory immutable store");
-    let mutable_store = lore_storage::local::mutable_store::create(
-        None::<&str>,
-        lore_storage::MutableStoreSettings::default(),
-        immutable_store.clone(),
-    )
-    .await
-    .expect("in-memory mutable store");
-
-    Arc::new(
-        RepositoryContext::new(
-            default_repository_creation_args(immutable_store, mutable_store).with_path(path),
-        )
-        .with_write_token(lore_revision::repository::RepositoryWriteToken::acquire(path).await),
-    )
-}
-
 fn pseudo_random_bytes(length: usize, salt: usize) -> Vec<u8> {
     (0..length)
         .map(|index| (index.wrapping_add(salt).wrapping_mul(2_654_435_761) >> 11) as u8)
         .collect()
-}
-
-fn file_node(content: &[u8]) -> Node {
-    let mut node = Node::new_zeroed();
-    node.flags = NodeFlags::File.bits();
-    node.address = lore_base::types::Address::zero_context_hash(hash::hash_slice(content));
-    node.size = content.len() as u64;
-    node
 }
 
 /// One side of a change: the state holding a node at a path, and what it addresses.
@@ -85,7 +76,8 @@ struct Staged {
     mode: u16,
 }
 
-/// A state holding `node` at `path`, under a revision of its own.
+/// A state holding `node` at `path`, below the directories `path` names, under a revision of its
+/// own.
 async fn state_holding(
     repository: &Arc<RepositoryContext>,
     path: &RelativePath,
@@ -94,6 +86,25 @@ async fn state_holding(
 ) -> Staged {
     let state = State::new();
     state.set_revision(lore_base::types::Hash::from([revision; 32]));
+    let mut directory = RelativePathBuf::new();
+    for name in path
+        .parent()
+        .into_iter()
+        .flat_map(|parent| parent.split('/'))
+    {
+        directory.push(name);
+        lore_revision::stage::stage_single_node(
+            repository.clone(),
+            state.clone(),
+            directory.clone().freeze(),
+            Node::new_zeroed(),
+            Arc::default(),
+            None,
+            FilterMode::Full,
+        )
+        .await
+        .expect("stage the directory");
+    }
     let link = lore_revision::stage::stage_single_node(
         repository.clone(),
         state.clone(),
@@ -120,7 +131,8 @@ async fn write_working_file(
 ) {
     lore_io::IoDriver::global()
         .write_file_bytes(
-            path.to_absolute_path(repository.require_path().expect("working tree")),
+            path.to_absolute_path(repository.require_path().expect("working tree"))
+                .expect("a path below the root"),
             bytes::Bytes::copy_from_slice(content),
             false,
         )
@@ -148,7 +160,7 @@ fn side(
 }
 
 /// Verify one merge change, whose from side is the base revision, against the
-/// working tree at `state_current`.
+/// working tree at `state_current`, answering the change where it is to be realized.
 async fn verify(
     repository: &Arc<RepositoryContext>,
     path: &RelativePath,
@@ -156,7 +168,7 @@ async fn verify(
     source: &Staged,
     current: &Staged,
 ) -> Result<Option<NodeChange>, SyncError> {
-    Box::pin(verify_action(
+    let (verdict, change) = Box::pin(verify_action(
         repository,
         path,
         base,
@@ -164,10 +176,11 @@ async fn verify(
         current,
         FileAction::Keep,
     ))
-    .await
+    .await?;
+    Ok((verdict == Verdict::Realize).then_some(change))
 }
 
-/// [`verify`] for a change of a given action.
+/// [`verify`] for a change of a given action, answering the verdict with the change.
 async fn verify_action(
     repository: &Arc<RepositoryContext>,
     path: &RelativePath,
@@ -175,7 +188,7 @@ async fn verify_action(
     source: &Staged,
     current: &Staged,
     action: FileAction,
-) -> Result<Option<NodeChange>, SyncError> {
+) -> Result<(Verdict, NodeChange), SyncError> {
     let operation = repository
         .file_system()
         .begin_operation()
@@ -188,19 +201,42 @@ async fn verify_action(
         to: side(repository, source, path.clone()),
     };
 
-    let realize = Box::pin(verify_filesystem(
+    let verdict = Box::pin(verify_filesystem(
         &mut change,
         repository.clone(),
         operation,
         NodeMapping::root(repository.clone(), current.state.clone()),
         false,
         false,
+        false,
         Arc::default(),
         FilterMode::Full,
+        &IncomingChanges::new(Arc::default()),
     ))
     .await?;
 
-    Ok(realize.then_some(change))
+    Ok((verdict, change))
+}
+
+/// The changes a sync still has to realize of the one change of the file at `path` from `base` to
+/// `source`, verified as a sync verifies its change set over a working tree on `current`.
+#[cfg(target_family = "unix")]
+async fn verify_as_a_sync(
+    repository: &Arc<RepositoryContext>,
+    path: &RelativePath,
+    base: &Staged,
+    source: &Staged,
+    current: &Staged,
+) -> Result<Arc<Vec<NodeChange>>, SyncError> {
+    let change = NodeChange {
+        action: FileAction::Keep,
+        flags: change::Flags::None,
+        from: side(repository, base, path.clone()),
+        to: side(repository, source, path.clone()),
+    };
+    Box::pin(verify_set(repository, &current.state, vec![change]))
+        .await
+        .map(|verified| verified.changes)
 }
 
 /// Record that the working file holds the current revision's content, which is what a
@@ -215,38 +251,146 @@ async fn record_time(repository: &Arc<RepositoryContext>, path: &RelativePath) {
     state::file_modified_time_store(repository.clone(), path, info.mtime()).await;
 }
 
-/// A file the branch never touched, holding what the current revision says it should.
-/// The merge has to be free to overwrite it.
-/// A scratch write reaches the filesystem directly, so a path in the tracked tree has to
-/// be refused: the provider may be virtualizing what is under the root, and a direct
-/// write would go behind it.
-///
-/// The node is empty so that it is written without reading the store, which leaves the
-/// refusal as the only thing that can fail the call.
+/// Adds what `make` makes of `name` below `parent`, clean.
+async fn add_clean(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent: NodeID,
+    (make, name): (fn(&str) -> Node, &str),
+) -> NodeID {
+    state
+        .node_add(repository.clone(), parent, make(name), name)
+        .await
+        .expect("the node adds")
+}
+
+/// A directory named `name` that a commit gave an address.
+fn committed_directory(name: &str) -> Node {
+    Node {
+        address: file(name).address,
+        ..directory(name)
+    }
+}
+
+/// A state holding `dir/keep.txt`, `dir/a.txt` and `other/`, clean, and `dir`'s id, `dir` as
+/// `make` makes it.
+async fn dir_and_other_as(
+    repository: &Arc<RepositoryContext>,
+    make: fn(&str) -> Node,
+) -> (Arc<State>, NodeID) {
+    let state = State::new();
+    let dir = add_clean(repository, &state, ROOT_NODE, (make, "dir")).await;
+    add_clean(repository, &state, dir, (file, "keep.txt")).await;
+    add_clean(repository, &state, dir, (file, "a.txt")).await;
+    add_clean(repository, &state, ROOT_NODE, (directory, "other")).await;
+    (state, dir)
+}
+
+/// [`dir_and_other_as`] with `dir` committed.
+async fn dir_and_other(repository: &Arc<RepositoryContext>) -> (Arc<State>, NodeID) {
+    dir_and_other_as(repository, committed_directory).await
+}
+
+/// The realized move of `dir/a.txt` to `other/a.txt` in `state`.
+async fn realize_move_of_a(repository: &Arc<RepositoryContext>, state: &Arc<State>) {
+    let relative = |path: &str| RelativePath::new_from_initial_path(path).expect("the path");
+    let from = state
+        .find_node_link(repository.clone(), "dir/a.txt")
+        .await
+        .expect("dir/a.txt")
+        .node;
+    relink_moved_node(
+        state,
+        repository,
+        &relative("dir/a.txt"),
+        from,
+        &relative("other/a.txt"),
+        false,
+    )
+    .await
+    .expect("the realized move");
+}
+
+/// A realized move of a file out of a directory stages the directory it left: its children
+/// changed, so the commit rehashes it, which it skips for a directory not staged.
 #[tokio::test]
-async fn a_scratch_path_inside_the_repository_is_refused() {
+async fn a_realized_move_out_of_a_directory_stages_the_one_it_left() {
     Box::pin(with_execution(async {
         let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
         let repository = working_tree_repository(dir.path()).await;
+        let (state, from) = dir_and_other(&repository).await;
 
-        let inside = dir.path().join("inside.bin");
-        assert!(
-            realize_scratch_file(repository.clone(), &inside, file_node(&[]), Arc::default())
-                .await
-                .is_err(),
-            "A path under the repository root has to go through an operation"
-        );
-        assert!(!inside.exists(), "The refused path must not be written");
+        realize_move_of_a(&repository, &state).await;
 
-        let outside = util::fs::generate_temppath("outside");
-        assert!(
-            !is_inside_repository(&repository, &outside),
-            "A generated scratch path is outside the tree the repository tracks"
-        );
+        let left = state.node(repository.clone(), from).await.expect("dir");
+        assert!(left.is_staged(), "flags {:#x}", left.flags);
     }))
     .await;
 }
 
+/// A realized move of a file out of a directory no commit gave an address, or out of one marked
+/// dirty for a change of its own, leaves it unstaged, as a staged move by another route does: the
+/// commit drops the one, and stages the other for its rehash once its change is left out.
+#[tokio::test]
+async fn a_realized_move_leaves_unstaged_a_directory_no_staged_move_stages() {
+    for own_change in [false, true] {
+        Box::pin(with_execution(async move {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let make = if own_change {
+                committed_directory
+            } else {
+                directory
+            };
+            let (state, from) = dir_and_other_as(&repository, make).await;
+            if own_change {
+                let moved = Mark::dirty(
+                    NodeFlags::DirtyMove,
+                    state::Ext::Set(lore_revision::node::NodeExtFlags::NoFlags),
+                    true,
+                );
+                state
+                    .node_mark(&repository, from, moved)
+                    .await
+                    .expect("dir marked dirty as moved");
+            }
+
+            realize_move_of_a(&repository, &state).await;
+
+            let left = state.node(repository.clone(), from).await.expect("dir");
+            assert!(
+                !left.is_staged(),
+                "own change {own_change}: flags {:#x}",
+                left.flags
+            );
+        }))
+        .await;
+    }
+}
+
+/// A realized move of a file out of a directory staged as moved keeps that directory's move: the
+/// mark of the directory it left sets the base bit alone, where it is not set.
+#[tokio::test]
+async fn a_realized_move_out_of_a_moved_directory_keeps_its_move() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let (state, from) = dir_and_other(&repository).await;
+        state
+            .node_mark(&repository, from, Mark::staged(NodeFlags::StagedMove, true))
+            .await
+            .expect("dir staged as moved");
+
+        realize_move_of_a(&repository, &state).await;
+
+        let left = state.node(repository.clone(), from).await.expect("dir");
+        assert!(left.is_staged_move(), "flags {:#x}", left.flags);
+    }))
+    .await;
+}
+
+/// A file the branch never touched, holding what the current revision says it should.
+/// The merge has to be free to overwrite it.
 #[tokio::test]
 async fn a_clean_file_is_overwritten() {
     Box::pin(with_execution(async {
@@ -379,7 +523,9 @@ async fn a_target_side_change_the_tree_already_holds_is_dropped() {
 /// The executable bit the working tree holds at `path`.
 #[cfg(target_family = "unix")]
 async fn working_executable(repository: &Arc<RepositoryContext>, path: &RelativePath) -> bool {
-    let absolute = path.to_absolute_path(repository.require_path().expect("working tree"));
+    let absolute = path
+        .to_absolute_path(repository.require_path().expect("working tree"))
+        .expect("a path below the root");
     let metadata = lore_io::IoDriver::global()
         .metadata(absolute)
         .await
@@ -391,12 +537,10 @@ async fn working_executable(repository: &Arc<RepositoryContext>, path: &Relative
 /// user running `chmod +x` leaves: a bit no revision gave the file.
 #[cfg(target_family = "unix")]
 async fn make_working_executable(repository: &Arc<RepositoryContext>, path: &RelativePath) {
-    let absolute = path.to_absolute_path(repository.require_path().expect("working tree"));
-    let metadata = lore_io::IoDriver::global()
-        .metadata(&absolute)
-        .await
-        .expect("working file metadata");
-    util::fs::metadata_set_executable(&absolute, &metadata, true).await;
+    let absolute = path
+        .to_absolute_path(repository.require_path().expect("working tree"))
+        .expect("a path below the root");
+    util::fs::metadata_set_executable(&absolute, None, true).await;
 }
 
 /// A node addressing `content` and carrying the executable bit.
@@ -407,9 +551,9 @@ fn executable_node(content: &[u8]) -> Node {
     node
 }
 
-/// A change that moves the executable bit alone is carried by the verify that drops it:
-/// the content is in place, so writing the file would replace it with the bytes it
-/// already holds.
+/// A change that moves the executable bit alone has the bit carried by the verify that drops it,
+/// once the change set has passed: the content is in place, so writing the file would replace it
+/// with the bytes it already holds. The verify of the one change answers the bit as still to carry.
 #[cfg(target_family = "unix")]
 #[tokio::test]
 async fn a_mode_change_over_the_current_content_is_carried() {
@@ -424,11 +568,29 @@ async fn a_mode_change_over_the_current_content_is_carried() {
         let source = state_holding(&repository, &path, executable_node(&content), 2).await;
         let current = state_holding(&repository, &path, file_node(&content), 3).await;
 
+        let (verdict, _) = Box::pin(verify_action(
+            &repository,
+            &path,
+            &base,
+            &source,
+            &current,
+            FileAction::Keep,
+        ))
+        .await
+        .expect("a mode change over matching content is not a failure");
+        assert_eq!(verdict, Verdict::CarryMode);
+        assert!(!working_executable(&repository, &path).await);
         assert!(
-            Box::pin(verify(&repository, &path, &base, &source, &current))
-                .await
-                .expect("a mode change over matching content is not a failure")
-                .is_none()
+            Box::pin(verify_as_a_sync(
+                &repository,
+                &path,
+                &base,
+                &source,
+                &current
+            ))
+            .await
+            .expect("a mode change over matching content is not a failure")
+            .is_empty()
         );
         assert!(working_executable(&repository, &path).await);
     }))
@@ -452,11 +614,29 @@ async fn a_mode_change_over_the_incoming_content_is_carried() {
         let source = state_holding(&repository, &path, executable_node(&source_content), 2).await;
         let current = state_holding(&repository, &path, file_node(&base_content), 3).await;
 
+        let (verdict, _) = Box::pin(verify_action(
+            &repository,
+            &path,
+            &base,
+            &source,
+            &current,
+            FileAction::Keep,
+        ))
+        .await
+        .expect("a mode change over the incoming content is not a failure");
+        assert_eq!(verdict, Verdict::CarryMode);
+        assert!(!working_executable(&repository, &path).await);
         assert!(
-            Box::pin(verify(&repository, &path, &base, &source, &current))
-                .await
-                .expect("a mode change over the incoming content is not a failure")
-                .is_none()
+            Box::pin(verify_as_a_sync(
+                &repository,
+                &path,
+                &base,
+                &source,
+                &current
+            ))
+            .await
+            .expect("a mode change over the incoming content is not a failure")
+            .is_empty()
         );
         assert!(working_executable(&repository, &path).await);
     }))
@@ -564,44 +744,9 @@ async fn a_local_mode_is_not_reverted_over_the_incoming_content() {
     .await;
 }
 
-/// Store `content` under a fragment list cut at boundaries this build never cuts at,
-/// as a client of another version left it, and return the node addressing it.
-async fn stored_under_a_list(repository: &Arc<RepositoryContext>, content: &[u8]) -> Node {
-    use zerocopy::IntoBytes;
-
-    let mut list = Vec::new();
-    let mut offset = 0;
-    while offset < content.len() {
-        let end = (offset + 17 * 1024).min(content.len());
-        list.push(lore_base::types::FragmentReference {
-            hash: hash::hash_slice(&content[offset..end]),
-            offset_content: offset as u64,
-        });
-        offset = end;
-    }
-
-    let payload = bytes::Bytes::copy_from_slice(list.as_slice().as_bytes());
-    let address = lore_base::types::Address::zero_context_hash(hash::hash_slice(&payload));
-    lore_revision::immutable::store_raw_store_retry(
-        repository.immutable_store(),
-        repository.id,
-        address,
-        lore_base::types::Fragment {
-            flags: lore_base::types::FragmentFlags::PayloadFragmented.bits(),
-            size_payload: payload.len() as u32,
-            size_content: content.len() as u64,
-        },
-        Some(payload),
-    )
-    .await
-    .expect("store the fragment list");
-
-    let mut node = Node::new_zeroed();
-    node.flags = NodeFlags::File.bits();
-    node.address = address;
-    node.size = content.len() as u64;
-    node
-}
+/// A leaf length this build never cuts a fragment list at, as a client of another version left
+/// one.
+const FOREIGN_LEAF_LEN: usize = 17 * 1024;
 
 /// The reported shape: the current revision addresses the file as a fragment list some
 /// other version of the client cut, and the file is untouched. The list is what answers
@@ -616,7 +761,7 @@ async fn a_clean_file_addressed_as_a_list_is_overwritten() {
         let source_content = pseudo_random_bytes(150 * 1024, 1);
         write_working_file(&repository, &path, &content).await;
 
-        let listed = stored_under_a_list(&repository, &content).await;
+        let listed = stored_as_list(&repository, &content, FOREIGN_LEAF_LEN).await;
         assert_ne!(
             listed.address.hash,
             hash::hash_slice(&content),
@@ -707,7 +852,7 @@ async fn a_move_of_unchanged_content_is_realized() {
         let source = state_holding(&repository, &path, node, 2).await;
         let current = state_holding(&repository, &path, node, 3).await;
 
-        assert!(
+        assert_eq!(
             Box::pin(verify_action(
                 &repository,
                 &path,
@@ -718,9 +863,1951 @@ async fn a_move_of_unchanged_content_is_realized() {
             ))
             .await
             .expect("a clean file is not a failure")
-            .is_some(),
+            .0,
+            Verdict::Realize,
             "A move must reach realize even where the content is already in place"
         );
+    }))
+    .await;
+}
+
+/// How a verified change relocates a file: its action and the paths it carries the file from and
+/// to, and what the verify is asked to do with local work.
+struct Relocation {
+    action: FileAction,
+    from: &'static str,
+    to: &'static str,
+    /// Keep local work rather than refuse it.
+    forward_changes: bool,
+    /// The caller realizes every change, whatever the verify answers, as a merge does.
+    realizes_every_change: bool,
+    /// The change starts at a base revision, as a three-way merge's does, and the current
+    /// revision holds the file at the destination alone, as the current branch's own move leaves
+    /// it.
+    current_at_destination: bool,
+}
+
+/// A move of `from.bin` to `to.bin`.
+const MOVE: Relocation = Relocation {
+    action: FileAction::Move,
+    from: "from.bin",
+    to: "to.bin",
+    forward_changes: false,
+    realizes_every_change: false,
+    current_at_destination: false,
+};
+
+/// What the verify answers for `relocation`, starting at the current revision, which holds
+/// `realized` at the source, and bringing in `incoming`, where the working tree holds `working`
+/// at the source, or nothing there for `None`. A relocation from a base revision starts there
+/// instead, with the current revision and the working tree holding `incoming` at the destination.
+async fn verify_relocation(
+    relocation: Relocation,
+    working: Option<&[u8]>,
+    realized: &[u8],
+    incoming: &[u8],
+) -> Result<Verdict, SyncError> {
+    let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+    let repository = working_tree_repository(dir.path()).await;
+    let (from, to) = (relative(relocation.from), relative(relocation.to));
+    if let Some(working) = working {
+        if let Some(parent) = from.parent() {
+            std::fs::create_dir_all(dir.path().join(parent)).expect("the source's directory");
+        }
+        write_working_file(&repository, &from, working).await;
+    }
+    let start = state_holding(&repository, &from, file_node(realized), 1).await;
+    let target = state_holding(&repository, &to, file_node(incoming), 2).await;
+    let current = if relocation.current_at_destination {
+        write_working_file(&repository, &to, incoming).await;
+        &state_holding(&repository, &to, file_node(incoming), 3).await
+    } else {
+        &start
+    };
+    let operation = repository
+        .file_system()
+        .begin_operation()
+        .await
+        .expect("filesystem operation");
+    let mut change = NodeChange {
+        action: relocation.action,
+        flags: change::Flags::None,
+        from: side(&repository, &start, from),
+        to: side(&repository, &target, to),
+    };
+    Box::pin(verify_filesystem(
+        &mut change,
+        repository.clone(),
+        operation,
+        NodeMapping::root(repository.clone(), current.state.clone()),
+        relocation.forward_changes,
+        relocation.realizes_every_change,
+        false,
+        Arc::default(),
+        FilterMode::Full,
+        &IncomingChanges::new(Arc::default()),
+    ))
+    .await
+}
+
+/// An edit at the path a move carries a file from is local work, whether or not the move
+/// changes the content, and the move is refused.
+#[tokio::test]
+async fn a_move_of_a_locally_edited_file_is_refused() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let edited = pseudo_random_bytes(20 * 1024, 1);
+        for incoming in [realized.clone(), pseudo_random_bytes(20 * 1024, 2)] {
+            let verified = verify_relocation(MOVE, Some(&edited), &realized, &incoming).await;
+            assert!(
+                is_local_modifications(&verified),
+                "an edit the move carries away must refuse it, got {verified:?}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A source holding what it was realized from, the content the move brings in, or nothing at
+/// all holds no local work, and the move is realized.
+#[tokio::test]
+async fn a_move_of_a_file_holding_no_local_work_is_realized() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let incoming = pseudo_random_bytes(20 * 1024, 1);
+        for working in [Some(&realized[..]), Some(&incoming[..]), None] {
+            assert_eq!(
+                verify_relocation(MOVE, working, &realized, &incoming)
+                    .await
+                    .expect("a source holding no local work is not a failure"),
+                Verdict::Realize,
+                "the move must reach realize"
+            );
+        }
+    }))
+    .await;
+}
+
+/// Keeping local changes keeps an edit a move would carry away, and leaves the move unrealized.
+#[tokio::test]
+async fn a_move_of_a_locally_edited_file_is_dropped_when_keeping_local_changes() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let edited = pseudo_random_bytes(20 * 1024, 1);
+        let incoming = pseudo_random_bytes(20 * 1024, 2);
+        let keeping = Relocation {
+            forward_changes: true,
+            ..MOVE
+        };
+        assert_eq!(
+            verify_relocation(keeping, Some(&edited), &realized, &incoming)
+                .await
+                .expect("an edit kept is not a failure"),
+            Verdict::Drop,
+            "the move must not reach realize"
+        );
+    }))
+    .await;
+}
+
+/// A caller that realizes every change it verifies cannot keep an edit a move would carry away,
+/// so the move is refused even where keeping local changes is asked for.
+#[tokio::test]
+async fn a_move_of_a_locally_edited_file_is_refused_where_every_change_is_realized() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let edited = pseudo_random_bytes(20 * 1024, 1);
+        let incoming = pseudo_random_bytes(20 * 1024, 2);
+        let realizing = Relocation {
+            forward_changes: true,
+            realizes_every_change: true,
+            ..MOVE
+        };
+        let verified = verify_relocation(realizing, Some(&edited), &realized, &incoming).await;
+        assert!(
+            is_local_modifications(&verified),
+            "an edit the move carries away must refuse it, got {verified:?}"
+        );
+    }))
+    .await;
+}
+
+/// A file below a directory a move renamed is carried from the path it stood at, so an edit
+/// there is local work the change is refused for.
+#[tokio::test]
+async fn a_change_below_a_renamed_directory_to_a_locally_edited_file_is_refused() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let edited = pseudo_random_bytes(20 * 1024, 1);
+        let incoming = pseudo_random_bytes(20 * 1024, 2);
+        let below_renamed = Relocation {
+            action: FileAction::Keep,
+            from: "dir/a.bin",
+            to: "newdir/a.bin",
+            ..MOVE
+        };
+        let verified = verify_relocation(below_renamed, Some(&edited), &realized, &incoming).await;
+        assert!(
+            is_local_modifications(&verified),
+            "an edit below the renamed directory must refuse the change, got {verified:?}"
+        );
+    }))
+    .await;
+}
+
+/// A file at the source of the current branch's own move, which a three-way merge verifies, is
+/// none the current revision holds there, so the move carries nothing away from it and is
+/// realized.
+#[tokio::test]
+async fn an_untracked_file_at_the_source_of_the_current_branch_s_move_holds_no_local_work() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let untracked = pseudo_random_bytes(20 * 1024, 1);
+        let incoming = pseudo_random_bytes(20 * 1024, 2);
+        let own_move = Relocation {
+            current_at_destination: true,
+            ..MOVE
+        };
+        let verified = verify_relocation(own_move, Some(&untracked), &realized, &incoming).await;
+        assert!(
+            matches!(verified, Ok(Verdict::Realize)),
+            "an untracked file at the source must not refuse the move, got {verified:?}"
+        );
+    }))
+    .await;
+}
+
+/// The directory the directory tests delete, and the file below it they track.
+const PLUGIN: &str = "Plugin";
+const SOURCE: &str = "Plugin/Source";
+const TRACKED: &str = "Plugin/Source/Plugin.Build.cs";
+/// The name [`TRACKED`] ends in.
+const TRACKED_NAME: &str = "Plugin.Build.cs";
+const VARIANT: &str = "Plugin/Source/Plugin.build.cs";
+
+fn relative(path: &str) -> RelativePath {
+    RelativePath::new_from_initial_path(path).unwrap()
+}
+
+fn is_local_modifications<T>(result: &Result<T, SyncError>) -> bool {
+    matches!(result, Err(SyncError::LocalModifications(_)))
+}
+
+/// A state holding `files`, below [`SOURCE`], with its directories staged before them, unfiltered as
+/// a revision is.
+async fn plugin_tree(repository: &Arc<RepositoryContext>, files: &[(&str, &[u8])]) -> Arc<State> {
+    let state = State::new();
+    state.set_revision(lore_base::types::Hash::from([1; 32]));
+    let directories = [(PLUGIN, Node::new_zeroed()), (SOURCE, Node::new_zeroed())];
+    let files = files
+        .iter()
+        .map(|(path, content)| (*path, file_node(content)));
+    for (path, node) in directories.into_iter().chain(files) {
+        lore_revision::stage::stage_single_node(
+            repository.clone(),
+            state.clone(),
+            relative(path),
+            node,
+            Arc::default(),
+            None,
+            FilterMode::empty(),
+        )
+        .await
+        .expect("stage the node");
+    }
+    state
+}
+
+/// Writes `files` into the working tree, creating their directories.
+async fn write_working_files(repository: &Arc<RepositoryContext>, files: &[(&str, &[u8])]) {
+    for (path, content) in files {
+        let path = relative(path);
+        let absolute = path
+            .to_absolute_path(repository.require_path().unwrap())
+            .expect("a path below the root");
+        lore_io::IoDriver::global()
+            .create_dir_all(absolute.parent().unwrap())
+            .await
+            .unwrap();
+        write_working_file(repository, &path, content).await;
+    }
+}
+
+async fn working_file(repository: &Arc<RepositoryContext>, path: &str) -> Vec<u8> {
+    lore_io::IoDriver::global()
+        .read_file_bytes(
+            relative(path)
+                .to_absolute_path(repository.require_path().unwrap())
+                .expect("a path below the root"),
+        )
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+async fn working_path_exists(repository: &Arc<RepositoryContext>, path: &str) -> bool {
+    lore_io::IoDriver::global()
+        .metadata(
+            relative(path)
+                .to_absolute_path(repository.require_path().unwrap())
+                .expect("a path below the root"),
+        )
+        .await
+        .is_ok()
+}
+
+/// The delete of `node`, which `state` holds at `path`.
+async fn delete_of(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &str,
+    node: NodeID,
+) -> NodeChange {
+    let path = relative(path);
+    let node_flags = state.node(repository.clone(), node).await.unwrap().flags;
+    let from = NodeChangeState {
+        mapping: NodeMapping {
+            repository: repository.clone(),
+            state: state.clone(),
+            path: path.clone(),
+            node,
+        },
+        observed: None,
+        flags: NodeFlags::from_bits_retain(node_flags),
+        address: Default::default(),
+        mode: 0,
+    };
+    NodeChange {
+        action: FileAction::Delete,
+        flags: change::Flags::None,
+        to: from.invalid(path),
+        from,
+    }
+}
+
+/// The delete of the node `state` holds at `path`.
+async fn delete_change(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &str,
+) -> NodeChange {
+    let node = state
+        .find_node_link(repository.clone(), path)
+        .await
+        .unwrap()
+        .node;
+    delete_of(repository, state, path, node).await
+}
+
+/// Verifies `change` against the working tree standing on `state` as a sync does, `incoming`
+/// holding the rest of the change set.
+async fn verify_change(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    change: NodeChange,
+    incoming: &[NodeChange],
+) -> Result<Option<NodeChange>, SyncError> {
+    Box::pin(verify_change_on(repository, state, change, incoming)).await
+}
+
+/// [`verify_change`] with the working tree standing on `current` rather than on the state the
+/// change starts from.
+async fn verify_change_on(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    mut change: NodeChange,
+    incoming: &[NodeChange],
+) -> Result<Option<NodeChange>, SyncError> {
+    let operation = repository.file_system().begin_operation().await.unwrap();
+    let verdict = Box::pin(verify_filesystem(
+        &mut change,
+        repository.clone(),
+        operation,
+        NodeMapping::root(repository.clone(), current.clone()),
+        false,
+        false,
+        false,
+        Arc::default(),
+        FilterMode::View,
+        &IncomingChanges::new(Arc::new(incoming.to_vec())),
+    ))
+    .await?;
+    Ok((verdict == Verdict::Realize).then_some(change))
+}
+
+async fn verify_delete(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &str,
+    incoming: &[NodeChange],
+) -> Result<Option<NodeChange>, SyncError> {
+    let change = delete_change(repository, state, path).await;
+    Box::pin(verify_change(repository, state, change, incoming)).await
+}
+
+/// Realizes `changes`, verified first where `verify` asks for it as a sync does and a forced one
+/// does not.
+async fn realize_verified(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    changes: Vec<NodeChange>,
+    verify: bool,
+) -> Result<(), SyncError> {
+    let mut realized = Vec::new();
+    for change in changes {
+        if !verify {
+            realized.push(change);
+        } else if let Some(change) = Box::pin(verify_change(repository, state, change, &[])).await?
+        {
+            realized.push(change);
+        }
+    }
+    let operation = repository.file_system().begin_operation().await.unwrap();
+    realize_changes(
+        repository.clone(),
+        operation,
+        Arc::new(realized),
+        &[],
+        None, /* No subtrees */
+        None,
+        false,
+        None,
+        Some(&EmptiedDirectories::Excluded),
+        false,
+        Arc::default(),
+    )
+    .await
+}
+
+/// Deletes [`PLUGIN`] with [`SOURCE`] and the `files` `state` holds below it.
+async fn delete_plugin(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    files: &[&str],
+    verify: bool,
+) -> Result<(), SyncError> {
+    let mut changes = Vec::new();
+    for path in [PLUGIN, SOURCE].iter().chain(files) {
+        changes.push(delete_change(repository, state, path).await);
+    }
+    Box::pin(realize_verified(repository, state, changes, verify)).await
+}
+
+/// A working tree spelling a tracked name in another case holds the tree's own file where the
+/// content agrees, which deleting its directory loses nothing of.
+#[tokio::test]
+async fn a_deleted_directory_holding_an_unmodified_case_variant_is_realized() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        write_working_files(&repository, &[(VARIANT, &content)]).await;
+
+        assert!(
+            Box::pin(verify_delete(&repository, &state, PLUGIN, &[]))
+                .await
+                .expect("a case variant holding the tree's content is no local change")
+                .is_some()
+        );
+    }))
+    .await;
+}
+
+/// A deleted directory the current revision does not hold is measured against nothing there: the
+/// file the delete's side tracks, unmodified, is no local work, and edited it is.
+#[tokio::test]
+async fn a_deleted_directory_the_current_revision_lacks_refuses_only_local_work() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let current = State::new();
+        write_working_files(&repository, &[(TRACKED, &content)]).await;
+
+        let delete = delete_change(&repository, &state, PLUGIN).await;
+        assert!(
+            Box::pin(verify_change_on(&repository, &current, delete, &[]))
+                .await
+                .expect("the tracked file unmodified is no local work")
+                .is_some()
+        );
+
+        write_working_files(&repository, &[(TRACKED, &pseudo_random_bytes(1174, 1))]).await;
+        let delete = delete_change(&repository, &state, PLUGIN).await;
+        assert!(is_local_modifications(
+            &Box::pin(verify_change_on(&repository, &current, delete, &[])).await
+        ));
+    }))
+    .await;
+}
+
+/// A directory spelled in another case is local work, which the delete of its directory refuses to
+/// lose, leaving the working tree as it was.
+#[tokio::test]
+async fn a_deleted_directory_holding_a_case_variant_directory_is_refused() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let variant = "Plugin/source/Plugin.Build.cs";
+        write_working_files(&repository, &[(variant, &content)]).await;
+
+        assert!(is_local_modifications(
+            &Box::pin(delete_plugin(&repository, &state, &[TRACKED], true)).await
+        ));
+        assert_eq!(working_file(&repository, variant).await, content);
+    }))
+    .await;
+}
+
+/// A case variant holding content neither revision holds is local work.
+#[tokio::test]
+async fn a_deleted_directory_holding_a_modified_case_variant_is_refused() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let state = plugin_tree(&repository, &[(TRACKED, &pseudo_random_bytes(1174, 0))]).await;
+        write_working_files(&repository, &[(VARIANT, &pseudo_random_bytes(1174, 1))]).await;
+
+        assert!(is_local_modifications(
+            &Box::pin(verify_delete(&repository, &state, PLUGIN, &[])).await
+        ));
+    }))
+    .await;
+}
+
+/// A file holding the content the incoming revision moves it out of the directory with matches
+/// the target, so the delete loses nothing of it.
+#[tokio::test]
+async fn a_deleted_directory_holding_the_content_the_target_moves_away_is_realized() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let incoming_content = pseudo_random_bytes(1174, 1);
+        let state = plugin_tree(&repository, &[(TRACKED, &pseudo_random_bytes(1174, 0))]).await;
+        write_working_files(&repository, &[(TRACKED, &incoming_content)]).await;
+
+        let destination = relative("Plugin.Build.cs");
+        let moved = state_holding(&repository, &destination, file_node(&incoming_content), 2).await;
+        let node = state
+            .find_node_link(repository.clone(), TRACKED)
+            .await
+            .unwrap()
+            .node;
+        let base = Staged {
+            state: state.clone(),
+            node,
+            address: file_node(&pseudo_random_bytes(1174, 0)).address,
+            mode: 0,
+        };
+        let incoming = [NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::Modify,
+            from: side(&repository, &base, relative(TRACKED)),
+            to: side(&repository, &moved, destination),
+        }];
+
+        assert!(
+            Box::pin(verify_delete(&repository, &state, PLUGIN, &incoming))
+                .await
+                .expect("a file holding the target's content is no local change")
+                .is_some()
+        );
+        assert!(
+            is_local_modifications(
+                &Box::pin(verify_delete(&repository, &state, PLUGIN, &[])).await
+            ),
+            "Without the move the file holds content neither revision holds"
+        );
+    }))
+    .await;
+}
+
+/// A file the view keeps out of the change set stays when its directory is deleted, though its
+/// name folds to that of a file the tree holds there, verified or forced.
+#[tokio::test]
+async fn a_deleted_directory_keeps_a_case_variant_of_a_file_the_view_excludes() {
+    Box::pin(with_execution(async {
+        for verify in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let mut filter = Filter::default();
+            filter.view.add_exclusion("/Plugin/Secret.cfg").unwrap();
+            let repository = working_tree_repository_filtered(dir.path(), filter).await;
+            let other = "Plugin/other.txt";
+            let state = plugin_tree(
+                &repository,
+                &[("Plugin/Secret.cfg", b"tracked secret"), (other, b"other")],
+            )
+            .await;
+            let mine = "Plugin/secret.cfg";
+            write_working_files(&repository, &[(other, b"other"), (mine, b"my own work")]).await;
+
+            Box::pin(delete_plugin(&repository, &state, &[other], verify))
+                .await
+                .expect("the delete realizes");
+            assert_eq!(
+                working_file(&repository, mine).await,
+                b"my own work",
+                "The user's file stays, verified: {verify}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A directory holding the source of a move is removed once the move has carried it out,
+/// verified or forced.
+#[tokio::test]
+async fn a_deleted_directory_a_move_empties_is_removed() {
+    Box::pin(with_execution(async {
+        for verify in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let content = pseudo_random_bytes(1174, 0);
+            let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+            write_working_files(&repository, &[(TRACKED, &content)]).await;
+
+            let destination = "Plugin.Build.cs";
+            let moved =
+                state_holding(&repository, &relative(destination), file_node(&content), 2).await;
+            let source = Staged {
+                state: state.clone(),
+                node: state
+                    .find_node_link(repository.clone(), TRACKED)
+                    .await
+                    .unwrap()
+                    .node,
+                address: moved.address,
+                mode: 0,
+            };
+            let changes = vec![
+                delete_change(&repository, &state, PLUGIN).await,
+                delete_change(&repository, &state, SOURCE).await,
+                NodeChange {
+                    action: FileAction::Move,
+                    flags: change::Flags::None,
+                    from: side(&repository, &source, relative(TRACKED)),
+                    to: side(&repository, &moved, relative(destination)),
+                },
+            ];
+
+            Box::pin(realize_verified(&repository, &state, changes, verify))
+                .await
+                .expect("the move realizes");
+            assert_eq!(working_file(&repository, destination).await, content);
+            assert!(
+                !working_path_exists(&repository, PLUGIN).await,
+                "The emptied directory goes, verified: {verify}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A second spelling beside the tracked file is judged against the node as the tracked one is.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_second_spelling_beside_the_tracked_file_is_judged_against_its_node() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        write_working_files(&repository, &[(TRACKED, &content), (VARIANT, &content)]).await;
+
+        Box::pin(delete_plugin(&repository, &state, &[TRACKED], true))
+            .await
+            .expect("a second spelling holding the tree's content is no local change");
+        assert!(!working_path_exists(&repository, PLUGIN).await);
+
+        write_working_files(
+            &repository,
+            &[
+                (TRACKED, &content),
+                (VARIANT, &pseudo_random_bytes(1174, 1)),
+            ],
+        )
+        .await;
+        assert!(
+            is_local_modifications(
+                &Box::pin(verify_delete(&repository, &state, PLUGIN, &[])).await
+            ),
+            "A second spelling holding other content is local work"
+        );
+    }))
+    .await;
+}
+
+/// A case-sensitive file system keeps a case variant the delete of the tracked spelling misses,
+/// which the directory delete then removes, verified or forced.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_directory_takes_an_unchanged_case_variant_with_it() {
+    Box::pin(with_execution(async {
+        for verify in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let content = pseudo_random_bytes(1174, 0);
+            let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+            write_working_files(&repository, &[(VARIANT, &content)]).await;
+
+            Box::pin(delete_plugin(&repository, &state, &[TRACKED], verify))
+                .await
+                .expect("the delete realizes");
+            assert!(
+                !working_path_exists(&repository, PLUGIN).await,
+                "The directory goes with the variant, verified: {verify}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// An untracked file keeps the deleted directory, the case variant beside it going.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_directory_keeps_an_untracked_file_beside_a_case_variant() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let untracked = "Plugin/Source/notes.txt";
+        write_working_files(&repository, &[(VARIANT, &content), (untracked, b"notes")]).await;
+
+        Box::pin(delete_plugin(&repository, &state, &[TRACKED], false))
+            .await
+            .expect("the delete realizes");
+        assert!(!working_path_exists(&repository, VARIANT).await);
+        assert!(working_path_exists(&repository, untracked).await);
+    }))
+    .await;
+}
+
+/// Among many files the deleted directory holds, only the case variant of a file deleted directly
+/// in it goes, not one folding to a file deleted in its parent.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_directory_removes_only_the_case_variants_among_its_files() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let readme = "Plugin/Readme.txt";
+        let state = plugin_tree(&repository, &[(TRACKED, &content), (readme, b"readme")]).await;
+        let unrelated: Vec<String> = (0..512)
+            .map(|index| format!("{SOURCE}/unrelated-{index}.txt"))
+            .collect();
+        let parent_variant = "Plugin/Source/readme.TXT";
+        let files: Vec<(&str, &[u8])> = unrelated
+            .iter()
+            .map(|path| (path.as_str(), b"mine".as_slice()))
+            .chain([(VARIANT, content.as_slice()), (parent_variant, b"mine")])
+            .collect();
+        write_working_files(&repository, &files).await;
+
+        Box::pin(delete_plugin(
+            &repository,
+            &state,
+            &[TRACKED, readme],
+            false,
+        ))
+        .await
+        .expect("the delete realizes");
+        assert!(!working_path_exists(&repository, VARIANT).await);
+        assert!(working_path_exists(&repository, parent_variant).await);
+        for path in &unrelated {
+            assert!(working_path_exists(&repository, path).await, "{path} stays");
+        }
+    }))
+    .await;
+}
+
+/// A directory named as a variant of a deleted file, and a file named as a variant of a deleted
+/// directory, are no files the revision deletes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_directory_keeps_entries_of_another_type_under_a_case_variant_name() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let readme = "Plugin/Source/Readme.txt";
+        let state = plugin_tree(&repository, &[(TRACKED, &content), (readme, b"readme")]).await;
+        let directory = "Plugin/Source/readme.TXT";
+        let file = "Plugin/source";
+        write_working_files(&repository, &[(VARIANT, &content), (file, b"mine")]).await;
+        lore_io::IoDriver::global()
+            .create_dir_all(
+                relative(directory)
+                    .to_absolute_path(dir.path())
+                    .expect("a path below the root"),
+            )
+            .await
+            .unwrap();
+
+        Box::pin(delete_plugin(
+            &repository,
+            &state,
+            &[TRACKED, readme],
+            false,
+        ))
+        .await
+        .expect("the delete realizes");
+        assert!(!working_path_exists(&repository, VARIANT).await);
+        assert!(working_path_exists(&repository, directory).await);
+        assert_eq!(working_file(&repository, file).await, b"mine");
+    }))
+    .await;
+}
+
+/// The delete of the link mounted at `mount`.
+fn deleted_link(repository: &Arc<RepositoryContext>, mount: &str) -> NodeChange {
+    let mount = relative(mount);
+    let from = NodeChangeState {
+        mapping: NodeMapping {
+            repository: repository.clone(),
+            state: State::new(),
+            path: mount.clone(),
+            node: NodeID::new_zeroed(),
+        },
+        observed: None,
+        flags: NodeFlags::Link,
+        address: Default::default(),
+        mode: 0,
+    };
+    NodeChange {
+        action: FileAction::Delete,
+        flags: change::Flags::None,
+        to: from.invalid(mount),
+        from,
+    }
+}
+
+/// The delete of a link takes the mount it names, not a directory spelled as a case variant of it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_link_keeps_a_directory_under_a_case_variant_of_its_mount() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let work = "libs/shared/mywork.txt";
+        write_working_files(&repository, &[(work, b"untracked work")]).await;
+
+        Box::pin(realize_verified(
+            &repository,
+            &State::new(),
+            vec![deleted_link(&repository, "libs/Shared")],
+            false,
+        ))
+        .await
+        .expect("the delete realizes");
+        assert_eq!(working_file(&repository, work).await, b"untracked work");
+    }))
+    .await;
+}
+
+/// A tree holding, at `mount`, a link mounting the root of a repository of its own, which holds
+/// `files` by their paths below it, with the delete of that link.
+async fn linked_plugin_tree(
+    repository: &Arc<RepositoryContext>,
+    mount: &str,
+    files: &[(&str, &[u8])],
+) -> (Arc<State>, NodeChange) {
+    let linked_id: RepositoryId = lore_base::types::Context::from(uuid::Uuid::now_v7()).into();
+    let linked = repository.to_link_context(linked_id).await;
+    let linked_state = State::new();
+    let mut directories: std::collections::HashMap<&str, NodeID> = Default::default();
+    for (path, content) in files {
+        let mut parent = ROOT_NODE;
+        let mut start = 0;
+        for (end, _) in path.match_indices('/') {
+            let component = &path[start..end];
+            parent = if let Some(&node) = directories.get(&path[..end]) {
+                node
+            } else {
+                let node = in_memory::add(
+                    &linked_state,
+                    linked.clone(),
+                    parent,
+                    directory(component),
+                    component,
+                )
+                .await;
+                directories.insert(&path[..end], node);
+                node
+            };
+            start = end + 1;
+        }
+        let name = &path[start..];
+        let mut linked_file = file_node(content);
+        linked_file.name_hash = hash::hash_string(name);
+        in_memory::add(&linked_state, linked.clone(), parent, linked_file, name).await;
+    }
+    let revision = in_memory::commit(
+        &linked,
+        &linked_state,
+        lore_base::types::Hash::default(),
+        in_memory::branch_id(),
+    )
+    .await;
+
+    let state = State::new();
+    state.set_revision(lore_base::types::Hash::from([1; 32]));
+    let (parent, name) = mount.rsplit_once('/').unwrap();
+    let parent = in_memory::add(
+        &state,
+        repository.clone(),
+        ROOT_NODE,
+        directory(parent),
+        parent,
+    )
+    .await;
+    let mut link = Node::new_zeroed();
+    link.flags = NodeFlags::Link.bits();
+    link.mode = 0o755;
+    link.name_hash = hash::hash_string(name);
+    link.child = ROOT_NODE;
+    link.address = lore_base::types::Address {
+        hash: revision,
+        context: linked_id.into(),
+    };
+    in_memory::add(&state, repository.clone(), parent, link, name).await;
+    let delete = delete_change(repository, &state, mount).await;
+    (state, delete)
+}
+
+/// The add of a file holding `incoming` at [`TRACKED`], starting at `current` with no node of its
+/// own, as an add below a link that a folder replaces does.
+async fn add_over_tracked(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    incoming: &[u8],
+) -> NodeChange {
+    let target = plugin_tree(repository, &[(TRACKED, incoming)]).await;
+    let added = Staged {
+        state: current.clone(),
+        node: INVALID_NODE,
+        address: lore_base::types::Address::default(),
+        mode: 0,
+    };
+    let incoming_node = file_node(incoming);
+    let source = Staged {
+        node: target
+            .find_node_link(repository.clone(), TRACKED)
+            .await
+            .unwrap()
+            .node,
+        state: target,
+        address: incoming_node.address,
+        mode: incoming_node.mode,
+    };
+    NodeChange {
+        action: FileAction::Add,
+        flags: change::Flags::None,
+        from: side(repository, &added, relative(TRACKED)),
+        to: side(repository, &source, relative(TRACKED)),
+    }
+}
+
+/// Verifies `changes` against the working tree standing on `state` as a sync does.
+async fn verify_set(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    changes: Vec<NodeChange>,
+) -> Result<VerifiedChanges, SyncError> {
+    Box::pin(verify_set_forwarding(repository, state, changes, false)).await
+}
+
+/// [`verify_set`], forwarding local changes past the sync where `forward_changes` says so.
+async fn verify_set_forwarding(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    changes: Vec<NodeChange>,
+    forward_changes: bool,
+) -> Result<VerifiedChanges, SyncError> {
+    let operation = repository.file_system().begin_operation().await.unwrap();
+    Box::pin(verify_filesystem_for_changes(Arc::new(SyncVerifyArgs {
+        changes: Arc::new(changes),
+        repository_current: repository.clone(),
+        operation,
+        current: NodeMapping::root(repository.clone(), state.clone()),
+        options: Arc::new(SyncOptions {
+            forward_changes,
+            ..Default::default()
+        }),
+        carries_modes: true,
+    })))
+    .await
+}
+
+/// An add below a deleted link whose file already holds the incoming content is left to the
+/// delete to keep, however the delete spells the mount, as the delete matches it ignoring case.
+#[tokio::test]
+async fn an_add_below_a_deleted_link_over_the_incoming_content_is_kept() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let linked = pseudo_random_bytes(20 * 1024, 0);
+        let incoming = pseudo_random_bytes(20 * 1024, 1);
+        write_working_files(&repository, &[(TRACKED, &incoming)]).await;
+        let current = plugin_tree(&repository, &[(TRACKED, &linked)]).await;
+        let add = add_over_tracked(&repository, &current, &incoming).await;
+
+        for mount in [SOURCE.to_string(), SOURCE.to_lowercase()] {
+            let VerifiedChanges { changes, kept } = verify_set(
+                &repository,
+                &current,
+                vec![deleted_link(&repository, &mount), add.clone()],
+            )
+            .await
+            .expect("a file holding the incoming content is not a local change");
+            assert_eq!(
+                changes
+                    .iter()
+                    .map(|change| change.path().as_str())
+                    .collect::<Vec<_>>(),
+                [mount.as_str()],
+                "The file holds what the add writes"
+            );
+            assert_eq!(
+                kept,
+                [relative(TRACKED)],
+                "The delete of the link at {mount} keeps the file"
+            );
+        }
+    }))
+    .await;
+}
+
+/// An add below a deleted link is measured against the file the current revision holds through
+/// the link's mount, however the delete spells the mount, so a file holding that content is
+/// realized rather than refused.
+#[tokio::test]
+async fn an_add_below_a_deleted_link_is_measured_against_the_linked_file() {
+    Box::pin(with_execution(async {
+        for mount in [SOURCE.to_string(), SOURCE.to_lowercase()] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let linked = pseudo_random_bytes(20 * 1024, 0);
+            let incoming = pseudo_random_bytes(20 * 1024, 1);
+            write_working_files(&repository, &[(TRACKED, &linked)]).await;
+            let (current, delete) =
+                linked_plugin_tree(&repository, &mount, &[(TRACKED_NAME, &linked)]).await;
+            let add = add_over_tracked(&repository, &current, &incoming).await;
+
+            assert!(
+                Box::pin(verify_change(&repository, &current, add, &[delete]))
+                    .await
+                    .expect("a file holding the linked content is not a local change")
+                    .is_some(),
+                "The file holds what the link at {mount} held, so the add is realized over it"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A file the view kept out of a link's mount is the user's own, whatever it holds, so an add
+/// below the deleted link that would overwrite it is refused.
+#[tokio::test]
+async fn an_add_below_a_deleted_link_refuses_a_file_the_view_excluded() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let mut filter = Filter::default();
+        filter.view.add_exclusion(&format!("/{TRACKED}")).unwrap();
+        let repository = working_tree_repository_filtered(dir.path(), filter).await;
+        let linked = pseudo_random_bytes(20 * 1024, 0);
+        let incoming = pseudo_random_bytes(20 * 1024, 1);
+        write_working_files(&repository, &[(TRACKED, &linked)]).await;
+        let (current, delete) =
+            linked_plugin_tree(&repository, SOURCE, &[(TRACKED_NAME, &linked)]).await;
+        let add = add_over_tracked(&repository, &current, &incoming).await;
+
+        let result = Box::pin(verify_change(&repository, &current, add, &[delete])).await;
+        assert!(
+            is_local_modifications(&result),
+            "The add would overwrite the user's file: {result:?}"
+        );
+        assert_eq!(working_file(&repository, TRACKED).await, linked);
+    }))
+    .await;
+}
+
+/// The check of a directory deleted as a whole looks through the mount of a link below it: a file
+/// the link tracks that holds what the link holds passes, and one holding other content refuses
+/// the sync.
+#[tokio::test]
+async fn a_deleted_directory_refuses_a_modified_file_in_the_mount_of_a_link_below_it() {
+    Box::pin(with_execution(async {
+        let linked = pseudo_random_bytes(20 * 1024, 0);
+        let modified = pseudo_random_bytes(20 * 1024, 1);
+        for (content, refused) in [(&linked, false), (&modified, true)] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            write_working_files(&repository, &[(TRACKED, content)]).await;
+            let (current, _) =
+                linked_plugin_tree(&repository, SOURCE, &[(TRACKED_NAME, &linked)]).await;
+            let parent = SOURCE.rsplit_once('/').unwrap().0;
+            let mut whole = delete_change(&repository, &current, parent).await;
+            whole.flags = change::Flags::Subtree;
+
+            let result = verify_set(&repository, &current, vec![whole]).await;
+            if refused {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(SyncError::is_local_modifications),
+                    "A modified file the link tracks refuses the sync: {:?}",
+                    result.map(|verified| verified.changes)
+                );
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "A file holding what the link holds is no local work: {:?}",
+                    result.map(|verified| verified.changes)
+                );
+            }
+            assert_eq!(working_file(&repository, TRACKED).await, content.as_slice());
+        }
+    }))
+    .await;
+}
+
+/// The delete of a link keeps a file below its mount that already holds what replaces it, without
+/// writing it again, and removes what the link alone held there.
+#[tokio::test]
+async fn a_deleted_link_keeps_a_file_already_holding_what_replaces_it() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(20 * 1024, 0);
+        let linked_only = "Plugin/Source/linked.txt";
+        write_working_files(
+            &repository,
+            &[(TRACKED, &content), (linked_only, b"linked")],
+        )
+        .await;
+        let (current, delete) = linked_plugin_tree(
+            &repository,
+            SOURCE,
+            &[(TRACKED_NAME, &content), ("linked.txt", b"linked")],
+        )
+        .await;
+        let add = add_over_tracked(&repository, &current, &content).await;
+        let VerifiedChanges { changes, kept } =
+            verify_set(&repository, &current, vec![delete, add])
+                .await
+                .expect("a file holding the incoming content is not a local change");
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.path().as_str())
+                .collect::<Vec<_>>(),
+            [SOURCE],
+            "Only the link delete is left to realize"
+        );
+        assert_eq!(kept, [relative(TRACKED)]);
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            changes,
+            &kept,
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the link delete realizes");
+        assert_eq!(working_file(&repository, TRACKED).await, content);
+        assert!(
+            !working_path_exists(&repository, linked_only).await,
+            "What the link alone held goes with it"
+        );
+    }))
+    .await;
+}
+
+/// The delete of a link removes every file the link tracks in a wide mount but the files it keeps,
+/// and every directory but those holding them.
+#[tokio::test]
+async fn a_deleted_link_removes_a_wide_mount_around_the_files_it_keeps() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let nested = "Plugin/Source/Nested/kept.txt";
+        let siblings: Vec<String> = (0..1500)
+            .map(|index| format!("Plugin/Source/sibling-{index}.txt"))
+            .collect();
+        let mut files: Vec<(&str, &[u8])> = siblings
+            .iter()
+            .map(|path| (path.as_str(), b"linked".as_slice()))
+            .collect();
+        files.extend([
+            (TRACKED, b"kept".as_slice()),
+            (nested, b"kept".as_slice()),
+            ("Plugin/Source/Nested/linked.txt", b"linked".as_slice()),
+            ("Plugin/Source/Gone/linked.txt", b"linked".as_slice()),
+        ]);
+        write_working_files(&repository, &files).await;
+        let (_current, delete) =
+            linked_plugin_tree(&repository, SOURCE, &below_mount(&files)).await;
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![delete]),
+            &[relative(TRACKED), relative(nested)],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the link delete realizes");
+
+        let mut left: Vec<String> = files_below(dir.path().join(SOURCE));
+        left.sort();
+        assert_eq!(left, ["Nested/kept.txt", TRACKED_NAME]);
+    }))
+    .await;
+}
+
+/// The delete of a link removes the files the link tracks beside a kept file at every level of a
+/// deep path to it.
+#[tokio::test]
+async fn a_deleted_link_removes_a_deep_mount_around_the_file_it_keeps() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let levels: Vec<String> = (0..30)
+            .scan(String::from(SOURCE), |path, level| {
+                path.push_str(&format!("/d{level}"));
+                Some(path.clone())
+            })
+            .collect();
+        let kept = format!("{}/kept.txt", levels.last().unwrap());
+        let siblings: Vec<String> = levels
+            .iter()
+            .map(|level| format!("{level}/sibling.txt"))
+            .collect();
+        let mut files: Vec<(&str, &[u8])> = siblings
+            .iter()
+            .map(|path| (path.as_str(), b"linked".as_slice()))
+            .collect();
+        files.push((kept.as_str(), b"kept".as_slice()));
+        write_working_files(&repository, &files).await;
+        let (_current, delete) =
+            linked_plugin_tree(&repository, SOURCE, &below_mount(&files)).await;
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![delete]),
+            &[relative(&kept)],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the link delete realizes");
+
+        assert_eq!(
+            files_below(dir.path().join(SOURCE)),
+            [kept.strip_prefix(&format!("{SOURCE}/")).unwrap()]
+        );
+    }))
+    .await;
+}
+
+/// `files`, below [`SOURCE`], by their paths below it, as the link mounted there tracks them.
+fn below_mount<'a>(files: &[(&'a str, &'a [u8])]) -> Vec<(&'a str, &'a [u8])> {
+    files
+        .iter()
+        .map(|(path, content)| (&path[SOURCE.len() + 1..], *content))
+        .collect()
+}
+
+/// The files below `root`, as paths relative to it.
+fn files_below(root: std::path::PathBuf) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path.strip_prefix(&root).unwrap();
+                files.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files
+}
+
+/// The delete of a link keeps a local edit below its mount that a sync forwards past it.
+#[tokio::test]
+async fn a_deleted_link_keeps_a_forwarded_local_edit() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let linked = pseudo_random_bytes(20 * 1024, 0);
+        let incoming = pseudo_random_bytes(20 * 1024, 1);
+        let edited = pseudo_random_bytes(20 * 1024, 2);
+        write_working_files(&repository, &[(TRACKED, &edited)]).await;
+        let (current, delete) =
+            linked_plugin_tree(&repository, SOURCE, &[(TRACKED_NAME, &linked)]).await;
+        let add = add_over_tracked(&repository, &current, &incoming).await;
+
+        let VerifiedChanges { changes, kept } = Box::pin(verify_set_forwarding(
+            &repository,
+            &current,
+            vec![delete, add],
+            true,
+        ))
+        .await
+        .expect("a forwarded edit is not refused");
+        assert_eq!(kept, [relative(TRACKED)]);
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            changes,
+            &kept,
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the link delete realizes");
+        assert_eq!(working_file(&repository, TRACKED).await, edited);
+    }))
+    .await;
+}
+
+/// The add of `node` at `path`.
+fn add_of(repository: &Arc<RepositoryContext>, path: &str, node: NodeID) -> NodeChange {
+    let to = NodeChangeState {
+        mapping: NodeMapping {
+            repository: repository.clone(),
+            state: State::new(),
+            path: relative(path),
+            node,
+        },
+        observed: None,
+        flags: NodeFlags::File,
+        address: Default::default(),
+        mode: 0,
+    };
+    NodeChange {
+        action: FileAction::Add,
+        flags: change::Flags::None,
+        from: to.invalid(relative(path)),
+        to,
+    }
+}
+
+/// The action and path of each change the dependency set `inclusion_set` keeps of `changes`.
+fn kept_in_dependency_set(changes: Vec<NodeChange>, inclusion_set: &[NodeID]) -> Vec<String> {
+    let included = |change: &NodeChange| {
+        let node = match change.action {
+            FileAction::Delete => change.from.mapping.node,
+            _ => change.to.mapping.node,
+        };
+        inclusion_set.contains(&node)
+    };
+    changes_in_dependency_set(changes, included)
+        .iter()
+        .map(|change| format!("{} {}", change.action.as_string_short(), change.path()))
+        .collect()
+}
+
+/// A dependency set holding a file below the mount of a deleted link keeps the link delete and
+/// every change below the mount, in their order, however the delete spells the mount.
+#[tokio::test]
+async fn a_dependency_set_below_a_deleted_link_lands_what_replaces_it_whole() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        for mount in [SOURCE.to_string(), SOURCE.to_lowercase()] {
+            let changes = vec![
+                deleted_link(&repository, &mount),
+                add_of(&repository, SOURCE, 11),
+                add_of(&repository, TRACKED, 12),
+                add_of(&repository, VARIANT, 13),
+                add_of(&repository, "Plugin/outside.txt", 14),
+            ];
+            assert_eq!(
+                kept_in_dependency_set(changes, &[12]),
+                [
+                    format!("D {mount}"),
+                    format!("A {SOURCE}"),
+                    format!("A {TRACKED}"),
+                    format!("A {VARIANT}"),
+                ],
+                "The link at {mount} goes, and the folder lands whole"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A dependency set holding a file below nested deleted links keeps everything below the
+/// outermost mount.
+#[tokio::test]
+async fn a_dependency_set_below_nested_deleted_links_lands_the_outermost_whole() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let changes = vec![
+            deleted_link(&repository, PLUGIN),
+            deleted_link(&repository, SOURCE),
+            add_of(&repository, TRACKED, 12),
+            add_of(&repository, "Plugin/outside.txt", 14),
+            add_of(&repository, "elsewhere.txt", 15),
+        ];
+        assert_eq!(
+            kept_in_dependency_set(changes, &[12]),
+            [
+                format!("D {PLUGIN}"),
+                format!("D {SOURCE}"),
+                format!("A {TRACKED}"),
+                "A Plugin/outside.txt".to_string(),
+            ],
+        );
+    }))
+    .await;
+}
+
+/// A dependency set holding what replaces a link at its own mount keeps the link delete.
+#[tokio::test]
+async fn a_dependency_set_holding_what_replaces_a_link_at_its_mount_keeps_the_link_delete() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let changes = vec![
+            deleted_link(&repository, SOURCE),
+            add_of(&repository, SOURCE, 11),
+        ];
+        assert_eq!(
+            kept_in_dependency_set(changes, &[11]),
+            [format!("D {SOURCE}"), format!("A {SOURCE}")],
+        );
+    }))
+    .await;
+}
+
+/// A dependency set holding nothing below the mount of a deleted link keeps the link in place.
+#[tokio::test]
+async fn a_dependency_set_outside_a_deleted_link_keeps_only_what_it_holds() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let changes = vec![
+            deleted_link(&repository, SOURCE),
+            add_of(&repository, TRACKED, 12),
+            add_of(&repository, "Plugin/outside.txt", 14),
+        ];
+        assert_eq!(
+            kept_in_dependency_set(changes, &[14]),
+            ["A Plugin/outside.txt"],
+        );
+    }))
+    .await;
+}
+
+/// Adds a file holding `content` at [`VARIANT`] to `state`, beside the one at [`TRACKED`].
+#[cfg(target_os = "linux")]
+async fn track_variant(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    content: &[u8],
+) -> NodeID {
+    let source = state
+        .find_node_link(repository.clone(), SOURCE)
+        .await
+        .unwrap()
+        .node;
+    let name = "Plugin.build.cs";
+    let mut node = file_node(content);
+    node.name_hash = hash::hash_string(name);
+    state
+        .node_add(repository.clone(), source, node, name)
+        .await
+        .unwrap()
+}
+
+/// A tree holding two spellings of one name tracks the one on disk, which the delete of the
+/// other leaves alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_delete_leaves_a_second_tracked_spelling_alone() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let deleted = delete_change(&repository, &state, TRACKED).await;
+        track_variant(&repository, &state, &content).await;
+        write_working_files(&repository, &[(VARIANT, &content)]).await;
+
+        Box::pin(realize_verified(&repository, &state, vec![deleted], true))
+            .await
+            .expect("the delete realizes");
+        assert!(working_path_exists(&repository, VARIANT).await);
+    }))
+    .await;
+}
+
+/// A move whose destination the working tree holds already, an untracked file here, leaves the
+/// entry the working tree holds its source in under another spelling where it stands, and writes
+/// the destination over what stood there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_move_onto_an_occupied_destination_leaves_the_other_spelling_of_its_source() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        store_fragment(
+            &repository,
+            &content,
+            FragmentFlags::empty(),
+            content.len() as u64,
+        )
+        .await;
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let destination = "Plugin/Moved.cs";
+        write_working_files(
+            &repository,
+            &[(VARIANT, &content), (destination, b"untracked")],
+        )
+        .await;
+        let from = Staged {
+            state: state.clone(),
+            node: state
+                .find_node_link(repository.clone(), TRACKED)
+                .await
+                .unwrap()
+                .node,
+            address: file_node(&content).address,
+            mode: 0,
+        };
+        let to = state_holding(&repository, &relative(destination), file_node(&content), 2).await;
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side(&repository, &from, relative(TRACKED)),
+            to: side(&repository, &to, relative(destination)),
+        };
+
+        Box::pin(realize_verified(&repository, &state, vec![moved], false))
+            .await
+            .expect("the move realizes");
+        assert_eq!(working_file(&repository, VARIANT).await, content);
+        assert_eq!(working_file(&repository, destination).await, content);
+    }))
+    .await;
+}
+
+/// A merge's move starts from the base revision, while the working tree stands on the revision
+/// the merge applies to. The entry the working tree holds the source in under another spelling
+/// is paired with the node that revision holds, and moved where it holds that node's content,
+/// edited since the base, with the merged content written over it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_merge_moves_the_other_spelling_of_a_source_edited_since_the_base() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let base_content = pseudo_random_bytes(1174, 0);
+        let current_content = pseudo_random_bytes(1174, 1);
+        let merged = pseudo_random_bytes(1174, 2);
+        store_fragment(
+            &repository,
+            &merged,
+            FragmentFlags::empty(),
+            merged.len() as u64,
+        )
+        .await;
+        let base = plugin_tree(&repository, &[(TRACKED, &base_content)]).await;
+        let current = plugin_tree(&repository, &[(TRACKED, &current_content)]).await;
+        current.set_revision(lore_base::types::Hash::from([3; 32]));
+        write_working_files(&repository, &[(VARIANT, &current_content)]).await;
+        let from = Staged {
+            state: base.clone(),
+            node: base
+                .find_node_link(repository.clone(), TRACKED)
+                .await
+                .unwrap()
+                .node,
+            address: file_node(&base_content).address,
+            mode: 0,
+        };
+        let destination = "Plugin/Moved.cs";
+        let to = state_holding(&repository, &relative(destination), file_node(&merged), 2).await;
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side(&repository, &from, relative(TRACKED)),
+            to: side(&repository, &to, relative(destination)),
+        };
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![moved]),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            Some(MergeCurrent::new(current)),
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        )
+        .await
+        .expect("the merge realizes");
+        assert!(!working_path_exists(&repository, VARIANT).await);
+        assert_eq!(working_file(&repository, destination).await, merged);
+    }))
+    .await;
+}
+
+/// A move into a directory the sync adds carries the file there, though the realize of the
+/// directory's add creates nothing ahead of the file it holds: the rename creates the directory it
+/// lands in.
+#[tokio::test]
+async fn a_move_into_an_added_directory_creates_it() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        write_working_files(&repository, &[(TRACKED, &content)]).await;
+        let from = Staged {
+            node: state
+                .find_node_link(repository.clone(), TRACKED)
+                .await
+                .unwrap()
+                .node,
+            state,
+            address: file_node(&content).address,
+            mode: 0,
+        };
+        let destination = "Moved/Plugin.Build.cs";
+        let to = state_holding(&repository, &relative(destination), file_node(&content), 2).await;
+        let mut added = add_of(
+            &repository,
+            "Moved",
+            to.state
+                .find_node_link(repository.clone(), "Moved")
+                .await
+                .unwrap()
+                .node,
+        );
+        added.to.mapping.state = to.state.clone();
+        added.to.flags = NodeFlags::empty();
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side(&repository, &from, relative(TRACKED)),
+            to: side(&repository, &to, relative(destination)),
+        };
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![added, moved]),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the move realizes");
+        assert!(!working_path_exists(&repository, TRACKED).await);
+        assert_eq!(working_file(&repository, destination).await, content);
+    }))
+    .await;
+}
+
+/// A move into a directory the sync adds carries the entry the working tree holds its source in
+/// under another spelling there, creating the directory it lands in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_move_into_an_added_directory_carries_the_other_spelling_of_its_source() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        write_working_files(&repository, &[(VARIANT, &content)]).await;
+        let from = Staged {
+            node: state
+                .find_node_link(repository.clone(), TRACKED)
+                .await
+                .unwrap()
+                .node,
+            state,
+            address: file_node(&content).address,
+            mode: 0,
+        };
+        let destination = "Moved/Plugin.Build.cs";
+        let to = state_holding(&repository, &relative(destination), file_node(&content), 2).await;
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side(&repository, &from, relative(TRACKED)),
+            to: side(&repository, &to, relative(destination)),
+        };
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![moved]),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        ))
+        .await
+        .expect("the move realizes");
+        assert!(!working_path_exists(&repository, VARIANT).await);
+        assert_eq!(working_file(&repository, destination).await, content);
+    }))
+    .await;
+}
+
+/// A move into a directory the realize adds whose renames are refused is realized by writing the
+/// node at its destination, in the directory the write creates: the rename removes the directory it
+/// created for the refused second rename, and nothing else.
+#[tokio::test]
+async fn a_refused_move_into_an_added_directory_writes_its_destination() {
+    Box::pin(with_execution(async {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Making test stores");
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        std::fs::create_dir(dir.path().join("Dir")).expect("the source on disk");
+        let filesystem = Arc::new(TestFilesystemProvider::reading(dir.path()));
+        let repository = test_repository_over(immutable_store, mutable_store, filesystem.clone());
+        let state = State::new();
+        let node = add_clean(&repository, &state, ROOT_NODE, (directory, "Dir")).await;
+        let side = |path: &str| NodeChangeState {
+            mapping: NodeMapping {
+                repository: repository.clone(),
+                state: state.clone(),
+                path: relative(path),
+                node,
+            },
+            observed: None,
+            flags: NodeFlags::NoFlags,
+            address: Default::default(),
+            mode: 0,
+        };
+        let change = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side("Dir"),
+            to: side("New/Dir"),
+        };
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(vec![change]),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        )
+        .await
+        .expect("a refused rename is realized by writing the node");
+
+        assert_eq!(filesystem.removed.lock().as_slice(), ["New/Dir"]);
+        assert!(dir.path().join("New/Dir").is_dir());
+        assert!(dir.path().join("Dir").is_dir());
+    }))
+    .await;
+}
+
+/// A file a move carries out of the deleted directory is judged against that move's target, not
+/// against the target of a move from another spelling of its name, whichever spelling the working
+/// tree holds and in either order of the moves.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_directory_judges_a_file_against_the_move_of_its_own_spelling() {
+    Box::pin(with_execution(async {
+        let tracked = pseudo_random_bytes(1174, 0);
+        let variant = pseudo_random_bytes(1174, 1);
+        let edited = pseudo_random_bytes(1174, 2);
+        for edits_variant in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let state = plugin_tree(&repository, &[(TRACKED, &tracked)]).await;
+            let tracked_node = state
+                .find_node_link(repository.clone(), TRACKED)
+                .await
+                .unwrap()
+                .node;
+            let variant_node = track_variant(&repository, &state, &variant).await;
+            let tracked_move = (TRACKED, tracked_node, &tracked, "Tracked.cs");
+            let variant_move = (VARIANT, variant_node, &variant, "Variant.cs");
+            let (edited_path, sources) = if edits_variant {
+                (VARIANT, [variant_move, tracked_move])
+            } else {
+                (TRACKED, [tracked_move, variant_move])
+            };
+            write_working_files(&repository, &[(edited_path, &edited)]).await;
+
+            let mut moves = Vec::new();
+            for (index, (source, node, content, destination)) in sources.into_iter().enumerate() {
+                let from = Staged {
+                    state: state.clone(),
+                    node,
+                    address: file_node(content).address,
+                    mode: 0,
+                };
+                let carried = if index == 0 { content } else { &edited };
+                let destination = relative(destination);
+                let to = state_holding(&repository, &destination, file_node(carried), 2).await;
+                moves.push(NodeChange {
+                    action: FileAction::Move,
+                    flags: change::Flags::None,
+                    from: side(&repository, &from, relative(source)),
+                    to: side(&repository, &to, destination),
+                });
+            }
+
+            for _ in 0..2 {
+                assert!(
+                    is_local_modifications(
+                        &Box::pin(verify_delete(&repository, &state, PLUGIN, &moves)).await
+                    ),
+                    "The edit of {edited_path} goes with the move of its own spelling, which \
+                     carries other content"
+                );
+                moves.reverse();
+            }
+        }
+    }))
+    .await;
+}
+
+/// A forced delete keeps a file spelled as a case variant of a deleted file where it holds other
+/// content of the same size, and the directory with it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_forced_delete_keeps_a_case_variant_holding_other_content() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        let mine = pseudo_random_bytes(1174, 1);
+        write_working_files(&repository, &[(TRACKED, &content), (VARIANT, &mine)]).await;
+
+        Box::pin(delete_plugin(&repository, &state, &[TRACKED], false))
+            .await
+            .expect("the delete realizes");
+        assert!(!working_path_exists(&repository, TRACKED).await);
+        assert_eq!(working_file(&repository, VARIANT).await, mine);
+    }))
+    .await;
+}
+
+/// A merge verifies under the ignore file, which can let an edited case variant of a committed
+/// file it ignores reach the realize. Deleting the directory keeps the edited file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_merge_deleting_a_directory_keeps_an_edited_case_variant_of_an_ignored_file() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let mut filter = Filter::default();
+        filter.ignore.add_exclusion("*.cs").unwrap();
+        let repository = working_tree_repository_filtered(dir.path(), filter).await;
+        let state = plugin_tree(&repository, &[(TRACKED, &pseudo_random_bytes(1174, 0))]).await;
+        let edited = pseudo_random_bytes(1174, 1);
+        write_working_files(&repository, &[(VARIANT, &edited)]).await;
+
+        let mut changes = Vec::new();
+        let mut refused = false;
+        for path in [PLUGIN, SOURCE, TRACKED] {
+            let mut change = delete_change(&repository, &state, path).await;
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            refused |= Box::pin(verify_filesystem(
+                &mut change,
+                repository.clone(),
+                operation,
+                NodeMapping::root(repository.clone(), state.clone()),
+                false,
+                false,
+                false,
+                Arc::default(),
+                FilterMode::Full,
+                &IncomingChanges::new(Arc::default()),
+            ))
+            .await
+            .is_err();
+            changes.push(change);
+        }
+        if !refused {
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            realize_changes(
+                repository.clone(),
+                operation,
+                Arc::new(changes),
+                &[],
+                None, /* No subtrees */
+                None,
+                false,
+                Some(MergeCurrent::new(state.clone())),
+                Some(&EmptiedDirectories::Excluded),
+                false,
+                Arc::default(),
+            )
+            .await
+            .expect("the merge realizes");
+        }
+        assert_eq!(working_file(&repository, VARIANT).await, edited);
     }))
     .await;
 }
@@ -765,6 +2852,1191 @@ async fn an_unresolvable_chunking_is_refused_until_a_recorded_time_answers() {
                 .expect("the recorded time answers for the file")
                 .is_some(),
             "The time recorded against the current revision spares the file the hash check"
+        );
+    }))
+    .await;
+}
+
+/// A directory that cannot be materialized fails before the consumer can schedule the
+/// following files. That failure must not prevent independent additions from being written.
+#[tokio::test]
+async fn sync_continues_after_a_materialization_error() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-sync-continue-");
+        let repository = working_tree_repository(temp.path()).await;
+        let blocked = RelativePath::new_from_initial_path("blocked").unwrap();
+        write_working_file(&repository, &blocked, b"local file blocks directory").await;
+        let mut changes = Vec::new();
+        for (name, node) in [
+            ("blocked", Node::new_zeroed()),
+            (
+                "first.txt",
+                Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                },
+            ),
+            (
+                "last.txt",
+                Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                },
+            ),
+        ] {
+            let path = RelativePath::new_from_initial_path(name).unwrap();
+            let staged = state_holding(&repository, &path, node, 1).await;
+            changes.push(NodeChange {
+                action: FileAction::Add,
+                flags: change::Flags::None,
+                from: side(&repository, &staged, path.clone()),
+                to: side(&repository, &staged, path),
+            });
+        }
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        let result = realize_changes(
+            repository.clone(),
+            operation.clone(),
+            Arc::new(changes.clone()),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            None,
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the obstructed directory must fail the operation"
+        );
+        for name in ["first.txt", "last.txt"] {
+            let path = RelativePath::new_from_initial_path(name).unwrap();
+            let info = operation.file_info(&path).await.unwrap();
+            assert!(info.exists(), "available file {name} was not materialized");
+            assert_eq!(info.size(), 0);
+        }
+    }))
+    .await;
+}
+
+/// A directory deleted as a whole, handed over without the subtrees that expand it or beside a state
+/// to stage it in, fails before anything is removed rather than deleting nothing below it.
+#[tokio::test]
+async fn a_subtree_change_without_its_subtrees_is_refused() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-subtree-without-subtrees-");
+        let repository = working_tree_repository(temp.path()).await;
+        let path = RelativePath::new_from_initial_path("gone").unwrap();
+        let inner = RelativePath::new_from_initial_path("gone/inner.txt").unwrap();
+        std::fs::create_dir(temp.path().join("gone")).expect("create the directory");
+        write_working_file(&repository, &inner, b"inner").await;
+        let current = state_holding(&repository, &path, Node::new_zeroed(), 1).await;
+        let changes = vec![NodeChange {
+            action: FileAction::Delete,
+            flags: change::Flags::Subtree,
+            from: side(&repository, &current, path.clone()),
+            to: side(&repository, &current, path.clone()),
+        }];
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        let result = realize_changes(
+            repository.clone(),
+            operation.clone(),
+            Arc::new(changes.clone()),
+            &[],
+            None, /* No subtrees */
+            None,
+            false,
+            None, /* Not a merge */
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        )
+        .await;
+        assert!(
+            result.is_err_and(|err| err.is_internal()),
+            "A subtree change needs its subtrees"
+        );
+        let (_, subtrees) = state::diff_collect_subtrees(
+            repository.clone(),
+            current.state.clone(),
+            repository.clone(),
+            current.state.clone(),
+            lore_revision::state::diff::DiffFlags::empty(),
+            FilterMode::Full,
+        )
+        .await
+        .expect("the subtrees of an empty diff");
+        let staged = realize_changes(
+            repository.clone(),
+            operation.clone(),
+            Arc::new(changes.clone()),
+            &[],
+            Some(subtrees),
+            Some(State::new()),
+            false,
+            None, /* Not a merge */
+            Some(&EmptiedDirectories::Excluded),
+            false,
+            Arc::default(),
+        )
+        .await;
+        assert!(
+            staged.is_err_and(|err| err.is_internal()),
+            "A subtree change is never staged"
+        );
+        assert!(
+            operation.file_info(&inner).await.unwrap().exists(),
+            "Nothing below the directory may be removed"
+        );
+    }))
+    .await;
+}
+
+/// The check of a deleted directory's working tree stops once another change has refused the
+/// sync, rather than going on through a directory that holds no local work.
+#[tokio::test]
+async fn a_deleted_directory_check_stops_once_the_sync_is_refused() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-refused-stops-check-");
+        let repository = working_tree_repository(temp.path()).await;
+        let path = RelativePath::new_from_initial_path("gone").unwrap();
+        let clean = RelativePath::new_from_initial_path("gone/clean.txt").unwrap();
+        std::fs::create_dir(temp.path().join("gone")).expect("create the directory");
+        write_working_file(&repository, &clean, b"clean").await;
+        // An untracked file is a difference the check walks to, and keeps rather than refuses.
+        let untracked = RelativePath::new_from_initial_path("gone/untracked.txt").unwrap();
+        write_working_file(&repository, &untracked, b"untracked").await;
+        let current = state_holding(&repository, &path, Node::new_zeroed(), 1).await;
+        lore_revision::stage::stage_single_node(
+            repository.clone(),
+            current.state.clone(),
+            clean.clone(),
+            file_node(b"clean"),
+            Arc::default(),
+            None,
+            FilterMode::Full,
+        )
+        .await
+        .expect("stage the file");
+        let root = NodeMapping::root(repository.clone(), current.state.clone());
+        let directory = root.node_at(&path).await;
+        let check = async |refused: bool| {
+            let mut change = NodeChange {
+                action: FileAction::Delete,
+                flags: change::Flags::None,
+                from: NodeChangeState {
+                    mapping: NodeMapping {
+                        repository: repository.clone(),
+                        state: current.state.clone(),
+                        path: path.clone(),
+                        node: directory.identity().node,
+                    },
+                    observed: None,
+                    flags: NodeFlags::NoFlags,
+                    address: Default::default(),
+                    mode: 0,
+                },
+                to: side(&repository, &current, path.clone()),
+            };
+            let stats = Arc::new(lore_revision::revision::sync::SyncVerifyStats::default());
+            stats
+                .refused
+                .store(refused, std::sync::atomic::Ordering::Relaxed);
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            Box::pin(verify_filesystem(
+                &mut change,
+                repository.clone(),
+                operation,
+                root.clone(),
+                false,
+                false,
+                false,
+                stats,
+                FilterMode::Full,
+                &IncomingChanges::new(Arc::default()),
+            ))
+            .await
+        };
+
+        assert_eq!(
+            check(false)
+                .await
+                .expect("A clean directory may be deleted"),
+            Verdict::Realize,
+            "The directory holds no local work"
+        );
+        assert!(
+            check(true)
+                .await
+                .is_err_and(|err| err.is_local_modifications()),
+            "A refused sync stops the check"
+        );
+    }))
+    .await;
+}
+
+/// A directory log reads back every path pushed to it, last first, across chunk boundaries and
+/// where consecutive paths share a prefix that ends inside a character.
+#[test]
+fn a_directory_log_reads_back_every_path_last_first() {
+    let mut log = DirectoryLog::default();
+    let mut pushed = Vec::new();
+    for index in 0..(2 * 4096 + 17) {
+        // `é` and `è` share their first byte, so each path keeps part of a character of the last.
+        let accent = if index % 2 == 0 { "é" } else { "è" };
+        let path = RelativePath::new_from_initial_path(format!("top/{accent}{index}/below"))
+            .expect("a valid path");
+        log.push(&path, index as NodeID);
+        pushed.push((path.as_str().to_string(), index as NodeID));
+    }
+
+    let mut reader = log.into_rev_reader();
+    let mut read = Vec::new();
+    while let Some((path, node)) = reader.next() {
+        read.push((path.as_str().to_string(), node));
+    }
+    pushed.reverse();
+    assert_eq!(read, pushed);
+}
+
+/// A verification refused for local modifications marks the sync refused, which stops the check
+/// of a deleted directory still running, and any other failure doesn't; the first failure is the
+/// one answered either way.
+#[test]
+fn only_a_refusal_for_local_modifications_marks_the_verification_refused() {
+    use std::sync::atomic::Ordering;
+
+    use lore_base::error::LocalModifications;
+    use lore_revision::revision::sync::SyncVerifyStats;
+
+    let stats = SyncVerifyStats::default();
+    let mut failure = None;
+    record_verify_failure(&stats, &mut failure, SyncError::internal("unreadable node"));
+    assert!(
+        !stats.refused.load(Ordering::Relaxed),
+        "An internal failure refuses nothing"
+    );
+    record_verify_failure(&stats, &mut failure, LocalModifications.into());
+    assert!(
+        stats.refused.load(Ordering::Relaxed),
+        "Local modifications refuse the sync"
+    );
+    assert!(
+        failure.is_some_and(|err| err.is_internal()),
+        "The first failure is the one answered"
+    );
+}
+
+/// The delete of a directory deleted as a whole is boxed, so the delete of listed changes, which
+/// every realize awaits, doesn't hold its walk.
+#[tokio::test]
+async fn the_deletes_of_a_realize_hold_no_whole_directory_delete() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-subtree-delete-size-");
+        let repository = working_tree_repository(temp.path()).await;
+        let path = RelativePath::new_from_initial_path("gone").unwrap();
+        let current = state_holding(&repository, &path, Node::new_zeroed(), 1).await;
+        let (_, subtrees) = state::diff_collect_subtrees(
+            repository.clone(),
+            current.state.clone(),
+            repository.clone(),
+            current.state.clone(),
+            lore_revision::state::diff::DiffFlags::empty(),
+            FilterMode::Full,
+        )
+        .await
+        .expect("the subtrees of an empty diff");
+        let change = NodeChange {
+            action: FileAction::Delete,
+            flags: change::Flags::Subtree,
+            from: side(&repository, &current, path.clone()),
+            to: side(&repository, &current, path.clone()),
+        };
+        let context = Arc::new(DeleteContext {
+            repository: repository.clone(),
+            operation: repository.file_system().begin_operation().await.unwrap(),
+            state_stage: None,
+            dry_run: true,
+            merge_current: None,
+            stats: Arc::default(),
+        });
+        let changes = [change];
+        let listed = realize_changes_delete(&context, &changes, &[], Some(&subtrees));
+        let whole = realize_subtree_delete(&context, &changes[0], &subtrees, &[], &[]);
+        assert!(
+            size_of_val(&listed) < size_of_val(&whole),
+            "the deletes hold {} bytes beside the {} of a whole-directory delete",
+            size_of_val(&listed),
+            size_of_val(&whole)
+        );
+    }))
+    .await;
+}
+
+/// The task deleting a file below a directory deleted as a whole holds its change once, beside the
+/// removal it awaits.
+#[tokio::test]
+async fn a_file_delete_task_holds_its_change_once() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-delete-below-size-");
+        let repository = working_tree_repository(temp.path()).await;
+        let path = RelativePath::new_from_initial_path("file.txt").unwrap();
+        let current = state_holding(&repository, &path, Node::new_zeroed(), 1).await;
+        let change = NodeChange {
+            action: FileAction::Delete,
+            flags: change::Flags::None,
+            from: side(&repository, &current, path.clone()),
+            to: side(&repository, &current, path.clone()),
+        };
+        let context = Arc::new(DeleteContext {
+            repository: repository.clone(),
+            operation: repository.file_system().begin_operation().await.unwrap(),
+            state_stage: None,
+            dry_run: true,
+            merge_current: None,
+            stats: Arc::default(),
+        });
+        let removal = size_of_val(&remove_file(&context, &change, &[]));
+        let task = delete_below(context.clone(), change.clone());
+        assert!(
+            size_of_val(&task) < removal + 2 * size_of::<NodeChange>(),
+            "the task holds {} bytes beside a removal of {} and a change of {}",
+            size_of_val(&task),
+            removal,
+            size_of::<NodeChange>()
+        );
+    }))
+    .await;
+}
+
+/// A move whose rename is refused, in a realize that resets, is realized by writing the node at its
+/// destination, which is removed first unless it names the source's own entry or cannot be told
+/// from it. On a file system
+/// that folds case a case-only move's destination is its source, which for a directory holds every
+/// child the move carries; elsewhere it is an entry of its own, removed as any other destination
+/// is. A move that keeps its destination is counted, with the first, for the realize's warning.
+#[tokio::test]
+async fn a_refused_move_removes_its_destination_unless_it_is_the_source() {
+    Box::pin(with_execution(async {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Making test stores");
+        let cases = [
+            (TestIdentity::Folded, "dir", &[][..]),
+            (TestIdentity::Exact, "dir", &["dir"][..]),
+            (TestIdentity::Folded, "other", &["other"][..]),
+            (TestIdentity::NamesNothing, "dir", &["dir"][..]),
+            (TestIdentity::Fails, "other", &[][..]),
+        ];
+        for (identity, to, removed) in cases {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let filesystem =
+                Arc::new(TestFilesystemProvider::reading(dir.path()).with_identity(identity));
+            let repository = test_repository_over(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                filesystem.clone(),
+            );
+            let state = State::new();
+            let node = add_clean(&repository, &state, ROOT_NODE, (directory, "dir")).await;
+            let side = |path: &str| NodeChangeState {
+                mapping: NodeMapping {
+                    repository: repository.clone(),
+                    state: state.clone(),
+                    path: relative(path),
+                    node,
+                },
+                observed: None,
+                flags: NodeFlags::NoFlags,
+                address: Default::default(),
+                mode: 0,
+            };
+            let change = NodeChange {
+                action: FileAction::Move,
+                flags: change::Flags::None,
+                from: side("Dir"),
+                to: side(to),
+            };
+            let stats = Arc::new(SyncRealizeStats::default());
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            realize_changes(
+                repository.clone(),
+                operation,
+                Arc::new(vec![change]),
+                &[],
+                None, /* No subtrees */
+                None,
+                false,
+                None,
+                Some(&EmptiedDirectories::Excluded),
+                true,
+                stats.clone(),
+            )
+            .await
+            .expect("a refused rename is realized by writing the node");
+
+            let context = format!("the move of Dir to {to} answered {identity:?}");
+            assert_eq!(filesystem.removed.lock().as_slice(), removed, "{context}");
+            let kept = removed
+                .is_empty()
+                .then(|| ("Dir".to_string(), to.to_string()));
+            assert_eq!(
+                (
+                    stats.kept_renames.count.load(Ordering::Relaxed),
+                    stats
+                        .kept_renames
+                        .first
+                        .get()
+                        .map(|kept| (kept.from.to_string(), kept.to.to_string())),
+                ),
+                (usize::from(kept.is_some()), kept),
+                "{context}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A move to another spelling of its name whose rename is refused, the working tree holding the two
+/// spellings apart, and whose replacing rename is then refused too, as it is where what the
+/// destination holds changed since the verify: in a realize neither forced nor resetting, the
+/// realize fails with the replacing rename's error and removes nothing; in a realize that resets,
+/// it removes the destination and writes the node there.
+#[tokio::test]
+async fn a_refused_respelling_removes_its_destination_only_where_the_realize_resets() {
+    Box::pin(with_execution(async {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Making test stores");
+        for resets in [false, true] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let filesystem = Arc::new(
+                TestFilesystemProvider::reading(dir.path()).with_refused_renames(|asked| {
+                    Some(if asked == 1 {
+                        lore_base::error::FileNotFound {
+                            resource: "dir".to_string(),
+                        }
+                        .into()
+                    } else {
+                        lore_revision::fs::filesystem_provider::FsError::internal("Rename refused")
+                    })
+                }),
+            );
+            let repository = test_repository_over(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                filesystem.clone(),
+            );
+            let state = State::new();
+            let node = add_clean(&repository, &state, ROOT_NODE, (directory, "dir")).await;
+            let side = |path: &str| NodeChangeState {
+                mapping: NodeMapping {
+                    repository: repository.clone(),
+                    state: state.clone(),
+                    path: relative(path),
+                    node,
+                },
+                observed: None,
+                flags: NodeFlags::NoFlags,
+                address: Default::default(),
+                mode: 0,
+            };
+            let change = NodeChange {
+                action: FileAction::Move,
+                flags: change::Flags::None,
+                from: side("Dir"),
+                to: side("dir"),
+            };
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            let realized = realize_changes(
+                repository.clone(),
+                operation,
+                Arc::new(vec![change]),
+                &[],
+                None, /* No subtrees */
+                None,
+                false,
+                None,
+                Some(&EmptiedDirectories::Excluded),
+                resets,
+                Arc::default(),
+            )
+            .await;
+
+            if resets {
+                assert!(realized.is_ok(), "{realized:?}");
+                assert_eq!(filesystem.removed.lock().as_slice(), ["dir"]);
+            } else {
+                assert!(
+                    realized.as_ref().is_err_and(SyncError::is_file_not_found),
+                    "{realized:?}"
+                );
+                assert!(filesystem.removed.lock().is_empty());
+            }
+        }
+    }))
+    .await;
+}
+
+/// A state holding `files` and the empty `directories`, with every directory on their paths staged
+/// before them, unfiltered as a revision is.
+async fn tree_holding(
+    repository: &Arc<RepositoryContext>,
+    files: &[&str],
+    directories: &[&str],
+) -> Arc<State> {
+    let state = State::new();
+    state.set_revision(lore_base::types::Hash::from([2; 32]));
+    let mut staged = std::collections::BTreeSet::new();
+    for path in files.iter().chain(directories) {
+        for (end, _) in path.match_indices('/') {
+            staged.insert((path[..end].to_owned(), true));
+        }
+        staged.insert((path.to_string(), directories.contains(path)));
+    }
+    for (path, is_directory) in staged {
+        let node = if is_directory {
+            Node::new_zeroed()
+        } else {
+            file_node(path.as_bytes())
+        };
+        lore_revision::stage::stage_single_node(
+            repository.clone(),
+            state.clone(),
+            relative(&path),
+            node,
+            Arc::default(),
+            None,
+            FilterMode::empty(),
+        )
+        .await
+        .expect("stage the node");
+    }
+    state
+}
+
+/// The delete of the file at `path`, which is all [`remove_emptied_directories`] reads of it.
+fn file_delete_at(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &str,
+) -> NodeChange {
+    let from = NodeChangeState {
+        mapping: NodeMapping {
+            repository: repository.clone(),
+            state: state.clone(),
+            path: relative(path),
+            node: INVALID_NODE,
+        },
+        observed: None,
+        flags: NodeFlags::File,
+        address: Default::default(),
+        mode: 0,
+    };
+    NodeChange {
+        action: FileAction::Delete,
+        flags: change::Flags::None,
+        to: from.invalid(relative(path)),
+        from,
+    }
+}
+
+/// The directories below `root`, sorted.
+fn directories_below(root: &std::path::Path) -> Vec<String> {
+    let mut directories = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() && !path.ends_with(".lore") {
+                let relative = path.strip_prefix(root).unwrap();
+                directories.push(relative.to_string_lossy().replace('\\', "/"));
+                pending.push(path);
+            }
+        }
+    }
+    directories.sort();
+    directories
+}
+
+/// One case of [`remove_emptied_directories`]: the view the working tree is under, the tree the
+/// target revision holds, the files deleted, written and moved, what the working tree holds once
+/// the deletes are done, which directories the realize removes, and the directories the working
+/// tree holds after the removal.
+struct Removal {
+    view: &'static [&'static str],
+    target_files: &'static [&'static str],
+    target_empty: &'static [&'static str],
+    deleted: &'static [&'static str],
+    /// The deletes and move sources beside which the walk found a file the view keeps.
+    kept_beside: &'static [&'static str],
+    /// The files added, a path ending in `/` adding a directory and one starting with `~`
+    /// modifying a file.
+    written: &'static [&'static str],
+    /// The files moved, each from its source to its destination.
+    moved: &'static [(&'static str, &'static str)],
+    on_disk: &'static [&'static str],
+    local_files: &'static [&'static str],
+    emptied: EmptiedDirectories,
+    left: &'static [&'static str],
+}
+
+/// The directories the working tree of `case` holds after [`remove_emptied_directories`] at the
+/// root, and the directories it tried to remove, in the order it tried them.
+async fn directories_left(case: &Removal) -> (Vec<String>, Vec<String>) {
+    let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+    let mut filter = Filter::default();
+    for rule in case.view {
+        match rule.strip_prefix('!') {
+            Some(included) => filter.view.add_inclusion(included).unwrap(),
+            None => filter.view.add_exclusion(rule).unwrap(),
+        }
+    }
+    let provider = Arc::new(TestFilesystemProvider::reading(dir.path()));
+    let repository = working_tree_repository_over(dir.path(), filter, Some(provider.clone())).await;
+    let target = tree_holding(&repository, case.target_files, case.target_empty).await;
+    for directory in case.on_disk {
+        std::fs::create_dir_all(dir.path().join(directory)).unwrap();
+    }
+    for file in case.local_files {
+        write_working_files(&repository, &[(file, b"local")]).await;
+    }
+    let mut changes: Vec<NodeChange> = case
+        .deleted
+        .iter()
+        .map(|path| {
+            let mut delete = file_delete_at(&repository, &target, path);
+            if case.kept_beside.contains(path) {
+                delete.flags = change::Flags::KeptBeside;
+            }
+            delete
+        })
+        .chain(case.written.iter().map(|written| {
+            let (action, path) = match written.strip_prefix('~') {
+                Some(modified) => (FileAction::Keep, modified),
+                None => (FileAction::Add, *written),
+            };
+            let directory = path.strip_suffix('/');
+            let mut write = file_delete_at(&repository, &target, directory.unwrap_or(path));
+            write.action = action;
+            std::mem::swap(&mut write.from, &mut write.to);
+            if directory.is_some() {
+                write.to.flags = NodeFlags::NoFlags;
+            }
+            if action == FileAction::Keep {
+                write.flags = change::Flags::Modify;
+                write.from = write.to.clone();
+            }
+            write
+        }))
+        .chain(case.moved.iter().map(|(from, to)| {
+            let mut moved = file_delete_at(&repository, &target, from);
+            if case.kept_beside.contains(from) {
+                moved.flags = change::Flags::KeptBeside;
+            }
+            moved.action = FileAction::Move;
+            moved.to = moved.from.clone();
+            moved.to.mapping.path = relative(to);
+            moved
+        }))
+        .collect();
+    change::sort_by_path(&mut changes);
+    let operation = repository.file_system().begin_operation().await.unwrap();
+    remove_emptied_directories(
+        &operation,
+        &repository,
+        &changes,
+        &RelativePath::new(),
+        &case.emptied,
+        &Arc::default(),
+    )
+    .await;
+    let attempted = provider.empty_directory_removals.lock().clone();
+    (directories_below(dir.path()), attempted)
+}
+
+/// A change of view removes each directory its deletes leave empty that the new view excludes,
+/// and keeps one the view keeps, whatever it holds, such as `foo/bar/something` under `/foo/`,
+/// `!/foo/bar/`, `/foo/bar/something/specific/`, and one holding a local file. Without a change of
+/// view, as in a merge, the realize removes only directories a view that re-includes below an
+/// excluded directory excludes.
+#[tokio::test]
+async fn a_view_change_removes_the_directories_the_new_view_excludes() {
+    let base = Removal {
+        view: &["/a/b/"],
+        target_files: &["a/b/x.txt"],
+        target_empty: &[],
+        deleted: &["a/b/x.txt"],
+        kept_beside: &[],
+        written: &[],
+        moved: &[],
+        on_disk: &["a/b"],
+        local_files: &[],
+        emptied: EmptiedDirectories::Target,
+        left: &["a"],
+    };
+    let cases = [
+        Removal {
+            view: &["*.txt"],
+            target_files: &["a/b/x.txt", "a/c/y.txt"],
+            deleted: &["a/b/x.txt", "a/c/y.txt"],
+            on_disk: &["a/b", "a/c"],
+            left: &["a", "a/b", "a/c"],
+            ..base
+        },
+        Removal {
+            target_files: &["a/b/x.txt", "a/c/y.txt"],
+            on_disk: &["a/b", "a/c"],
+            left: &["a", "a/c"],
+            ..base
+        },
+        Removal {
+            local_files: &["a/b/local.dat"],
+            left: &["a", "a/b"],
+            ..base
+        },
+        Removal {
+            view: &["/a/**"],
+            ..base
+        },
+        Removal {
+            view: &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            target_files: &[
+                "foo/top.txt",
+                "foo/bar/b.txt",
+                "foo/bar/something/specific/s.txt",
+            ],
+            deleted: &["foo/top.txt", "foo/bar/something/specific/s.txt"],
+            on_disk: &["foo/bar/something/specific"],
+            left: &["foo", "foo/bar", "foo/bar/something"],
+            ..base
+        },
+        Removal {
+            view: &["**", "!/a/c/y.txt"],
+            target_files: &["a/b/x.txt", "a/c/y.txt"],
+            on_disk: &["a/b", "a/c"],
+            emptied: EmptiedDirectories::Excluded,
+            left: &["a", "a/c"],
+            ..base
+        },
+        Removal {
+            emptied: EmptiedDirectories::Excluded,
+            left: &["a", "a/b"],
+            ..base
+        },
+    ];
+    for (index, case) in cases.iter().enumerate() {
+        let (left, _) = Box::pin(with_execution(directories_left(case))).await;
+        assert_eq!(left, case.left, "case {index}");
+    }
+}
+
+/// A write creates a directory ahead of what it holds only where the view keeps it and it holds no
+/// file or directory the view keeps: without a view, an empty directory; under `*.bat`, one holding
+/// only `.bat` files; under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/`, the directory
+/// `foo/bar/something`, which holds only the excluded `specific`. A directory holding a kept file or
+/// a kept directory, and one the view excludes, is not. Its entries are read only where it holds
+/// any, under a view that keeps it and doesn't hide everything below it, as `/a/**` does below `a`.
+#[tokio::test]
+async fn a_write_creates_a_directory_ahead_only_where_it_holds_nothing_kept() {
+    let files = &[
+        "a/b/x.bat",
+        "a/k.txt",
+        "c/d/y.bat",
+        "foo/bar/b.txt",
+        "foo/bar/something/specific/s.txt",
+    ];
+    let empty = &["e"];
+    // View, directory, created ahead, entries read.
+    let cases: &[(&[&str], &str, bool, bool)] = &[
+        (&[], "e", true, false),
+        (&[], "a", false, false),
+        (&[], "a/b", false, false),
+        (&["*.bat"], "a/b", true, true),
+        (&["*.bat"], "a", false, true),
+        (&["*.bat"], "c", false, true),
+        (&["*.bat"], "c/d", true, true),
+        (&["*.bat"], "e", true, false),
+        (&["/a/**"], "a", true, false),
+        (&["/a/"], "a", false, false),
+        (
+            &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            "foo",
+            false,
+            false,
+        ),
+        (
+            &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            "foo/bar",
+            false,
+            true,
+        ),
+        (
+            &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            "foo/bar/something",
+            true,
+            true,
+        ),
+    ];
+    step_counting::set_chain_step_counting(true);
+    Box::pin(with_execution(async {
+        for (view, directory, ahead, read) in cases {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository =
+                working_tree_repository_filtered(dir.path(), crate::helper::test_filter(&[], view))
+                    .await;
+            let state = tree_holding(&repository, files, empty).await;
+            let node_id = state
+                .locate_node_below(repository.clone(), ROOT_NODE, directory)
+                .await
+                .expect("the directory")
+                .identity()
+                .node;
+            let node = state
+                .node(repository.clone(), node_id)
+                .await
+                .expect("the node");
+            let path = relative(directory);
+            let states = repository.filter.exclusion_states(&path);
+            let before = step_counting::thread_walk_steps();
+
+            let created = creates_directory_ahead(
+                &repository.filter,
+                &state,
+                &repository,
+                node_id,
+                &node,
+                &path,
+                states,
+            )
+            .await
+            .expect("the entries");
+
+            assert_eq!(created, *ahead, "{directory} under {view:?}");
+            assert_eq!(
+                step_counting::thread_walk_steps() > before,
+                *read,
+                "{directory}'s entries read under {view:?}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// Under one view, a sync to another revision removes each directory its deletes leave empty
+/// that the view excludes, as cloning that revision does, and keeps one holding a local file, one
+/// the view keeps and one a write lands in. It tries no directory the view keeps, none beside a
+/// delete or a move's source the walk found a kept file beside, nor one above a directory that
+/// stays, and with no view it tries none. A directory added that the view excludes, which only
+/// what lands in it creates, keeps nothing above it, nor does one missing from the disk.
+#[tokio::test]
+async fn a_sync_under_one_view_removes_the_directories_cloning_does_not_create() {
+    let base = Removal {
+        view: &["/*/", "!/*/**/*.txt"],
+        target_files: &["a/b/y.bat", "top.txt"],
+        target_empty: &[],
+        deleted: &["a/b/x.txt"],
+        kept_beside: &[],
+        written: &[],
+        moved: &[],
+        on_disk: &["a/b"],
+        local_files: &[],
+        emptied: EmptiedDirectories::Unplaced,
+        left: &[],
+    };
+    let cases: [(Removal, &[&str]); 13] = [
+        (
+            Removal {
+                target_files: &["a/b/z.bat"],
+                deleted: &["a/x.txt", "a/b/c/y.txt"],
+                on_disk: &["a"],
+                ..base
+            },
+            &["a/b/c", "a/b", "a"],
+        ),
+        (
+            Removal {
+                target_files: &["a/sub/y.bat"],
+                deleted: &["a/x.txt"],
+                written: &["a/sub/"],
+                on_disk: &["a"],
+                ..base
+            },
+            &["a"],
+        ),
+        (
+            Removal {
+                view: &["/*/", "!/*/**/*.txt", "!/a/sub/"],
+                target_files: &["a/sub/y.bat"],
+                deleted: &["a/x.txt"],
+                written: &["a/sub/"],
+                on_disk: &["a"],
+                left: &["a"],
+                ..base
+            },
+            &[],
+        ),
+        (
+            Removal {
+                target_files: &["a/b/y.bat", "a/b/z.txt", "c/x.txt"],
+                deleted: &[],
+                moved: &[("a/b/x.txt", "c/x.txt")],
+                kept_beside: &["a/b/x.txt"],
+                on_disk: &["a/b", "c"],
+                local_files: &["a/b/z.txt"],
+                left: &["a", "a/b", "c"],
+                ..base
+            },
+            &[],
+        ),
+        (
+            Removal {
+                target_files: &["a/b/y.bat", "a/b/z.txt"],
+                kept_beside: &["a/b/x.txt"],
+                local_files: &["a/b/z.txt"],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &[],
+        ),
+        (Removal { ..base }, &["a/b", "a"]),
+        (
+            Removal {
+                target_files: &["a/b/c/y.bat", "a/k.bat"],
+                deleted: &["a/b/c/x.txt"],
+                on_disk: &["a/b/c"],
+                ..base
+            },
+            &["a/b/c", "a/b", "a"],
+        ),
+        (
+            Removal {
+                local_files: &["a/b/local.dat"],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &["a/b"],
+        ),
+        (
+            Removal {
+                view: &["/*/", "!/*/**/*.txt", "!/a/b/"],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &[],
+        ),
+        (
+            Removal {
+                view: &["/z/", "!/z/*.txt"],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &[],
+        ),
+        (
+            Removal {
+                written: &["a/b/z.txt"],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &[],
+        ),
+        (
+            Removal {
+                target_files: &["a/b/c/y.bat", "a/b/d/y.bat"],
+                deleted: &["a/b/c/x.txt", "a/b/d/x.txt"],
+                on_disk: &["a/b/c", "a/b/d"],
+                local_files: &["a/b/c/local.dat"],
+                left: &["a", "a/b", "a/b/c"],
+                ..base
+            },
+            &["a/b/d", "a/b/c"],
+        ),
+        (
+            Removal {
+                view: &[],
+                left: &["a", "a/b"],
+                ..base
+            },
+            &[],
+        ),
+    ];
+    for (index, (case, attempted)) in cases.iter().enumerate() {
+        let (left, tried) = Box::pin(with_execution(directories_left(case))).await;
+        assert!(
+            left == case.left && tried == *attempted,
+            "case {index}: left {left:?}, tried {tried:?}"
+        );
+    }
+}
+
+/// Under one view, the directories above a delete in a linked tree stay, as the link's mount
+/// does, also where the link leads back into the instance's own repository and the view excludes
+/// them.
+#[tokio::test]
+async fn a_sync_under_one_view_keeps_the_directories_above_a_delete_in_a_linked_tree() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let mut filter = Filter::default();
+        filter.view.add_exclusion("**").unwrap();
+        filter.view.add_inclusion("*.txt").unwrap();
+        let provider = Arc::new(TestFilesystemProvider::reading(dir.path()));
+        let repository =
+            working_tree_repository_over(dir.path(), filter, Some(provider.clone())).await;
+        let state = tree_holding(&repository, &["top.txt"], &[]).await;
+        std::fs::create_dir_all(dir.path().join("lnk/back/d")).unwrap();
+        let linked = Arc::new(repository.to_link_context(repository.id).await);
+        let changes = [file_delete_at(&linked, &state, "lnk/back/d/x.txt")];
+        let operation = repository.file_system().begin_operation().await.unwrap();
+
+        remove_emptied_directories(
+            &operation,
+            &repository,
+            &changes,
+            &RelativePath::new(),
+            &EmptiedDirectories::Unplaced,
+            &Arc::default(),
+        )
+        .await;
+
+        assert_eq!(
+            (
+                directories_below(dir.path()),
+                provider.empty_directory_removals.lock().clone()
+            ),
+            (
+                vec![
+                    "lnk".to_string(),
+                    "lnk/back".to_string(),
+                    "lnk/back/d".to_string()
+                ],
+                Vec::new()
+            )
+        );
+    }))
+    .await;
+}
+
+/// A move out of a directory the new view excludes leaves it empty, and the realize removes it
+/// once the move is done, with the directories above it.
+#[tokio::test]
+async fn a_view_change_removes_an_excluded_directory_a_move_empties() {
+    let case = Removal {
+        view: &["/old/", "!/old/sub/f.txt"],
+        target_files: &["new/f.txt"],
+        target_empty: &["old/sub"],
+        deleted: &[],
+        kept_beside: &[],
+        written: &[],
+        moved: &[("old/sub/f.txt", "new/f.txt")],
+        on_disk: &["old/sub", "new"],
+        local_files: &["new/f.txt"],
+        emptied: EmptiedDirectories::Target,
+        left: &["new"],
+    };
+    let (left, tried) = Box::pin(with_execution(directories_left(&case))).await;
+    assert_eq!(
+        (left, tried),
+        (
+            vec!["new".to_string()],
+            vec!["old/sub".to_string(), "old".to_string()]
+        )
+    );
+}
+
+/// Below a link's mount, a change of view removes the directories in the linked tree that the new
+/// view excludes, but not the mount, which stands for the link.
+#[tokio::test]
+async fn a_view_change_removes_directories_below_a_link_mount_but_not_the_mount() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let mut filter = Filter::default();
+        filter.view.add_exclusion("b/").unwrap();
+        let repository = working_tree_repository_filtered(dir.path(), filter).await;
+        let (state, _) =
+            linked_plugin_tree(&repository, SOURCE, &[("b/x.txt", b"x"), ("s.bat", b"s")]).await;
+        std::fs::create_dir_all(dir.path().join(SOURCE).join("b")).unwrap();
+        let changes = [file_delete_at(
+            &repository,
+            &state,
+            &format!("{SOURCE}/b/x.txt"),
+        )];
+        let operation = repository.file_system().begin_operation().await.unwrap();
+
+        remove_emptied_directories(
+            &operation,
+            &repository,
+            &changes,
+            &RelativePath::new(),
+            &EmptiedDirectories::Target,
+            &Arc::default(),
+        )
+        .await;
+
+        assert_eq!(directories_below(dir.path()), [PLUGIN, SOURCE]);
+    }))
+    .await;
+}
+
+/// Below a layer's mount, a change of view removes the directories the new view excludes, but not
+/// the mount, which stands for the layer.
+#[tokio::test]
+async fn a_view_change_removes_directories_below_a_layer_mount_but_not_the_mount() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let mut filter = Filter::default();
+        filter.view.add_exclusion("/layer/b/").unwrap();
+        let repository = working_tree_repository_filtered(dir.path(), filter).await;
+        let layered = tree_holding(&repository, &["src/b/x.txt", "src/c/y.txt"], &[]).await;
+        std::fs::create_dir_all(dir.path().join("layer/b")).unwrap();
+        let changes = [file_delete_at(&repository, &layered, "layer/b/x.txt")];
+        let operation = repository.file_system().begin_operation().await.unwrap();
+
+        remove_emptied_directories(
+            &operation,
+            &repository,
+            &changes,
+            &relative("layer"),
+            &EmptiedDirectories::Target,
+            &Arc::default(),
+        )
+        .await;
+
+        assert_eq!(directories_below(dir.path()), ["layer"]);
+    }))
+    .await;
+}
+
+/// A delete and an add of one file coalesce into a move that keeps the delete's mark of a kept file
+/// beside it.
+#[tokio::test]
+async fn a_coalesced_move_keeps_the_mark_of_a_kept_file_beside_its_source() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let state = State::new();
+        let identity = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        let mut delete = file_delete_at(&repository, &state, "a/x.txt");
+        delete.from.address.context = identity;
+        delete.flags = change::Flags::KeptBeside;
+        let mut add = file_delete_at(&repository, &state, "c/x.txt");
+        add.action = FileAction::Add;
+        std::mem::swap(&mut add.from, &mut add.to);
+        add.to.address.context = identity;
+        let mut changes = vec![delete, add];
+
+        state::detect_and_coalesce_moves(&mut changes);
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| (
+                    change.action,
+                    change.flags.contains(change::Flags::KeptBeside)
+                ))
+                .collect::<Vec<_>>(),
+            [(FileAction::Move, true)]
         );
     }))
     .await;
