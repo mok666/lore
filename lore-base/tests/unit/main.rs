@@ -6,10 +6,18 @@
 //! second time in test mode. A test that needs a process of its own goes in a
 //! separate `tests/*.rs` file instead.
 
+mod allocator;
 mod error;
 mod fs;
+mod log;
 mod retry;
 mod runtime;
 mod test_util;
 mod text;
+/// Shared with the runtime binaries in `tests/`.
+#[path = "../support/timer.rs"]
+mod timer;
+mod timestamp;
 mod types;
+mod units;
+mod wire_schema;

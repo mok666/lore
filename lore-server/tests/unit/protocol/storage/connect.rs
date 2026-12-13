@@ -5,6 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lore_revision::lore::RepositoryId;
+use lore_server::auth::jwt::AuthorizationToken;
+use lore_server::auth::jwt::TokenVerification;
+use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::RawToken;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -49,7 +52,7 @@ async fn test_handle() {
         message
             .handle_auth(
                 context.clone(),
-                Arc::new(None),
+                Arc::new(TokenVerification::Ignore),
                 Arc::new(AllowAllRepositoryAuthorizer),
             )
             .await
@@ -57,6 +60,48 @@ async fn test_handle() {
     );
 
     assert_eq!(repository, *context.get::<RepositoryId>().unwrap());
+}
+
+#[tokio::test]
+async fn trusting_unsigned_identity_names_the_caller_without_a_verified_token() {
+    let message = Connect {
+        repository: random::<RepositoryId>(),
+        auth_token: Some(lore_credential::unsigned_identity_token("alice").expect("encodes")),
+    };
+    let context = Arc::new(AttributeMap::default());
+
+    message
+        .handle_auth(
+            context.clone(),
+            Arc::new(TokenVerification::TrustUnsigned),
+            Arc::new(AllowAllRepositoryAuthorizer),
+        )
+        .await
+        .expect("an unsigned token is accepted");
+
+    assert_eq!(
+        context.get::<AuthorizationToken>().unwrap().identity(),
+        "alice"
+    );
+    assert!(context.get::<RawToken>().is_none());
+}
+
+#[tokio::test]
+async fn trusting_unsigned_identity_refuses_a_malformed_token() {
+    let message = Connect {
+        repository: random::<RepositoryId>(),
+        auth_token: Some("not.a.jwt".to_string()),
+    };
+
+    let error = message
+        .handle_auth(
+            Arc::new(AttributeMap::default()),
+            Arc::new(TokenVerification::TrustUnsigned),
+            Arc::new(AllowAllRepositoryAuthorizer),
+        )
+        .await
+        .expect_err("a malformed token is refused");
+    assert!(matches!(error, MessageHandleError::AuthorizationFailure(_)));
 }
 
 #[test]
@@ -81,7 +126,7 @@ async fn test_set_repository_already_set() {
         message
             .handle_auth(
                 context,
-                Arc::new(None),
+                Arc::new(TokenVerification::Ignore),
                 Arc::new(AllowAllRepositoryAuthorizer)
             )
             .await
@@ -107,11 +152,50 @@ async fn test_set_repository_already_set_value_matched() {
         message
             .handle_auth(
                 context,
-                Arc::new(None),
+                Arc::new(TokenVerification::Ignore),
                 Arc::new(AllowAllRepositoryAuthorizer)
             )
             .await
             .unwrap()
+    );
+}
+
+/// A reconnect naming a different repository is refused, and refusing it must
+/// leave the connection's existing identity alone.
+#[tokio::test]
+async fn a_rejected_reconnect_leaves_the_existing_token_alone() {
+    let established = random::<RepositoryId>();
+    let context = Arc::new(AttributeMap::default());
+    context.insert(established);
+    let original = AuthorizationToken {
+        user_id: "original".to_string(),
+        ..Default::default()
+    };
+    context.insert(original);
+
+    let message = Connect {
+        repository: random::<RepositoryId>(),
+        auth_token: Some("would-be-verified".to_string()),
+    };
+    let result = message
+        .handle_auth(
+            context.clone(),
+            Arc::new(TokenVerification::Ignore),
+            Arc::new(AllowAllRepositoryAuthorizer),
+        )
+        .await;
+
+    assert!(matches!(result, Err(MessageHandleError::AlreadyConnected)));
+    assert_eq!(
+        context
+            .get::<AuthorizationToken>()
+            .expect("token should survive a rejected reconnect")
+            .user_id,
+        "original",
+    );
+    assert_eq!(
+        *context.get::<RepositoryId>().expect("repository"),
+        established
     );
 }
 
@@ -129,7 +213,6 @@ mod authorized_connect {
     use lore_server::auth::jwk::JWKService;
     use lore_server::auth::jwk::JWKServiceError;
     use lore_server::auth::jwt::AuthorizationToken;
-    use lore_server::auth::jwt::DEFAULT_IDENTITY_CLAIM;
     use lore_server::auth::jwt::JwtVerifier;
     use lore_server::auth::jwt::ResourcePermission;
     use lore_server::authnz::repository_authorizer::AuthClientAuthorizer;
@@ -163,17 +246,17 @@ mod authorized_connect {
         }
     }
 
-    fn verifier() -> Arc<Option<JwtVerifier>> {
+    fn verifier() -> Arc<TokenVerification> {
         let mut jwk_service = MockTestJWKService::new();
         jwk_service
             .expect_get_key()
             .returning(|_| Ok((DecodingKey::from_secret(SIGNING_SECRET.as_ref()), ALGORITHM)));
-        Arc::new(Some(JwtVerifier {
+        Arc::new(TokenVerification::Verify(JwtVerifier {
             jwk_service: Arc::new(jwk_service),
             jwt_issuer: None,
             jwt_audience: Some(vec![TEST_AUDIENCE.to_string()]),
             jwt_typ: None,
-            identity_claim: DEFAULT_IDENTITY_CLAIM.to_string(),
+            exchange_issuer: None,
         }))
     }
 
@@ -206,7 +289,7 @@ mod authorized_connect {
 
     fn legacy_authorizer() -> Arc<dyn RepositoryAuthorizer> {
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ))
     }
 
@@ -232,8 +315,8 @@ mod authorized_connect {
             .get::<PartitionGrants>()
             .expect("enumerated grants must be exposed");
         assert_eq!(grants.repository_id, repository);
-        assert!(grants.grants.permits("migrate"));
-        assert!(!grants.grants.permits("obliterate"));
+        assert!(grants.grants.permits(Action::Migrate));
+        assert!(!grants.grants.permits(Action::Obliterate));
         assert_eq!(context.get::<RawToken>().unwrap().0, token);
         assert!(context.get::<AuthorizationToken>().is_some());
     }

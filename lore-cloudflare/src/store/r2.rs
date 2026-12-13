@@ -14,23 +14,25 @@
 //! script object answers without an object store — the same shape the Turso stores use for
 //! statements, and the reason neither store needs a docker container to be unit tested.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use aws_sdk_s3::config::Credentials;
-use aws_sdk_s3::config::SharedCredentialsProvider;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use bytes::Bytes;
-use lore_aws::SdkError;
+use lore_aws::aws::creds::Credentials;
+use lore_aws::aws::error::AwsCallError;
+use lore_aws::aws::error::S3ErrorCode;
+use lore_aws::aws::error::ServiceErrorCode;
+use lore_aws::aws::s3::ByteStream;
+use lore_aws::aws::s3::ObjectMetadata;
 use lore_aws::aws_error::AwsError;
 use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::HttpClientSettings;
+use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
+use lore_aws::s3::S3Error;
 use lore_aws::s3::S3Impl;
 use lore_storage::SlowDown;
 use lore_storage::StoreError;
@@ -252,7 +254,7 @@ pub struct R2Object {
     pub content_length: Option<usize>,
     /// The `x-amz-meta-*` pairs the object was written with. The fragment lives here rather than
     /// in a separate record, so a reader always sees the metadata of the bytes it is holding.
-    pub metadata: HashMap<String, String>,
+    pub metadata: ObjectMetadata,
     /// The payload, still on the wire.
     pub body: ByteStream,
 }
@@ -306,13 +308,13 @@ pub trait R2Client: Send + Sync {
         &self,
         key: &str,
         payload: Bytes,
-        metadata: HashMap<String, String>,
+        metadata: ObjectMetadata,
     ) -> Result<(), R2Error>;
 
     /// The object's metadata, without its body. An object that is not there is
     /// [`R2Error::NotFound`]; an object that is there but carries no fragment metadata is an empty
     /// map, which the store treats as damage rather than as absence.
-    async fn head_object(&self, key: &str) -> Result<HashMap<String, String>, R2Error>;
+    async fn head_object(&self, key: &str) -> Result<ObjectMetadata, R2Error>;
 
     async fn get_object(&self, key: &str) -> Result<R2Object, R2Error>;
 
@@ -343,22 +345,22 @@ pub async fn connect(settings: &R2Settings) -> Result<Arc<dyn R2Client>, R2Conne
         .validate()
         .map_err(|message| R2ConnectError(format!("the R2 settings are invalid: {message}")))?;
 
-    // The keys the deployment configured, and nothing else. There is no fallback to the SDK's own
-    // chain: on a machine with an instance profile, a fallback would silently read and write
-    // somebody else's bucket.
+    // The keys the deployment configured, and nothing else. There is no fallback to the default
+    // credential chain: on a machine with an instance profile, a fallback would silently read and
+    // write somebody else's bucket.
     let credentials = Credentials::new(
         settings.credentials().access_key_id(),
         settings.credentials().secret_access_key(),
         None,
         None,
-        "lore-cloudflare",
     );
 
     let http_settings = settings.http_settings();
 
     let s3 = AwsClientBuilder::builder()
         .with_http_settings(http_settings)
-        .with_credentials_provider(SharedCredentialsProvider::new(credentials))
+        .for_store(StoreKind::Immutable)
+        .with_static_credentials(credentials)
         .maybe_endpoint(settings.endpoint_url().map(|url| url.to_string()))
         .maybe_region(settings.region().map(|region| region.to_string()))
         .with_timeout_config(
@@ -367,7 +369,6 @@ pub async fn connect(settings: &R2Settings) -> Result<Arc<dyn R2Client>, R2Conne
                 .build(),
         )
         .build_config()
-        .await
         .with_slow_operation_threshold(settings.slow_operation_threshold_millis())
         .s3_with_path_style(settings.force_path_style())
         .ensure_bucket(settings.bucket())
@@ -411,7 +412,7 @@ impl R2Client for S3R2Client {
         &self,
         key: &str,
         payload: Bytes,
-        metadata: HashMap<String, String>,
+        metadata: ObjectMetadata,
     ) -> Result<(), R2Error> {
         let length = payload.len();
 
@@ -426,14 +427,14 @@ impl R2Client for S3R2Client {
             })
     }
 
-    async fn head_object(&self, key: &str) -> Result<HashMap<String, String>, R2Error> {
+    async fn head_object(&self, key: &str) -> Result<ObjectMetadata, R2Error> {
         let output = self
             .s3
             .head_object(&self.bucket, key)
             .await
             .map_err(|error| classify(&error))?;
 
-        Ok(output.metadata().cloned().unwrap_or_default())
+        Ok(output.metadata)
     }
 
     async fn get_object(&self, key: &str) -> Result<R2Object, R2Error> {
@@ -447,7 +448,7 @@ impl R2Client for S3R2Client {
             content_length: output
                 .content_length()
                 .and_then(|length| usize::try_from(length).ok()),
-            metadata: output.metadata().cloned().unwrap_or_default(),
+            metadata: output.metadata,
             body: output.body,
         })
     }
@@ -461,7 +462,7 @@ impl R2Client for S3R2Client {
     }
 }
 
-/// Which of the SDK's failures this is.
+/// Which of the S3 client's failures this is.
 ///
 /// The shapes mean different things and are not interchangeable. Reporting a failed read as
 /// not-found would tell a caller that content is absent when we merely failed to look, and a
@@ -475,22 +476,31 @@ impl R2Client for S3R2Client {
 ///
 /// This is a deliberate departure from the AWS store, which reports every S3 failure as
 /// `SlowDown`: a wrong key there is retried until the caller gives up.
-fn classify<E>(error: &AwsError<SdkError<E>>) -> R2Error
-where
-    E: ProvideErrorMetadata + Debug,
-{
-    let AwsError::AwsSdkError(sdk_error) = error else {
-        // The three remaining variants are DynamoDB batch bookkeeping and cannot be produced by
+fn classify(error: &S3Error) -> R2Error {
+    let AwsError::Aws(call_error) = error else {
+        // The remaining variants are DynamoDB batch bookkeeping and cannot be produced by
         // an S3 request, but they are not a "come back later" either.
         return R2Error::Failed(format!("{error:?}"));
     };
 
-    match &**sdk_error {
-        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => R2Error::SlowDown,
-        SdkError::ServiceError(service) => {
-            service_error(service.raw().status().as_u16(), service.err().code())
+    match call_error {
+        AwsCallError::Timeout
+        | AwsCallError::Transport(_)
+        | AwsCallError::Credentials {
+            transient: true, ..
+        } => R2Error::SlowDown,
+        AwsCallError::Service(service) => {
+            let code = match &service.code {
+                S3ErrorCode::NoSuchKey => Some("NoSuchKey"),
+                S3ErrorCode::NotFound => Some("NotFound"),
+                S3ErrorCode::Other(raw) if raw.as_str().is_empty() => None,
+                other => Some(other.as_str()),
+            };
+            service_error(service.status.as_u16(), code)
         }
-        _ => R2Error::Failed(format!("{sdk_error:?}")),
+        AwsCallError::Credentials { detail, .. } => {
+            R2Error::Failed(format!("R2 credentials failed: {detail}"))
+        }
     }
 }
 

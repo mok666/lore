@@ -49,6 +49,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use bytes::BytesMut;
 use libsql::Value;
+use lore_aws::aws::s3::ObjectMetadata;
 use lore_aws::store::object_metadata::ObjectMetadataError;
 use lore_aws::store::object_metadata::from_object_metadata;
 use lore_aws::store::object_metadata::to_object_metadata;
@@ -63,6 +64,7 @@ use lore_base::types::FragmentReference;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::TypedBytes;
+use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore as ImmutableStoreTrait;
 use lore_storage::Oversized;
 use lore_storage::StoreError;
@@ -70,7 +72,9 @@ use lore_storage::StoreGetData;
 use lore_storage::StoreMatch;
 use lore_storage::StoreMatchResult;
 use lore_storage::StoreObliterateStats;
+use lore_storage::immutable_store::CopyBehavior;
 use lore_storage::immutable_store::sanitise_fragment_behavior_flags;
+use lore_storage::local::store_lock::StoreGuard;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use tracing::debug;
@@ -940,9 +944,9 @@ impl CloudflareImmutableStore {
     /// this design exists to remove — and there is no separate record here to describe them from.
     fn fragment_from_object_metadata(
         hash: Hash,
-        metadata: &HashMap<String, String>,
+        metadata: &ObjectMetadata,
     ) -> Result<Fragment, StoreError> {
-        match from_object_metadata(Some(metadata)) {
+        match from_object_metadata(metadata) {
             Ok(fragment) => Ok(stored_durable(fragment)),
             Err(ObjectMetadataError::Absent) => {
                 warn!(%hash, "Stored object carries no fragment metadata");
@@ -1022,7 +1026,7 @@ impl CloudflareImmutableStore {
             }));
         }
 
-        let fragment = from_object_metadata(Some(&object.metadata));
+        let fragment = from_object_metadata(&object.metadata);
         if let Ok(fragment) = &fragment {
             lore_storage::validate_fragment_size(fragment)?;
         }
@@ -1229,6 +1233,11 @@ fn nonce_from_cell(column: &str, value: &Value) -> Result<[u8; NONCE_BYTES], Sto
 
 #[async_trait]
 impl ImmutableStoreTrait for CloudflareImmutableStore {
+    async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
+        // Remote store: no on-disk files to claim.
+        Ok(None)
+    }
+
     /// Durable storage for every tenant at once, so a payload is only ever served to the partition
     /// that holds an association for it.
     fn isolates_partitions(&self) -> bool {
@@ -1359,6 +1368,7 @@ impl ImmutableStoreTrait for CloudflareImmutableStore {
             match_made: StoreMatch::MatchFull,
             partition,
             payload: Some(payload),
+            content: None,
         })
     }
 
@@ -1505,8 +1515,8 @@ impl ImmutableStoreTrait for CloudflareImmutableStore {
         destination_partition: Partition,
         destination_context: Context,
         // R2 itself tracks the destination object's existence as the source of durability; the
-        // local-flag bookkeeping that `durable` controls is irrelevant here.
-        _durable: bool,
+        // local-flag and replication bookkeeping that `behavior` controls is irrelevant here.
+        _behavior: CopyBehavior,
     ) -> Result<(), StoreError> {
         // The destination tuple shares the source's hash but takes the caller's chosen context —
         // that is the only field the storage trait allows the caller to pivot on a copy.
@@ -1560,7 +1570,7 @@ impl ImmutableStoreTrait for CloudflareImmutableStore {
         Ok(())
     }
 
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, _options: FlushOptions) -> Result<(), StoreError> {
         // Every write has already been acknowledged by the service that holds it.
         Ok(())
     }

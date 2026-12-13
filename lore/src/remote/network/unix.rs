@@ -2,19 +2,11 @@
 // SPDX-License-Identifier: MIT
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use lore_error_set::prelude::*;
 
-use crate::remote::network::UdsAcceptError;
-use crate::remote::network::UdsConnectionError;
 use crate::remote::network::UdsListenerError;
-
-pub fn uds_supported() -> bool {
-    true
-}
 
 /// Directory holding this user's socket, for example `/run/user/1000/lore-1000`.
 ///
@@ -35,77 +27,19 @@ fn uds_sock_dir() -> PathBuf {
     base.join(format!("lore-{uid}"))
 }
 
-fn uds_sock_path(name: &str) -> PathBuf {
-    uds_sock_dir().join(name)
+/// The socket file for `name`, in this user's socket directory, beside which its claim's lock file
+/// lies. Never fails here; the result matches the Windows path, which can.
+#[lore_macro::test_pub]
+pub(super) fn uds_sock_path(name: &str) -> std::io::Result<PathBuf> {
+    Ok(uds_sock_dir().join(name))
 }
 
-pub struct UdsListener {
-    listener: UnixListener,
-    path: PathBuf,
-}
-
-impl UdsListener {
-    pub fn new(name: &str) -> Result<UdsListener, UdsListenerError> {
-        let dir = uds_sock_dir();
-        fs::create_dir_all(&dir)
-            .internal_with(|| format!("creating socket directory {}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .internal_with(|| format!("restricting socket directory {}", dir.display()))?;
-
-        let path = dir.join(name);
-
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                return Err(UdsListenerError::internal(format!(
-                    "another Lore service is already listening on {}",
-                    path.display()
-                )));
-            }
-            fs::remove_file(&path)
-                .internal_with(|| format!("removing stale socket {}", path.display()))?;
-        }
-
-        let listener =
-            UnixListener::bind(&path).internal_with(|| format!("binding {}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .internal_with(|| format!("restricting socket {}", path.display()))?;
-
-        Ok(Self { listener, path })
-    }
-
-    pub fn accept(&self) -> Result<UdsStream, UdsAcceptError> {
-        let (stream, _address) = self.listener.accept().internal("accept error")?;
-        Ok(UdsStream { stream })
-    }
-}
-
-impl Drop for UdsListener {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-pub struct UdsStream {
-    stream: UnixStream,
-}
-
-impl UdsStream {
-    pub fn writer(&mut self) -> &mut impl std::io::Write {
-        &mut self.stream
-    }
-
-    pub fn reader(&mut self) -> &mut impl std::io::Read {
-        &mut self.stream
-    }
-
-    pub fn try_clone(&self) -> std::io::Result<Self> {
-        self.stream.try_clone().map(|stream| Self { stream })
-    }
-
-    pub fn connect(name: &str) -> Result<UdsStream, UdsConnectionError> {
-        let path = uds_sock_path(name);
-        let stream = UnixStream::connect(&path)
-            .internal_with(|| format!("connecting to {}", path.display()))?;
-        Ok(Self { stream })
-    }
+/// Creates the socket's directory, which holds its claim's lock file too, for this user alone.
+pub(super) fn prepare_socket_directory() -> Result<(), UdsListenerError> {
+    let dir = uds_sock_dir();
+    fs::create_dir_all(&dir)
+        .internal_with(|| format!("creating socket directory {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .internal_with(|| format!("restricting socket directory {}", dir.display()))?;
+    Ok(())
 }

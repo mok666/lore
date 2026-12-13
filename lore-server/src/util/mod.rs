@@ -3,14 +3,18 @@
 pub mod cert_metrics;
 pub mod core_hop;
 pub mod local_store_monitor;
+pub mod shared_read;
 
 use lore_revision::interface::LoreGlobalArgs;
 
 use crate::auth::jwt::AuthorizationToken;
-use crate::auth::jwt::ResourcePermission;
 
 pub const REPLICATION_USER_ID: &str = "<replication-user>";
 
+/// A context for the call the current task serves.
+///
+/// The context carries the cancellation of the request being served, or, when called from a
+/// task that already runs under a request's context, the cancellation of that context.
 pub fn setup_execution(
     context_label: &'static str,
     correlation_id: String,
@@ -24,6 +28,9 @@ pub fn setup_execution(
         lore_revision::relay::EventDispatcher::no_dispatch(),
         user_id,
     );
+    if let Some(cancellation) = core_hop::request_cancellation() {
+        ctx = ctx.with_cancellation(cancellation);
+    }
     ctx.set_caller_state(std::sync::Arc::new(
         crate::execution_state::ServerExecutionState {
             span: tracing::Span::current(),
@@ -43,14 +50,4 @@ pub fn get_user_id_from_token_ref(maybe_token: Option<&AuthorizationToken>) -> S
 
 pub fn get_user_id_from_token(token: Option<AuthorizationToken>) -> String {
     get_user_id_from_token_ref(token.as_ref())
-}
-
-pub fn resources_from_token(token: Option<AuthorizationToken>) -> Vec<ResourcePermission> {
-    if let Some(token) = token
-        && let Some(resources) = token.resources
-    {
-        return resources;
-    }
-
-    Vec::new()
 }

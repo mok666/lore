@@ -1,16 +1,22 @@
 # Lore CLI command reference
 
-The `lore` command-line client drives every local and remote Lore operation: creating and cloning repositories, staging and committing revisions, branching, merging, and syncing with a Lore Server. This page catalogs every `lore` command and subcommand, with its arguments and flags.
+The `lore` command-line client drives every local and remote Lore operation: creating and cloning repositories, staging
+and committing revisions, branching, merging, and syncing with a Lore Server. This page catalogs every `lore` command
+and subcommand, with its arguments and flags.
 
-This page documents the command surface only. For a guided first run, see the [Quickstart](../tutorials/quickstart.md); to install the client, see [Install the Lore CLI](../how-to/install-lore-cli.md).
+This page documents the command surface only. For a guided first run, see the [Quickstart](../tutorials/quickstart.md);
+to install the client, see [Install the Lore CLI](../how-to/install-lore-cli.md).
 
-This page is generated from `lore --markdown-help` (CLI `0.10.1-nightly+1203`). Everything below the marker is generated — change the CLI, not this section. To regenerate in place (preserving this header), run from the repository root:
+This page is generated from `lore --markdown-help` (CLI `0.10.1-nightly+1281`). Everything below the marker is
+generated — change the CLI, not this section. To regenerate in place (preserving this header), run from the repository
+root:
 
 ```bash
 printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-commands.md; lore --markdown-help | tail -n +4; } )" > docs/reference/.cli.tmp && mv docs/reference/.cli.tmp docs/reference/lore-cli-commands.md
 ```
 
-`clap-markdown` ends its output with a blank line, which the quoted expansion strips. A subcommand carrying no help text renders as a trailing separator, which the whitespace hook rejects — write the help text rather than trimming the line.
+`clap-markdown` ends its output with a blank line, which the quoted expansion strips. A subcommand carrying no help text
+renders as a trailing separator, which the whitespace hook rejects — write the help text rather than trimming the line.
 
 <!-- BEGIN generated: lore --markdown-help -->
 
@@ -39,6 +45,9 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * [`lore repository instance`↴](#lore-repository-instance)
 * [`lore repository instance list`↴](#lore-repository-instance-list)
 * [`lore repository instance prune`↴](#lore-repository-instance-prune)
+* [`lore repository instance delete`↴](#lore-repository-instance-delete)
+* [`lore repository instance move`↴](#lore-repository-instance-move)
+* [`lore repository instance clone`↴](#lore-repository-instance-clone)
 * [`lore repository config`↴](#lore-repository-config)
 * [`lore repository config get`↴](#lore-repository-config-get)
 * [`lore repository update-path`↴](#lore-repository-update-path)
@@ -57,6 +66,8 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * [`lore branch merge resolve mine`↴](#lore-branch-merge-resolve-mine)
 * [`lore branch merge resolve theirs`↴](#lore-branch-merge-resolve-theirs)
 * [`lore branch merge abort`↴](#lore-branch-merge-abort)
+* [`lore branch merge conflicts`↴](#lore-branch-merge-conflicts)
+* [`lore branch merge conflicts list`↴](#lore-branch-merge-conflicts-list)
 * [`lore branch diff`↴](#lore-branch-diff)
 * [`lore branch archive`↴](#lore-branch-archive)
 * [`lore branch reset`↴](#lore-branch-reset)
@@ -118,6 +129,7 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * [`lore file reset`↴](#lore-file-reset)
 * [`lore file obliterate`↴](#lore-file-obliterate)
 * [`lore file history`↴](#lore-file-history)
+* [`lore file audit`↴](#lore-file-audit)
 * [`lore file diff`↴](#lore-file-diff)
 * [`lore file write`↴](#lore-file-write)
 * [`lore file hash`↴](#lore-file-hash)
@@ -160,12 +172,19 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore scope`↴](#lore-scope)
+* [`lore scope create`↴](#lore-scope-create)
+* [`lore scope info`↴](#lore-scope-info)
+* [`lore scope rename`↴](#lore-scope-rename)
+* [`lore scope archive`↴](#lore-scope-archive)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
 * [`lore service stop`↴](#lore-service-stop)
+* [`lore service status`↴](#lore-service-status)
 * [`lore service set-executable`↴](#lore-service-set-executable)
 * [`lore service set-use-automatically`↴](#lore-service-set-use-automatically)
+* [`lore service set-external-directory`↴](#lore-service-set-external-directory)
 * [`lore notification`↴](#lore-notification)
 * [`lore notification subscribe`↴](#lore-notification-subscribe)
 * [`lore completions`↴](#lore-completions)
@@ -193,7 +212,8 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * `status` — Show current repository status
 * `clone` — Clone a remote repository into the given path
 * `stage` — Stage changes for commit
-* `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by `lore stage` (no content is read or staged)
+* `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by `lore stage` (no content is read
+  or staged)
 * `unstage` — Unstage changes to a file or directory
 * `reset` — Reset changes to a file or directory
 * `diff` — Show differences between two revisions of a file
@@ -202,6 +222,7 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * `sync` — Synchronize to a repository state
 * `push` — Push commits to remote
 * `lock` — Lock file
+* `scope` — Manage the scopes of the repository
 * `service` — Manage the repository in a service process
 * `notification` — Notifications
 * `completions` — Generate terminal autocompletions
@@ -216,27 +237,42 @@ printf '%s\n' "$( { sed '/^<!-- BEGIN generated/q' docs/reference/lore-cli-comma
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
+* `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
+  using it; retry later. Once the instance is open, the command runs as without it
 * `--remote` — Use remote data
 * `--local` — Use local data
 * `--identity <IDENTITY>` — Use given identity
-* `--identity-token <token>` — Use given authentication token instead of one from the secure store. Acts as the identity the token was issued to
-* `--access-token <token>` — Use given authorization token instead of exchanging one with the authentication service
-* `--max-connections <MAX_CONNECTIONS>` — Set maximum number of parallel connections
+* `--identity-token <token>` — Use given authentication token instead of one from the secure store. Acts as the identity
+  the token was issued to. Read from `LORE_IDENTITY_TOKEN` when omitted. Unsafe: a value given here is visible to other
+  users in the process table and is kept in the shell history
+* `--access-token <token>` — Use given authorization token instead of exchanging one with the authentication service.
+  Read from `LORE_ACCESS_TOKEN` when omitted. Unsafe: a value given here is visible to other users in the process table
+  and is kept in the shell history
+* `--max-connections <MAX_CONNECTIONS>` — Set the number of parallel storage connections (default 1, at most 10; always
+  1 when `LORE_UDS_SOCKET` names a socket)
 * `--file-count-limit <count>` — Set maximum number of parallel files opened
 * `--file-size-limit <size>` — Set maximum total size in bytes of parallel files opened
 * `--compress-limit <count>` — Set maximum number of parallel compress operations
 * `--search-limit <SEARCH_LIMIT>` — Set maximum number of revisions to search when matching or finding revisions
 * `--search-nearest` — Set to search for nearest match when matching revisions
-* `--no-gc` — Prevent automatic incremental garbage collection for this command; it otherwise runs in the background on writes. `lore repository gc` always runs a full pass regardless
+* `--no-gc` — Prevent automatic incremental garbage collection for this command; it otherwise runs in the background on
+  writes. `lore repository gc` always runs a full pass regardless
+* `--no-background-flush` — Leave the local stores' background index writes, eviction's included, until the command
+  ends. In the Lore service, the background writes of every other command on the same store wait as well
 * `--sync-data` — Force sync data to storage media during flush
+* `--fast-flush` — Have the command's flushes write the local stores' index in place rather than replacing each of its
+  files through a temporary file. Faster where creating files is slow, but if the process stops or a write fails while a
+  file is being written, the store drops every entry that file held, including those of revisions and branches not yet
+  pushed
 * `--cache` — Cache fragment payloads fetched from remote in the local store
+* `--trust-remote` — Trust the remote as part of this machine's infrastructure: data fetched from it is not hash
+  verified. For machines where performance comes first, such as a build server streaming from a server in its own
+  backend
 * `--non-interactive` — Disable interactive prompts (e.g., per-link commit messages)
 * `--stats <level>` — Report what the operation cost: `--stats` for totals, `--stats=2` to add per-fragment detail
 
   Default value: `0`
 * `--event-interval <milliseconds>` — How often to emit progress events, in milliseconds
-
-
 
 ## `lore repository`
 
@@ -261,13 +297,13 @@ Repository commands
 * `config` — Read a configuration value
 * `update-path` — Update the stored path for this instance
 
-
-
 ## `lore repository status`
 
 Show current repository status.
 
-Reports the staged revision (if any) and the files currently marked dirty. No filesystem walk runs by default — pass `--scan` to walk the filesystem and refresh dirty flags. See `lore status --help` (top-level alias) for the full workflow.
+Reports the staged revision (if any) and the files currently marked dirty. No filesystem walk runs by default — pass
+`--scan` to walk the filesystem and refresh dirty flags. See `lore status --help` (top-level alias) for the full
+workflow.
 
 **Usage:** `lore repository status [OPTIONS] [PATH]...`
 
@@ -279,18 +315,23 @@ Reports the staged revision (if any) and the files currently marked dirty. No fi
 
 * `--scan` — Walk the filesystem under the given paths and reconcile every file against the current revision.
 
-   Detected modifications, adds, and deletes are marked dirty; stale dirty flags are cleared. The refreshed flags are persisted in the staged state so subsequent `lore stage` and `lore status` calls see an accurate picture without rescanning.
+  Detected modifications, adds, and deletes are marked dirty; stale dirty flags are cleared. The refreshed flags are
+  persisted in the staged state so subsequent `lore stage` and `lore status` calls see an accurate picture without
+  rescanning.
 
-   Without `--scan`, status reports only what is currently tracked: the staged revision (if any) plus files already marked dirty. Mark files individually with `lore dirty` for targeted updates, or pass `--scan` here for bulk reconciliation.
+  Without `--scan`, status reports only what is currently tracked: the staged revision (if any) plus files already
+  marked dirty. Mark files individually with `lore dirty` for targeted updates, or pass `--scan` here for bulk
+  reconciliation.
 * `--check-dirty` — Verify already-dirty files against the filesystem without a full scan.
 
-   Each file currently marked dirty is re-checked: one whose on-disk content still matches the tracked revision (same size, and same content when the modification time differs) has its dirty flag cleared and is dropped from the report, unless it is also staged. Adds, moves, copies, and deletes are always reported. The refreshed flags are persisted, so this requires write access.
+  Each file currently marked dirty is re-checked: one whose on-disk content still matches the tracked revision (same
+  size, and same content when the modification time differs) has its dirty flag cleared and is dropped from the report,
+  unless it is also staged. Adds, moves, copies, and deletes are always reported. The refreshed flags are persisted, so
+  this requires write access.
 * `--reset` — Drop the existing staged anchor before computing status. Combine with --scan to scan from a clean slate
 * `--revision-only` — Only show revision info, skip all diffs
 * `--count` — Count directories and files (staged state if present, else current revision; view-filtered)
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore repository info`
 
@@ -302,8 +343,6 @@ Get info about a repository
 
 * `<url>` — URL of repository
 
-
-
 ## `lore repository list`
 
 List repositories
@@ -314,8 +353,6 @@ List repositories
 
 * `<url>` — URL of remote
 
-
-
 ## `lore repository create`
 
 Create a repository in the given directory
@@ -324,32 +361,40 @@ Create a repository in the given directory
 
 ###### **Arguments:**
 
-* `<url>` — URL of repository. With --offline this is the repository name instead, and may be omitted to name it after the current directory
+* `<url>` — URL of repository. With --offline this is the repository name instead, and may be omitted to name it after
+  the current directory
 
 ###### **Options:**
 
 * `--description <description>` — Optional description of repository
 * `--id <id>` — Optional ID of repository
-* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory
+* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
 
   Possible values:
-  - `none`:
-    No virtual file system; files are materialized directly on disk
-  - `default`:
-    Use whichever VFS system is preferred based on the user's system
-  - `swfs`:
-    Use Epic's Split Write File System as the Virtual File System
+    - `none`:
+      No virtual file system; files are materialized directly on disk
+    - `default`:
+      Use whichever VFS system is preferred based on the user's system
+    - `swfs`:
+      Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
+      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
+      no remote
+    - `fuse`:
+      A writable virtual instance: a Linux FUSE mount served by the Lore service
 
-* `--use-shared-store` — Use the shared store rather than create a local immutable store
+* `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
-
-
 
 ## `lore repository clone`
 
 Clone a remote repository into the given path
+
+Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the new instance for working
+offline instead. With it, as with `--cache`, cloning into an instance that writes its files caches every file metadata
+block of the cloned revision, which staging and committing write to, so both work without the remote, and fails if it
+cannot. A bare or virtual instance writes no files and reads them from the remote when a command needs them.
 
 **Usage:** `lore repository clone [OPTIONS] <url> [path]`
 
@@ -363,34 +408,45 @@ Clone a remote repository into the given path
 * `--view <view>` — Optional client side view filter file
 * `--revision <revision>` — Optional revision to sync
 * `--branch <branch>` — Optional branch to sync (shorthand for a full revision specifier)
-* `--bare` — Clone without files, only fetch latest revision tree
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into place
-* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory
+* `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
+  cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
+  in it
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
+* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
 
   Possible values:
-  - `none`:
-    No virtual file system; files are materialized directly on disk
-  - `default`:
-    Use whichever VFS system is preferred based on the user's system
-  - `swfs`:
-    Use Epic's Split Write File System as the Virtual File System
+    - `none`:
+      No virtual file system; files are materialized directly on disk
+    - `default`:
+      Use whichever VFS system is preferred based on the user's system
+    - `swfs`:
+      Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
+      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
+      no remote
+    - `fuse`:
+      A writable virtual instance: a Linux FUSE mount served by the Lore service
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — File containing list of files to prefetch
-* `--use-shared-store` — Use the shared store rather than create a local immutable store
+* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
-* `--root-file <path>` — Root files for dependency-based selective clone (only clone these files and their dependencies)
-* `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based clone
-* `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based clone
+* `--root-file <path>` — Root files for dependency-based selective cloning (only clone these files and their
+  dependencies). A root file inside a link is skipped. Don't commit after merging, reverting or cherry-picking in such
+  an instance: the commit can delete a directory the instance never had on disk, with everything in it
+* `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based cloning
+* `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based cloning
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
 
-
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
 
 ## `lore repository delete`
 
@@ -401,8 +457,6 @@ Delete a repository
 ###### **Arguments:**
 
 * `<url>` — URL of repository, or a bare name or ID resolved against this repository's remote
-
-
 
 ## `lore repository verify`
 
@@ -420,8 +474,6 @@ Verify repository state consistency
 * `--path <path>` — Optional path in the repository to start verification from (for state verification)
 * `--heal` — Attempt to heal discrepancies found in a new staged state
 
-
-
 ## `lore repository verify state`
 
 Verify repository state consistency (default)
@@ -432,8 +484,6 @@ Verify repository state consistency (default)
 
 * `--path <path>` — Optional path in the repository to start verification from
 * `--heal` — Attempt to heal discrepancies found in a new staged state
-
-
 
 ## `lore repository verify fragment`
 
@@ -450,8 +500,6 @@ Verify a specific fragment in the local store
 * `--context <CONTEXT>` — Context part of the address to verify
 * `--heal` — Attempt to heal if verification fails (remote only)
 
-
-
 ## `lore repository dump`
 
 Dump repository state information
@@ -464,15 +512,11 @@ Dump repository state information
 * `--revision <revision>` — Optional revision to dump
 * `--max-depth <max-depth>` — Optional max depth of tree dump
 
-
-
 ## `lore repository gc`
 
 Run a full garbage collection pass on the local repository store
 
 **Usage:** `lore repository gc`
-
-
 
 ## `lore repository store`
 
@@ -484,8 +528,6 @@ Access the repository data store
 
 * `immutable` — Operations on the immutable store
 
-
-
 ## `lore repository store immutable`
 
 Operations on the immutable store
@@ -495,8 +537,6 @@ Operations on the immutable store
 ###### **Subcommands:**
 
 * `query` — Query the store
-
-
 
 ## `lore repository store immutable query`
 
@@ -512,8 +552,6 @@ Query the store
 
 * `--recurse` — Recurse into subfragments
 
-
-
 ## `lore repository metadata`
 
 Repository metadata operations
@@ -526,8 +564,6 @@ Repository metadata operations
 * `set` — Set metadata on the repository
 * `clear` — Clear metadata from the repository
 
-
-
 ## `lore repository metadata get`
 
 Get metadata from the repository (omit key to list all)
@@ -537,8 +573,6 @@ Get metadata from the repository (omit key to list all)
 ###### **Arguments:**
 
 * `<key>` — Attribute to get (omit to list all)
-
-
 
 ## `lore repository metadata set`
 
@@ -555,8 +589,6 @@ Set metadata on the repository
 * `--binary` — Indicator that values are paths to binary files
 * `--numeric` — Indicator that values are numeric (u64)
 
-
-
 ## `lore repository metadata clear`
 
 Clear metadata from the repository
@@ -567,8 +599,6 @@ Clear metadata from the repository
 
 * `<keys>` — Keys to clear (omit to clear all user-defined keys)
 
-
-
 ## `lore repository instance`
 
 Instance management
@@ -577,26 +607,80 @@ Instance management
 
 ###### **Subcommands:**
 
-* `list` — List all registered instances for this repository
-* `prune` — Remove stale instance entries: paths that no longer exist, paths that hold no checkout, and paths that now hold a different instance. An SWFS instance is kept while its `.lore` remains in the global data directory, even when it is not mounted
-
-
+* `list` — List the registered instances of this repository that the local store can read
+* `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
+  hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
+  is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
+  external directory can't be checked, as while the external root is unavailable
+* `delete` — Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete
+  associated directories
+* `move` — Move the current instance to a new path
+* `clone` — Clone the current instance to a new path as an instance of its own, on the same revision, branch and staged
+  state. The new instance shares the instance's data blocks, and cloning is refused where the destination's filesystem
+  or volume cannot share them unless --allow-copy is given. A FUSE instance on Linux is cloned into a FUSE instance the
+  service mounts at the path, copying only its Lore directory and local changes, which the volume of the external root
+  holds. The instance must use a shared store, and the path must not be inside another instance. While cloning runs,
+  commands on the instance, and commands from other processes on every instance over the store, wait for it where they
+  open the store. An instance delete waits too, since it opens the store to deregister the instance before it removes
+  any file. An instance move renames an on-disk instance before it opens the store, so a move makes cloning fail, or on
+  Windows is refused while cloning lists one of its directories
 
 ## `lore repository instance list`
 
-List all registered instances for this repository
+List the registered instances of this repository that the local store can read
 
 **Usage:** `lore repository instance list`
 
-
-
 ## `lore repository instance prune`
 
-Remove stale instance entries: paths that no longer exist, paths that hold no checkout, and paths that now hold a different instance. An SWFS instance is kept while its `.lore` remains in the global data directory, even when it is not mounted
+Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now hold a
+different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance is kept
+while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose external
+directory can't be checked, as while the external root is unavailable
 
 **Usage:** `lore repository instance prune`
 
+## `lore repository instance delete`
 
+Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete associated
+directories
+
+**Usage:** `lore repository instance delete`
+
+## `lore repository instance move`
+
+Move the current instance to a new path
+
+**Usage:** `lore repository instance move <target-path>`
+
+###### **Arguments:**
+
+* `<target-path>` — Target path to move the instance to
+
+## `lore repository instance clone`
+
+Clone the current instance to a new path as an instance of its own, on the same revision, branch and staged state. The
+new instance shares the instance's data blocks, and cloning is refused where the destination's filesystem or volume
+cannot share them unless --allow-copy is given. A FUSE instance on Linux is cloned into a FUSE instance the service
+mounts at the path, copying only its Lore directory and local changes, which the volume of the external root holds. The
+instance must use a shared store, and the path must not be inside another instance. While cloning runs, commands on the
+instance, and commands from other processes on every instance over the store, wait for it where they open the store. An
+instance delete waits too, since it opens the store to deregister the instance before it removes any file. An instance
+move renames an on-disk instance before it opens the store, so a move makes cloning fail, or on Windows is refused while
+cloning lists one of its directories
+
+**Usage:** `lore repository instance clone [OPTIONS] <target-path>`
+
+###### **Arguments:**
+
+* `<target-path>` — Path to create the new instance at; it must not exist, and must be on the instance's volume for the
+  new instance to share its data blocks
+
+###### **Options:**
+
+* `--allow-copy` — Copy the instance's files where the new instance cannot share their data blocks, rather than
+  refusing. A copy takes as long as writing every file, and commands wait for it as they wait while any instance is
+  cloned
 
 ## `lore repository config`
 
@@ -608,8 +692,6 @@ Read a configuration value
 
 * `get` — Get a configuration value
 
-
-
 ## `lore repository config get`
 
 Get a configuration value
@@ -620,15 +702,11 @@ Get a configuration value
 
 * `<KEY>` — The configuration key to read
 
-
-
 ## `lore repository update-path`
 
 Update the stored path for this instance
 
 **Usage:** `lore repository update-path`
-
-
 
 ## `lore branch`
 
@@ -638,13 +716,15 @@ Branch commands
 
 ###### **Subcommands:**
 
-* `list` — List available branches
+* `list` — List the local branches, or the remote's branches with `--remote`
 * `info` — Get info about the given branch
 * `create` — Create a new branch
 * `switch` — Switch to a different branch
 * `push` — Push commits to remote
 * `merge` — Merge two branches
-* `diff` — Diff two branches using the common ancestor base revision Will calculate the set of changes between source branch latest revision and the base revision that is not in the set of changes between the target branch latest revision and the base revision
+* `diff` — Diff two branches using the common ancestor base revision Will calculate the set of changes between source
+  branch latest revision and the base revision that is not in the set of changes between the target branch latest
+  revision and the base revision
 * `archive` — Archive an existing branch
 * `reset` — Reset local latest pointer for a branch
 * `protect` — Protect a branch from direct pushes
@@ -652,19 +732,15 @@ Branch commands
 * `latest` — Branch latest related commands
 * `metadata` — Branch metadata operations
 
-
-
 ## `lore branch list`
 
-List available branches
+List the local branches, or the remote's branches with `--remote`
 
 **Usage:** `lore branch list [OPTIONS]`
 
 ###### **Options:**
 
 * `--archived` — Include archived local branches
-
-
 
 ## `lore branch info`
 
@@ -675,8 +751,6 @@ Get info about the given branch
 ###### **Arguments:**
 
 * `<branch>` — Name of the branch
-
-
 
 ## `lore branch create`
 
@@ -691,8 +765,11 @@ Create a new branch
 ###### **Options:**
 
 * `--id <id>` — Optional explicit branch ID (hex-encoded 16-byte identifier)
-
-
+* `--scope <id|name>` — Scope to create the branch in, by ID or by the name of a live scope, which the remote is asked
+  for. Without it a new branch inherits the scope of its parent, and an archived branch that `--id` restores keeps its
+  scope. Push a branch created with `--scope` before the branches created off it: a branch the remote creates takes the
+  scope of the nearest branch of its stack the remote holds, and keeps it. A server that predates scopes fails the
+  create as unsupported, and puts a branch whose first push it receives in the default scope
 
 ## `lore branch switch`
 
@@ -710,9 +787,9 @@ Switch to a different branch
 * `--dry-run` — Do a dry run sync and only report what changes would be done, do not change anything in the file system
 * `--local` — Keep last local latest revision, do not sync latest revision from remote (implied by offline mode)
 * `--reset` — Reset any local modified files to match the incoming revision
-* `--bare` — Only update anchor tracking without modifying or verifying files, useful for bare repositories
-
-
+* `--bare` — Only update anchor tracking without modifying or verifying files, useful for bare repositories. Don't
+  commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance
+  never had on disk, with everything in it
 
 ## `lore branch push`
 
@@ -727,8 +804,6 @@ Push commits to remote
 ###### **Options:**
 
 * `--fast-forward-merge` — Allow the server to fast-forward merge if the target branch head has moved
-
-
 
 ## `lore branch merge`
 
@@ -745,6 +820,7 @@ Merge two branches
 * `restart` — Restart the merge, resetting the current merge state
 * `resolve` — Resolves the merge
 * `abort` — Abort a merge process
+* `conflicts` — Conflicts held by the merge in progress
 
 ###### **Arguments:**
 
@@ -754,9 +830,8 @@ Merge two branches
 
 * `--id <branch-id>` — ID of the source branch to merge into the current branch
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the merge
-* `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
-
-
+* `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
+  Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
 
 ## `lore branch merge unresolve`
 
@@ -771,8 +846,6 @@ Marks the merge unresolved
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore branch merge into`
 
@@ -790,9 +863,9 @@ Merge into branch
 * `--id <branch-id>` — ID of the target branch to merge the current branch into
 * `--link <LINK>` — Merge only a specific linked repository at the given mount path
 * `--ignore-links` — Merge only the main repository, skipping all linked repositories
-* `--inherit-metadata <KEY>` — Carry this metadata key from the current branch onto the revision created on the target branch. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
-
-
+* `--inherit-metadata <KEY>` — Carry this metadata key from the current branch onto the revision created on the target
+  branch. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not
+  given
 
 ## `lore branch merge start`
 
@@ -809,12 +882,12 @@ Start a merge process
 * `--id <branch-id>` — ID of the source branch to merge into the current branch
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the merge
 * `--no-commit` — Disable auto commits even if no conflicts arise from the merge
-* `--dry-run` — Do a dry run merge start and only report what changes would be done, do not change anything in the file system
+* `--dry-run` — Do a dry run merge start and only report what changes would be done, do not change anything in the file
+  system
 * `--link <LINK>` — Merge only a specific linked repository at the given mount path
 * `--ignore-links` — Merge only the main repository, skipping all linked repositories
-* `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
-
-
+* `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
+  Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
 
 ## `lore branch merge restart`
 
@@ -829,8 +902,6 @@ Restart the merge, resetting the current merge state
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore branch merge resolve`
 
@@ -852,8 +923,6 @@ Resolves the merge
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore branch merge resolve mine`
 
 Resolve using my changes
@@ -867,8 +936,6 @@ Resolve using my changes
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore branch merge resolve theirs`
 
@@ -884,8 +951,6 @@ Resolve using their changes
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore branch merge abort`
 
 Abort a merge process
@@ -897,11 +962,27 @@ Abort a merge process
 * `--link <LINK>` — Abort only a specific linked repository merge at the given mount path
 * `--ignore-links` — Abort only the main repository merge, keeping link pin updates
 
+## `lore branch merge conflicts`
 
+Conflicts held by the merge in progress
+
+**Usage:** `lore branch merge conflicts <COMMAND>`
+
+###### **Subcommands:**
+
+* `list` — List every conflict the merge still holds
+
+## `lore branch merge conflicts list`
+
+List every conflict the merge still holds
+
+**Usage:** `lore branch merge conflicts list`
 
 ## `lore branch diff`
 
-Diff two branches using the common ancestor base revision Will calculate the set of changes between source branch latest revision and the base revision that is not in the set of changes between the target branch latest revision and the base revision
+Diff two branches using the common ancestor base revision Will calculate the set of changes between source branch latest
+revision and the base revision that is not in the set of changes between the target branch latest revision and the base
+revision
 
 **Usage:** `lore branch diff [OPTIONS] <target>`
 
@@ -913,8 +994,6 @@ Diff two branches using the common ancestor base revision Will calculate the set
 
 * `--source <source>` — Name of the source branch
 * `--auto-resolve` — Attempt to auto resolve conflicts if true
-
-
 
 ## `lore branch archive`
 
@@ -933,8 +1012,6 @@ Archive an existing branch
 * `--include-links` — Also archive the branch in every configured link
 * `--link <path>` — Also archive the branch in the link at the given mount path
 
-
-
 ## `lore branch reset`
 
 Reset local latest pointer for a branch
@@ -949,8 +1026,6 @@ Reset local latest pointer for a branch
 
 * `--branch <branch>` — Branch to reset, or the current branch if not set
 
-
-
 ## `lore branch protect`
 
 Protect a branch from direct pushes
@@ -960,8 +1035,6 @@ Protect a branch from direct pushes
 ###### **Arguments:**
 
 * `<branch>` — Name of the branch to protect
-
-
 
 ## `lore branch unprotect`
 
@@ -973,8 +1046,6 @@ Remove push protection from a branch
 
 * `<branch>` — Name of the branch to unprotect
 
-
-
 ## `lore branch latest`
 
 Branch latest related commands
@@ -984,8 +1055,6 @@ Branch latest related commands
 ###### **Subcommands:**
 
 * `list` — List previous latest pointers of a branch
-
-
 
 ## `lore branch latest list`
 
@@ -1001,8 +1070,6 @@ List previous latest pointers of a branch
 
 * `--branch <branch>` — Branch to query
 
-
-
 ## `lore branch metadata`
 
 Branch metadata operations
@@ -1014,8 +1081,6 @@ Branch metadata operations
 * `get` — Get metadata from the branch (omit key to list all)
 * `set` — Set metadata on the branch
 * `clear` — Clear metadata from the branch
-
-
 
 ## `lore branch metadata get`
 
@@ -1030,8 +1095,6 @@ Get metadata from the branch (omit key to list all)
 ###### **Options:**
 
 * `--branch <branch>` — Branch name (uses current branch if not specified)
-
-
 
 ## `lore branch metadata set`
 
@@ -1049,8 +1112,6 @@ Set metadata on the branch
 * `--numeric` — Indicator that values are numeric (u64)
 * `--branch <branch>` — Branch name (uses current branch if not specified)
 
-
-
 ## `lore branch metadata clear`
 
 Clear metadata from the branch
@@ -1064,8 +1125,6 @@ Clear metadata from the branch
 ###### **Options:**
 
 * `--branch <branch>` — Branch name (uses current branch if not specified)
-
-
 
 ## `lore revision`
 
@@ -1088,8 +1147,6 @@ Revision commands
 * `revert` — Revert a revision from the currently synced revision
 * `metadata` — Manage metadata of a given revision
 
-
-
 ## `lore revision history`
 
 List revisions of a repository
@@ -1102,12 +1159,11 @@ List revisions of a repository
 
 ###### **Options:**
 
-* `--revision <revision>` — Start listing from the specified revision. If not specified, start listing from the current branch latest revision
+* `--revision <revision>` — Start listing from the specified revision. If not specified, start listing from the current
+  branch latest revision
 * `--branch <branch>` — Show branch revisions
 * `--only-branch` — Stop when reaching a revision on a different branch (includes the branch point revision)
 * `--oneline` — Output each revision on one line only
-
-
 
 ## `lore revision info`
 
@@ -1124,8 +1180,6 @@ Get info about a revision
 * `--delta` — Show delta information
 * `--metadata` — Show file metadata information
 
-
-
 ## `lore revision commit`
 
 Commit the staged state
@@ -1141,9 +1195,8 @@ Commit the staged state
 * `--link <LINK>` — Commit only changes in this linked repository (mount path relative to repo root)
 * `--link-message <PATH>` — Per-link commit message. Takes two values: <path> <message>. Can be specified multiple times
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
-* `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple times
-
-
+* `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
+  times
 
 ## `lore revision amend`
 
@@ -1155,8 +1208,6 @@ Amend the latest commit's message
 
 * `<MESSAGE>` — Commit message
 
-
-
 ## `lore revision sync`
 
 Synchronize to a given state of a repository
@@ -1167,21 +1218,26 @@ Synchronize to a given state of a repository
 
 ###### **Arguments:**
 
-* `<revision>` — Revision to synchronize to: a whole hash signature, `[branch]@<number>`, `[branch]@LATEST`, or `<branch>@<hash>`. The `@` is optional, a target given without it applying to the branch you are on. A revision identifies the branch it was created on, and syncing moves onto that branch. A branch point can also identify the child branch by naming that child branch
+* `<revision>` — Revision to synchronize to: a whole hash signature, `[branch]@<number>`, `[branch]@LATEST`, or
+  `<branch>@<hash>`. The `@` is optional, a target given without it applying to the branch you are on. A revision
+  identifies the branch it was created on, and syncing moves onto that branch. A branch point can also identify the
+  child branch by naming that child branch
 
 ###### **Options:**
 
 * `--forward-changes` — Fast forward any local changes if syncing to a local revision
 * `--reset` — Reset any local modified files to match the incoming revision
-* `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their dependencies)
+* `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
+  dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
+  commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance
+  never had on disk, with everything in it
 * `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based sync
 * `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based sync
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
-* `--view <file>` — View filter file to leave the working files materialized under, changing which subset of the repository is on disk. Without it the instance keeps the view it holds
-
-
+* `--view <file>` — View filter file to leave the working files materialized under, changing which subset of the
+  repository is on disk. Without it the instance keeps the view it holds
 
 ## `lore revision bisect`
 
@@ -1193,8 +1249,6 @@ Binary search for a change introduced between start (exclusive) and end (inclusi
 
 * `--start <start_revision>` — The latest revision known to not have the change
 * `--end <end_revision>` — The earliest revision known to have the change
-
-
 
 ## `lore revision diff`
 
@@ -1212,8 +1266,6 @@ Diff two revisions
 * `--path <PATH>` — Optional path in repository
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision find`
 
 Find revision
@@ -1224,8 +1276,6 @@ Find revision
 
 * `metadata` — Find revision by metadata
 * `number` — Find revision by number
-
-
 
 ## `lore revision find metadata`
 
@@ -1238,8 +1288,6 @@ Find revision by metadata
 * `<key>` — Metadata key to search for
 * `<value>` — Metadata value to match with
 
-
-
 ## `lore revision find number`
 
 Find revision by number
@@ -1250,8 +1298,6 @@ Find revision by number
 
 * `<NUMBER>` — Revision number to search for
 
-
-
 ## `lore revision restore`
 
 Restore current revision as latest revision
@@ -1261,8 +1307,6 @@ Restore current revision as latest revision
 ###### **Arguments:**
 
 * `<MESSAGE>` — Commit message
-
-
 
 ## `lore revision cherry-pick`
 
@@ -1286,9 +1330,8 @@ Cherry-pick a revision onto the currently synced revision
 
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the cherry-pick
 * `--no-commit` — Disable auto commits even if no conflicts arise from the cherry-pick
-* `--inherit-metadata <KEY>` — Carry this metadata key from the picked revision onto the revision this creates. Repeatable. Pass `*` to carry every key that is not reserved to the cherry-pick itself. Carries nothing when not given
-
-
+* `--inherit-metadata <KEY>` — Carry this metadata key from the picked revision onto the revision this creates.
+  Repeatable. Pass `*` to carry every key that is not reserved to the cherry-pick itself. Carries nothing when not given
 
 ## `lore revision cherry-pick unresolve`
 
@@ -1304,8 +1347,6 @@ Marks the cherry-pick unresolved
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision cherry-pick restart`
 
 Restart the cherry-pick, resetting the current cherry-pick state
@@ -1319,8 +1360,6 @@ Restart the cherry-pick, resetting the current cherry-pick state
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore revision cherry-pick resolve`
 
@@ -1342,8 +1381,6 @@ Resolve conflicts
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision cherry-pick resolve mine`
 
 Resolve using my changes
@@ -1357,8 +1394,6 @@ Resolve using my changes
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore revision cherry-pick resolve theirs`
 
@@ -1374,15 +1409,11 @@ Resolve using the incoming changes
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision cherry-pick abort`
 
 Abort a cherry-pick
 
 **Usage:** `lore revision cherry-pick abort`
-
-
 
 ## `lore revision revert`
 
@@ -1407,8 +1438,6 @@ Revert a revision from the currently synced revision
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the revert
 * `--no-commit` — Disable auto commits even if no conflicts arise from the revert
 
-
-
 ## `lore revision revert unresolve`
 
 Marks the revert unresolved
@@ -1423,8 +1452,6 @@ Marks the revert unresolved
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision revert restart`
 
 Restart the revert, resetting the current revert state
@@ -1438,8 +1465,6 @@ Restart the revert, resetting the current revert state
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore revision revert resolve`
 
@@ -1461,8 +1486,6 @@ Resolve conflicts
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision revert resolve mine`
 
 Resolve using my changes
@@ -1476,8 +1499,6 @@ Resolve using my changes
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file
-
-
 
 ## `lore revision revert resolve theirs`
 
@@ -1493,15 +1514,11 @@ Resolve using the incoming changes
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore revision revert abort`
 
 Abort a revert
 
 **Usage:** `lore revision revert abort`
-
-
 
 ## `lore revision metadata`
 
@@ -1515,15 +1532,11 @@ Manage metadata of a given revision
 * `get` — Get metadata from a revision
 * `set` — Set metadata on for a staged revision
 
-
-
 ## `lore revision metadata clear`
 
 Clear metadata for a staged revision
 
 **Usage:** `lore revision metadata clear`
-
-
 
 ## `lore revision metadata get`
 
@@ -1539,8 +1552,6 @@ Get metadata from a revision
 
 * `--revision <revision>` — Revision to get metadata for
 
-
-
 ## `lore revision metadata set`
 
 Set metadata on for a staged revision
@@ -1555,8 +1566,6 @@ Set metadata on for a staged revision
 
 * `--binary` — Indicator that values are paths to files
 
-
-
 ## `lore file`
 
 File commands
@@ -1567,18 +1576,18 @@ File commands
 
 * `info` — Get info about the given file or directory
 * `metadata` — Manage metadata of a given file or directory
-* `dependency` — Manage file dependencies
+* `dependency` — Manage file dependencies of files outside links
 * `stage` — Stage changes for commit
-* `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no content is read or staged)
+* `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no
+  content is read or staged)
 * `unstage` — Unstage changes to a file or directory
 * `reset` — Reset changes to a path or file to the current revision, discarding your local changes
 * `obliterate` — Obliterate a file or fragment
 * `history` — List revisions of a file
+* `audit` — Attribute each line of a file to the revision that last changed it
 * `diff` — Show differences between two revisions of a file
 * `write` — Write data to a specific location
 * `hash` — Hash a local file
-
-
 
 ## `lore file info`
 
@@ -1597,8 +1606,6 @@ Get info about the given file or directory
 * `--local` — If given, calculate the local file system size and hash based on the current local filter
 * `--filtered` — If given, calculate the repository size based on the current local filter
 
-
-
 ## `lore file metadata`
 
 Manage metadata of a given file or directory
@@ -1611,8 +1618,6 @@ Manage metadata of a given file or directory
 * `get` — Get metadata from a file
 * `set` — Set metadata on for a staged file
 
-
-
 ## `lore file metadata clear`
 
 Clear metadata for a staged file
@@ -1622,8 +1627,6 @@ Clear metadata for a staged file
 ###### **Arguments:**
 
 * `<PATH>` — File path to clear metadata for
-
-
 
 ## `lore file metadata get`
 
@@ -1640,8 +1643,6 @@ Get metadata from a file
 
 * `--revision <revision>` — Revision to get metadata for
 
-
-
 ## `lore file metadata set`
 
 Set metadata on for a staged file
@@ -1657,11 +1658,9 @@ Set metadata on for a staged file
 
 * `--binary` — Indicator that values are paths to files
 
-
-
 ## `lore file dependency`
 
-Manage file dependencies
+Manage file dependencies of files outside links
 
 **Usage:** `lore file dependency <COMMAND>`
 
@@ -1670,8 +1669,6 @@ Manage file dependencies
 * `add` — Add dependency edges from a source file to one or more dependency files
 * `remove` — Remove dependency edges from a source file to one or more dependency files
 * `list` — List dependencies or dependents for files
-
-
 
 ## `lore file dependency add`
 
@@ -1689,8 +1686,6 @@ Add dependency edges from a source file to one or more dependency files
 * `--tag <tag>` — Tags to apply to all added dependency edges
 * `--force` — Skip cycle detection
 
-
-
 ## `lore file dependency remove`
 
 Remove dependency edges from a source file to one or more dependency files
@@ -1705,8 +1700,6 @@ Remove dependency edges from a source file to one or more dependency files
 ###### **Options:**
 
 * `--tag <tag>` — Remove only specific tags instead of entire edges
-
-
 
 ## `lore file dependency list`
 
@@ -1728,17 +1721,19 @@ List dependencies or dependents for files
   Default value: `0`
 * `--revision <revision>` — Revision to query (defaults to staged/current)
 
-
-
 ## `lore file stage`
 
 Stage changes for commit.
 
-Directory paths (including `.`) stage only files already marked dirty under that directory; clean or unmarked files are skipped. Mark files first with `lore file dirty` (or `lore status --scan` to reconcile dirty flags in bulk), or pass `--scan` here to walk the filesystem and stage in one pass.
+Directory paths (including `.`) stage only files already marked dirty under that directory; clean or unmarked files are
+skipped. Mark files first with `lore file dirty` (or `lore status --scan` to reconcile dirty flags in bulk), or pass
+`--scan` here to walk the filesystem and stage in one pass.
 
-Specific file paths are checked against the filesystem and staged if content differs from the current revision, regardless of their dirty flag.
+Specific file paths are checked against the filesystem and staged if content differs from the current revision,
+regardless of their dirty flag.
 
-`--scan` walks the filesystem under the given paths, marks every detected modification/add/delete dirty, and stages them in one step.
+`--scan` walks the filesystem under the given paths, marks every detected modification/add/delete dirty, and stages them
+in one step.
 
 **Usage:** `lore file stage [OPTIONS] <paths|--targets <file>>
        stage [OPTIONS] <COMMAND>`
@@ -1757,21 +1752,23 @@ Specific file paths are checked against the filesystem and staged if content dif
 * `--case <case>` — Case change handling
 
   Possible values:
-  - `error`:
-    Generate error on case mismatch
-  - `keep`:
-    Keep current case in repository (update file system)
-  - `rename`:
-    Rename case in repository (keep file system)
+    - `error`:
+      Generate error on case mismatch
+    - `keep`:
+      Keep current case in repository (update file system)
+    - `rename`:
+      Rename case in repository (keep file system)
 
 * `--scan` — Walk the filesystem under the given paths to detect modified, added, and deleted files.
 
-   Detected changes are marked dirty and staged in a single pass. Use this when changes were made externally (without going through `lore dirty`), or to recover after losing track of dirty state. Equivalent in effect to running `lore status --scan` followed by `lore stage`, but performed in one traversal.
+  Detected changes are marked dirty and staged in a single pass. Use this when changes were made externally (without
+  going through `lore dirty`), or to recover after losing track of dirty state. Equivalent in effect to running
+  `lore status --scan` followed by `lore stage`, but performed in one traversal.
 
-   Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are always checked against the filesystem regardless of this flag.
+  Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with
+  `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are
+  always checked against the filesystem regardless of this flag.
 * `--targets <file>` — Path to a targets file containing all the paths to all files
-
-
 
 ## `lore file stage move`
 
@@ -1783,8 +1780,6 @@ Move or rename a file or directory
 
 * `<from>` — Original path of file
 * `<to>` — New path of file
-
-
 
 ## `lore file stage merge`
 
@@ -1800,13 +1795,13 @@ Stage as a merge
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 
-
-
 ## `lore file dirty`
 
-Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no content is read or staged).
+Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no content is
+read or staged).
 
-Use when files were changed externally and you want to notify Lore of specific paths without performing a full filesystem walk. For bulk reconciliation across a tree, prefer `lore status --scan` or `lore stage --scan`.
+Use when files were changed externally and you want to notify Lore of specific paths without performing a full
+filesystem walk. For bulk reconciliation across a tree, prefer `lore status --scan` or `lore stage --scan`.
 
 **Usage:** `lore file dirty [OPTIONS] [paths]... [COMMAND]`
 
@@ -1822,8 +1817,13 @@ Use when files were changed externally and you want to notify Lore of specific p
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
 
-
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 ## `lore file dirty move`
 
@@ -1836,8 +1836,6 @@ Mark a file as moved (dirty)
 * `<from>` — Original path of file
 * `<to>` — New path of file
 
-
-
 ## `lore file dirty copy`
 
 Mark a file as copied (dirty)
@@ -1848,8 +1846,6 @@ Mark a file as copied (dirty)
 
 * `<from>` — Source path of file
 * `<to>` — Destination path of copy
-
-
 
 ## `lore file unstage`
 
@@ -1865,8 +1861,6 @@ Unstage changes to a file or directory
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore file reset`
 
 Reset changes to a path or file to the current revision, discarding your local changes
@@ -1879,14 +1873,16 @@ Reset changes to a path or file to the current revision, discarding your local c
 
 ###### **Options:**
 
-* `--purge` — Delete untracked files
+* `--purge` — Delete every file the revision does not hold within the view: untracked files, whatever the ignore file
+  says, and files the view excludes. Nested repositories stay. With `--force` the view is not applied, and the files it
+  excludes are restored
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
-* `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the branch point from this branch if no merge has been performed
-* `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was resolved with
+* `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
+  branch point from this branch if no merge has been performed
+* `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
+  resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
-
-
 
 ## `lore file obliterate`
 
@@ -1898,8 +1894,6 @@ Obliterate a file or fragment
 
 * `--address <ADDRESS>` — Address of a blob
 * `--path <PATH>` — Path to a file
-
-
 
 ## `lore file history`
 
@@ -1919,7 +1913,36 @@ List revisions of a file
 * `--depth <depth>` — Number of revisions to search initially
 * `--oneline` — Output each revision on one line only
 
+## `lore file audit`
 
+Attribute each line of a file to the revision that last changed it
+
+**Usage:** `lore file audit [OPTIONS] <PATH>`
+
+###### **Arguments:**
+
+* `<PATH>` — File path to attribute
+
+###### **Options:**
+
+* `--revision <revision>` — Revision to read the file at: a revision signature, `[branch]@<number>`, `[branch]@LATEST`
+  or `<branch>@<hash>`, optionally followed by `~<count>` to step back that many parents. Without it the file is read at
+  the revision the instance is synced to, and the file on disk is accounted for
+* `--max-revisions <n>` — Comparisons of the file's predecessor chain to make, 0 for no limit.
+
+  This bounds the work, not the number of revisions the answer can name. A comparison against the revision that added
+  the file resolves that revision too, and a comparison at a revision that left the file alone resolves none, so the
+  rows reported can be one more or one fewer than the bound allows.
+
+  Default value: `100`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+
+  On by default, unlike `lore file diff`: attribution asks who wrote a line, and trailing-space or line-ending churn
+  does not answer that. Turn it off with --no-ignore-space-at-eol.
+* `--no-ignore-space-at-eol` — Count a line that differs only in trailing whitespace as changed
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
+
+  Leaves a reindented line with the revision that wrote its text.
 
 ## `lore file diff`
 
@@ -1934,7 +1957,8 @@ Show differences between two revisions of a file
 ###### **Options:**
 
 * `--source <revision_source>` — Optional signature of the source revision to diff from, by default the current revision
-* `--target <revision_target>` — Optional signature of the target revision to diff to, by default the current file system state
+* `--target <revision_target>` — Optional signature of the target revision to diff to, by default the current file
+  system state
 * `--diff3` — If given, produce three-way merge output with conflict markers instead of a two-way unified diff
 * `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
 
@@ -1942,8 +1966,6 @@ Show differences between two revisions of a file
 * `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
 * `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 * `--targets <file>` — Path to a targets file containing all the paths to all files
-
-
 
 ## `lore file write`
 
@@ -1957,8 +1979,6 @@ Write data to a specific location
 * `--path <PATH>` — Path to a file
 * `--revision <REVISION>` — Revision specifier
 * `--output <OUTPUT>` — Path to a destination
-
-
 
 ## `lore file hash`
 
@@ -1974,8 +1994,6 @@ Hash a local file
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore auth`
 
 Authentication commands
@@ -1990,8 +2008,6 @@ Authentication commands
 * `logout` — Remove stored authentication and authorization tokens
 * `clear` — Clear all stored authentication data
 
-
-
 ## `lore auth login`
 
 Authenticate the CLI
@@ -2005,11 +2021,16 @@ Authenticate the CLI
 ###### **Options:**
 
 * `--token-type <TOKEN_TYPE>` — Token type for non-interactive login (e.g. "api-key", "eg1", "lore")
-* `--token <TOKEN>` — Token value for non-interactive login (requires --token-type)
-* `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in with `--token` outside a repository without a remote-url
+* `--token <TOKEN>` — Token value for non-interactive login (requires --token-type). Read from `LORE_TOKEN` when omitted.
+  Unsafe: a value given here is visible to other users in the process table and is kept in the shell history
+* `--client-id <CLIENT_ID>` — Log in as this confidential client registered with the identity provider, authenticating
+  with its client secret
+* `--client-secret <CLIENT_SECRET>` — Client secret for --client-id. Read from `LORE_CLIENT_SECRET` when omitted. Unsafe:
+  a value given here is visible to other users in the process table and is kept in the shell history
+* `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in
+  with `--token` outside a repository without a remote-url
 * `--no-browser` — Avoid opening a browser to login
-
-
+* `--reuse-session` — Keep the stored login instead of logging in again while its session is valid
 
 ## `lore auth info`
 
@@ -2025,8 +2046,7 @@ Display identity information for the current user or specified user IDs
 
 * `--with-identity-token` — Include cached identity tokens in the output
 * `--with-access-token` — Include the current repository's access token in the output
-
-
+* `--with-claims` — Include the claims of the current repository's access token in the output
 
 ## `lore auth list`
 
@@ -2037,8 +2057,6 @@ List all stored authentication identities
 ###### **Options:**
 
 * `--with-token` — Include cached tokens in the output
-
-
 
 ## `lore auth logout`
 
@@ -2052,15 +2070,11 @@ Remove stored authentication and authorization tokens
 * `--resource <resource>` — Resource ID to remove a specific authorization (e.g. "urc-{id}")
 * `--user-id <user-id>` — User ID to remove (omit to remove all identities)
 
-
-
 ## `lore auth clear`
 
 Clear all stored authentication data
 
 **Usage:** `lore auth clear`
-
-
 
 ## `lore layer`
 
@@ -2073,8 +2087,6 @@ Layer commands
 * `add` — Add a repository layer
 * `remove` — Remove a repository layer
 * `list` — List repository layers
-
-
 
 ## `lore layer add`
 
@@ -2092,8 +2104,6 @@ Add a repository layer
 
 * `--metadata <metadata>` — Metadata key to use for matching revisions
 
-
-
 ## `lore layer remove`
 
 Remove a repository layer
@@ -2103,21 +2113,18 @@ Remove a repository layer
 ###### **Arguments:**
 
 * `<path>` — Path in the current repository where the layer is placed
-* `<repository>` — Repository placed as a layer. Optional when the target path matches a single configured layer; required to disambiguate when multiple layers share the same target path
+* `<repository>` — Repository placed as a layer. Optional when the target path matches a single configured layer;
+  required to disambiguate when multiple layers share the same target path
 
 ###### **Options:**
 
 * `--purge` — Also delete untracked files and all directories inside the layer mount
-
-
 
 ## `lore layer list`
 
 List repository layers
 
 **Usage:** `lore layer list`
-
-
 
 ## `lore logfile`
 
@@ -2129,15 +2136,11 @@ Logfile commands
 
 * `info` — Info
 
-
-
 ## `lore logfile info`
 
 Info
 
 **Usage:** `lore logfile info`
-
-
 
 ## `lore login`
 
@@ -2152,11 +2155,16 @@ Authenticate the CLI
 ###### **Options:**
 
 * `--token-type <TOKEN_TYPE>` — Token type for non-interactive login (e.g. "api-key", "eg1", "lore")
-* `--token <TOKEN>` — Token value for non-interactive login (requires --token-type)
-* `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in with `--token` outside a repository without a remote-url
+* `--token <TOKEN>` — Token value for non-interactive login (requires --token-type). Read from `LORE_TOKEN` when omitted.
+  Unsafe: a value given here is visible to other users in the process table and is kept in the shell history
+* `--client-id <CLIENT_ID>` — Log in as this confidential client registered with the identity provider, authenticating
+  with its client secret
+* `--client-secret <CLIENT_SECRET>` — Client secret for --client-id. Read from `LORE_CLIENT_SECRET` when omitted. Unsafe:
+  a value given here is visible to other users in the process table and is kept in the shell history
+* `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in
+  with `--token` outside a repository without a remote-url
 * `--no-browser` — Avoid opening a browser to login
-
-
+* `--reuse-session` — Keep the stored login instead of logging in again while its session is valid
 
 ## `lore link`
 
@@ -2168,30 +2176,27 @@ Link commands
 
 * `add` — Link to the given point in the repository and subpath from the given repository
 * `remove` — Remove the link at the given point in the repository
-* `update` — Update the link to a new pin
+* `update` — Update every mount of the linked repository to a new pin
 * `list` — List all links in the repository
 * `info` — Show detailed information about the link at the given path
-
-
 
 ## `lore link add`
 
 Link to the given point in the repository and subpath from the given repository
 
-**Usage:** `lore link add [OPTIONS] <link_path> <link_url> <source_path>`
+**Usage:** `lore link add [OPTIONS] <link_path> <repository> <source_path>`
 
 ###### **Arguments:**
 
 * `<link_path>` — Path in the current repository where the repository should be linked in
-* `<link_url>` — Repository URL
+* `<repository>` — Name, ID or URL of a repository on this repository's remote
 * `<source_path>` — Path in the link repository that should be linked in
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the main branch
+* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the main branch, or to the
+  revision the other mounts of the repository pin
 * `--disable-branching` — Disable automatic branch creation in the linked repository
-
-
 
 ## `lore link remove`
 
@@ -2203,11 +2208,9 @@ Remove the link at the given point in the repository
 
 * `<link_path>` — Path in the current repository where the module is linked in
 
-
-
 ## `lore link update`
 
-Update the link to a new pin
+Update every mount of the linked repository to a new pin
 
 **Usage:** `lore link update [OPTIONS] <link_path>`
 
@@ -2219,8 +2222,6 @@ Update the link to a new pin
 
 * `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the current branch
 
-
-
 ## `lore link list`
 
 List all links in the repository
@@ -2230,8 +2231,6 @@ List all links in the repository
 ###### **Options:**
 
 * `--staged` — Only show links with staged changes
-
-
 
 ## `lore link info`
 
@@ -2243,15 +2242,17 @@ Show detailed information about the link at the given path
 
 * `<link_path>` — Path in the repository of the link to describe
 
-
-
 ## `lore status`
 
 Show current repository status.
 
-Reports the staged revision (if any) plus the files and directories currently marked dirty. By default no filesystem walk is performed — only the tracked dirty flags are read, so changes made without prior `lore dirty` or `--scan` will not appear.
+Reports the staged revision (if any) plus the files and directories currently marked dirty. By default no filesystem
+walk is performed — only the tracked dirty flags are read, so changes made without prior `lore dirty` or `--scan` will
+not appear.
 
-Pass `--scan` to walk the filesystem under the given paths, reconcile every file against the current revision, and refresh dirty flags (setting them on detected modifications/adds/deletes and clearing stale ones). The refreshed flags are persisted so subsequent `lore stage` / `lore status` calls see an accurate picture without rescanning.
+Pass `--scan` to walk the filesystem under the given paths, reconcile every file against the current revision, and
+refresh dirty flags (setting them on detected modifications/adds/deletes and clearing stale ones). The refreshed flags
+are persisted so subsequent `lore stage` / `lore status` calls see an accurate picture without rescanning.
 
 **Usage:** `lore status [OPTIONS] [PATH]...`
 
@@ -2263,22 +2264,32 @@ Pass `--scan` to walk the filesystem under the given paths, reconcile every file
 
 * `--scan` — Walk the filesystem under the given paths and reconcile every file against the current revision.
 
-   Detected modifications, adds, and deletes are marked dirty; stale dirty flags are cleared. The refreshed flags are persisted in the staged state so subsequent `lore stage` and `lore status` calls see an accurate picture without rescanning.
+  Detected modifications, adds, and deletes are marked dirty; stale dirty flags are cleared. The refreshed flags are
+  persisted in the staged state so subsequent `lore stage` and `lore status` calls see an accurate picture without
+  rescanning.
 
-   Without `--scan`, status reports only what is currently tracked: the staged revision (if any) plus files already marked dirty. Mark files individually with `lore dirty` for targeted updates, or pass `--scan` here for bulk reconciliation.
+  Without `--scan`, status reports only what is currently tracked: the staged revision (if any) plus files already
+  marked dirty. Mark files individually with `lore dirty` for targeted updates, or pass `--scan` here for bulk
+  reconciliation.
 * `--check-dirty` — Verify already-dirty files against the filesystem without a full scan.
 
-   Each file currently marked dirty is re-checked: one whose on-disk content still matches the tracked revision (same size, and same content when the modification time differs) has its dirty flag cleared and is dropped from the report, unless it is also staged. Adds, moves, copies, and deletes are always reported. The refreshed flags are persisted, so this requires write access.
+  Each file currently marked dirty is re-checked: one whose on-disk content still matches the tracked revision (same
+  size, and same content when the modification time differs) has its dirty flag cleared and is dropped from the report,
+  unless it is also staged. Adds, moves, copies, and deletes are always reported. The refreshed flags are persisted, so
+  this requires write access.
 * `--reset` — Drop the existing staged anchor before computing status. Combine with --scan to scan from a clean slate
 * `--revision-only` — Only show revision info, skip all diffs
 * `--count` — Count directories and files (staged state if present, else current revision; view-filtered)
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore clone`
 
 Clone a remote repository into the given path
+
+Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the new instance for working
+offline instead. With it, as with `--cache`, cloning into an instance that writes its files caches every file metadata
+block of the cloned revision, which staging and committing write to, so both work without the remote, and fails if it
+cannot. A bare or virtual instance writes no files and reads them from the remote when a command needs them.
 
 **Usage:** `lore clone [OPTIONS] <url> [path]`
 
@@ -2292,44 +2303,60 @@ Clone a remote repository into the given path
 * `--view <view>` — Optional client side view filter file
 * `--revision <revision>` — Optional revision to sync
 * `--branch <branch>` — Optional branch to sync (shorthand for a full revision specifier)
-* `--bare` — Clone without files, only fetch latest revision tree
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into place
-* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory
+* `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
+  cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
+  in it
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
+* `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
 
   Possible values:
-  - `none`:
-    No virtual file system; files are materialized directly on disk
-  - `default`:
-    Use whichever VFS system is preferred based on the user's system
-  - `swfs`:
-    Use Epic's Split Write File System as the Virtual File System
+    - `none`:
+      No virtual file system; files are materialized directly on disk
+    - `default`:
+      Use whichever VFS system is preferred based on the user's system
+    - `swfs`:
+      Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
+      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
+      no remote
+    - `fuse`:
+      A writable virtual instance: a Linux FUSE mount served by the Lore service
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — File containing list of files to prefetch
-* `--use-shared-store` — Use the shared store rather than create a local immutable store
+* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
-* `--root-file <path>` — Root files for dependency-based selective clone (only clone these files and their dependencies)
-* `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based clone
-* `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based clone
+* `--root-file <path>` — Root files for dependency-based selective cloning (only clone these files and their
+  dependencies). A root file inside a link is skipped. Don't commit after merging, reverting or cherry-picking in such
+  an instance: the commit can delete a directory the instance never had on disk, with everything in it
+* `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based cloning
+* `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based cloning
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
 
-
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
 
 ## `lore stage`
 
 Stage changes for commit.
 
-Directory path (including `.`): stages only files already marked dirty under that directory. No filesystem walk is performed; clean or unmarked files are skipped. Mark files first with `lore dirty` (or `lore status --scan` to reconcile in bulk), or pass `--scan` here to discover and stage in one pass.
+Directory path (including `.`): stages only files already marked dirty under that directory. No filesystem walk is
+performed; clean or unmarked files are skipped. Mark files first with `lore dirty` (or `lore status --scan` to reconcile
+in bulk), or pass `--scan` here to discover and stage in one pass.
 
-Specific file path: checked against the filesystem and staged if its on-disk content differs from the current revision, regardless of its dirty flag.
+Specific file path: checked against the filesystem and staged if its on-disk content differs from the current revision,
+regardless of its dirty flag.
 
-`--scan`: forces a filesystem walk under the given paths, marks modified, added, and deleted files dirty, and stages them in one step. Use this when changes were made externally without going through `lore dirty`, or to recover after losing track of dirty state.
+`--scan`: forces a filesystem walk under the given paths, marks modified, added, and deleted files dirty, and stages
+them in one step. Use this when changes were made externally without going through `lore dirty`, or to recover after
+losing track of dirty state.
 
 **Usage:** `lore stage [OPTIONS] <paths|--targets <file>>
        stage [OPTIONS] <COMMAND>`
@@ -2348,21 +2375,23 @@ Specific file path: checked against the filesystem and staged if its on-disk con
 * `--case <case>` — Case change handling
 
   Possible values:
-  - `error`:
-    Generate error on case mismatch
-  - `keep`:
-    Keep current case in repository (update file system)
-  - `rename`:
-    Rename case in repository (keep file system)
+    - `error`:
+      Generate error on case mismatch
+    - `keep`:
+      Keep current case in repository (update file system)
+    - `rename`:
+      Rename case in repository (keep file system)
 
 * `--scan` — Walk the filesystem under the given paths to detect modified, added, and deleted files.
 
-   Detected changes are marked dirty and staged in a single pass. Use this when changes were made externally (without going through `lore dirty`), or to recover after losing track of dirty state. Equivalent in effect to running `lore status --scan` followed by `lore stage`, but performed in one traversal.
+  Detected changes are marked dirty and staged in a single pass. Use this when changes were made externally (without
+  going through `lore dirty`), or to recover after losing track of dirty state. Equivalent in effect to running
+  `lore status --scan` followed by `lore stage`, but performed in one traversal.
 
-   Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are always checked against the filesystem regardless of this flag.
+  Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with
+  `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are
+  always checked against the filesystem regardless of this flag.
 * `--targets <file>` — Path to a targets file containing all the paths to all files
-
-
 
 ## `lore stage move`
 
@@ -2374,8 +2403,6 @@ Move or rename a file or directory
 
 * `<from>` — Original path of file
 * `<to>` — New path of file
-
-
 
 ## `lore stage merge`
 
@@ -2391,13 +2418,12 @@ Stage as a merge
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 
-
-
 ## `lore dirty`
 
 Mark files as dirty so they show up in `lore status` and get picked up by `lore stage` (no content is read or staged).
 
-Use this when your editor or build tool has modified files and you want to inform Lore of the change without performing a full `--scan`. For bulk reconciliation across a tree, prefer `lore status --scan` or `lore stage --scan`.
+Use this when your editor or build tool has modified files and you want to inform Lore of the change without performing
+a full `--scan`. For bulk reconciliation across a tree, prefer `lore status --scan` or `lore stage --scan`.
 
 **Usage:** `lore dirty [OPTIONS] [paths]... [COMMAND]`
 
@@ -2413,8 +2439,13 @@ Use this when your editor or build tool has modified files and you want to infor
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
 
-
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 ## `lore dirty move`
 
@@ -2427,8 +2458,6 @@ Mark a file as moved (dirty)
 * `<from>` — Original path of file
 * `<to>` — New path of file
 
-
-
 ## `lore dirty copy`
 
 Mark a file as copied (dirty)
@@ -2439,8 +2468,6 @@ Mark a file as copied (dirty)
 
 * `<from>` — Source path of file
 * `<to>` — Destination path of copy
-
-
 
 ## `lore unstage`
 
@@ -2456,8 +2483,6 @@ Unstage changes to a file or directory
 
 * `--targets <file>` — Path to a targets file
 
-
-
 ## `lore reset`
 
 Reset changes to a file or directory
@@ -2470,14 +2495,16 @@ Reset changes to a file or directory
 
 ###### **Options:**
 
-* `--purge` — Delete untracked files
+* `--purge` — Delete every file the revision does not hold within the view: untracked files, whatever the ignore file
+  says, and files the view excludes. Nested repositories stay. With `--force` the view is not applied, and the files it
+  excludes are restored
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
-* `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the branch point from this branch if no merge has been performed
-* `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was resolved with
+* `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
+  branch point from this branch if no merge has been performed
+* `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
+  resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
-
-
 
 ## `lore diff`
 
@@ -2492,7 +2519,8 @@ Show differences between two revisions of a file
 ###### **Options:**
 
 * `--source <revision_source>` — Optional signature of the source revision to diff from, by default the current revision
-* `--target <revision_target>` — Optional signature of the target revision to diff to, by default the current file system state
+* `--target <revision_target>` — Optional signature of the target revision to diff to, by default the current file
+  system state
 * `--diff3` — If given, produce three-way merge output with conflict markers instead of a two-way unified diff
 * `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
 
@@ -2500,8 +2528,6 @@ Show differences between two revisions of a file
 * `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
 * `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 * `--targets <file>` — Path to a targets file containing all the paths to all files
-
-
 
 ## `lore history`
 
@@ -2515,12 +2541,11 @@ List revisions of a repository
 
 ###### **Options:**
 
-* `--revision <revision>` — Start listing from the specified revision. If not specified, start listing from the current branch latest revision
+* `--revision <revision>` — Start listing from the specified revision. If not specified, start listing from the current
+  branch latest revision
 * `--branch <branch>` — Show branch revisions
 * `--only-branch` — Stop when reaching a revision on a different branch (includes the branch point revision)
 * `--oneline` — Output each revision on one line only
-
-
 
 ## `lore commit`
 
@@ -2537,9 +2562,8 @@ Commit the staged revision
 * `--link <LINK>` — Commit only changes in this linked repository (mount path relative to repo root)
 * `--link-message <PATH>` — Per-link commit message. Takes two values: <path> <message>. Can be specified multiple times
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
-* `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple times
-
-
+* `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
+  times
 
 ## `lore sync`
 
@@ -2551,21 +2575,26 @@ Synchronize to a repository state
 
 ###### **Arguments:**
 
-* `<revision>` — Revision to synchronize to: a whole hash signature, `[branch]@<number>`, `[branch]@LATEST`, or `<branch>@<hash>`. The `@` is optional, a target given without it applying to the branch you are on. A revision identifies the branch it was created on, and syncing moves onto that branch. A branch point can also identify the child branch by naming that child branch
+* `<revision>` — Revision to synchronize to: a whole hash signature, `[branch]@<number>`, `[branch]@LATEST`, or
+  `<branch>@<hash>`. The `@` is optional, a target given without it applying to the branch you are on. A revision
+  identifies the branch it was created on, and syncing moves onto that branch. A branch point can also identify the
+  child branch by naming that child branch
 
 ###### **Options:**
 
 * `--forward-changes` — Fast forward any local changes if syncing to a local revision
 * `--reset` — Reset any local modified files to match the incoming revision
-* `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their dependencies)
+* `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
+  dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
+  commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance
+  never had on disk, with everything in it
 * `--dependency-tag <tag>` — Tags to filter dependencies by during dependency-based sync
 * `--dependency-recursive` — Follow transitive dependencies recursively during dependency-based sync
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
-* `--view <file>` — View filter file to leave the working files materialized under, changing which subset of the repository is on disk. Without it the instance keeps the view it holds
-
-
+* `--view <file>` — View filter file to leave the working files materialized under, changing which subset of the
+  repository is on disk. Without it the instance keeps the view it holds
 
 ## `lore push`
 
@@ -2581,8 +2610,6 @@ Push commits to remote
 
 * `--fast-forward-merge` — Allow the server to fast-forward merge if the target branch head has moved
 
-
-
 ## `lore lock`
 
 Lock file
@@ -2595,8 +2622,6 @@ Lock file
 * `status` — Get lock status on file(s)
 * `query` — Query the lock status given a branch, owner or path
 * `release` — Release lock on file(s)
-
-
 
 ## `lore lock acquire`
 
@@ -2612,8 +2637,6 @@ Acquire lock on file(s)
 
 * `--branch <branch>` — Branch where lock is to be acquired
 
-
-
 ## `lore lock status`
 
 Get lock status on file(s)
@@ -2628,8 +2651,6 @@ Get lock status on file(s)
 
 * `--branch <branch>` — Branch where lock was acquired
 
-
-
 ## `lore lock query`
 
 Query the lock status given a branch, owner or path
@@ -2641,8 +2662,6 @@ Query the lock status given a branch, owner or path
 * `--branch <branch-name>` — Branch to query locks on
 * `--owner <owner-id>` — Owner to query locks belonging to them
 * `--path <path>` — Path to query lock information on
-
-
 
 ## `lore lock release`
 
@@ -2659,7 +2678,67 @@ Release lock on file(s)
 * `--branch <branch>` — Branch where lock was acquired
 * `--owner <owner>` — Owner of the lock
 
+## `lore scope`
 
+Manage the scopes of the repository
+
+**Usage:** `lore scope <COMMAND>`
+
+###### **Subcommands:**
+
+* `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
+  restore that scope under the name
+* `info` — Show a scope, named by its ID or by the name of a live scope
+* `rename` — Rename a live scope. The default scope can't be renamed
+* `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
+  archived
+
+## `lore scope create`
+
+Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope, restore
+that scope under the name
+
+**Usage:** `lore scope create [OPTIONS] <name>`
+
+###### **Arguments:**
+
+* `<name>` — Name of the scope
+
+###### **Options:**
+
+* `--id <id>` — Optional explicit scope ID (hex-encoded 16-byte identifier). The ID of an archived scope restores
+  that scope under the name
+
+## `lore scope info`
+
+Show a scope, named by its ID or by the name of a live scope
+
+**Usage:** `lore scope info <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
+
+## `lore scope rename`
+
+Rename a live scope. The default scope can't be renamed
+
+**Usage:** `lore scope rename <id> <name>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+* `<name>` — New name of the scope
+
+## `lore scope archive`
+
+Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be archived
+
+**Usage:** `lore scope archive <id>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
 
 ## `lore service`
 
@@ -2672,10 +2751,10 @@ Manage the repository in a service process
 * `run` — Run this process as the service
 * `start` — Start the service, unless one is already running
 * `stop` — Stop the running service
+* `status` — Report whether the service is running, what it is doing, and where the external directories are
 * `set-executable` — Set which executable is started as the service
 * `set-use-automatically` — Set whether commands are carried out by the service
-
-
+* `set-external-directory` — Move every virtual instance's external directory to a new external root
 
 ## `lore service run`
 
@@ -2683,15 +2762,11 @@ Run this process as the service
 
 **Usage:** `lore service run`
 
-
-
 ## `lore service start`
 
 Start the service, unless one is already running
 
 **Usage:** `lore service start`
-
-
 
 ## `lore service stop`
 
@@ -2699,7 +2774,11 @@ Stop the running service
 
 **Usage:** `lore service stop`
 
+## `lore service status`
 
+Report whether the service is running, what it is doing, and where the external directories are
+
+**Usage:** `lore service status`
 
 ## `lore service set-executable`
 
@@ -2711,8 +2790,6 @@ Set which executable is started as the service
 
 * `<path>` — Path of the executable to start as the service. Leave empty to clear it
 
-
-
 ## `lore service set-use-automatically`
 
 Set whether commands are carried out by the service
@@ -2723,12 +2800,35 @@ Set whether commands are carried out by the service
 
 * `<enabled>` — Whether to carry commands out in the service
 
-   `Set` rather than the default a `bool` field is given: this reads a value rather than being present or absent, and clap refuses a positional whose action takes none.
+  `Set` rather than the default a `bool` field is given: this reads a value rather than being present or absent, and
+  clap refuses a positional whose action takes none.
 
   Possible values: `true`, `false`
 
+## `lore service set-external-directory`
 
+Move every virtual instance's external directory to a new external root
 
+Stops the running service and holds its socket until the move ends, then starts the service again. Renames the external
+root within its volume, and copies it to another volume, keeping holes, owners, permissions, attributes, access control
+lists and times, and refusing what a copy can't keep, such as a hard link. Refuses a service that runs inside another
+program, and a stop while a program is inside a virtual instance, unless --force, which detaches busy mounts lazily.
+Ctrl-C before the final switch undoes a move; an --adopt or --abandon it interrupts is finished later, by recovery.
+Ctrl-C while the command finishes an earlier interrupted move ends it, and leaves that move to recovery. With --dry-run,
+runs every check that needs nothing stopped and reports what the move would do; while a move is interrupted, it reports
+that move, and the target is checked once recovery has finished it.
+
+**Usage:** `lore service set-external-directory [OPTIONS] <path>`
+
+###### **Arguments:**
+
+* `<path>` — The new external root: an absolute path, one relative to the working directory, or empty for the default
+  location in the global data directory
+
+###### **Options:**
+
+* `--adopt` — Point the setting at the path, a root that holds this global data directory's marker, and move nothing
+* `--abandon` — Give up the unavailable external root for a new, empty one at the path, and move nothing
 
 ## `lore notification`
 
@@ -2740,8 +2840,6 @@ Notifications
 
 * `subscribe` — Subscribe to events on the given repository
 
-
-
 ## `lore notification subscribe`
 
 Subscribe to events on the given repository
@@ -2751,8 +2849,6 @@ Subscribe to events on the given repository
 ###### **Arguments:**
 
 * `<seconds>` — Time to be subscribed in seconds
-
-
 
 ## `lore completions`
 
@@ -2768,8 +2864,6 @@ Generate terminal autocompletions
 
 * `<path>` — Directory path to write the autocompletion script to
 
-
-
 ## `lore shared-store`
 
 Manage the shared store
@@ -2781,9 +2875,7 @@ Manage the shared store
 * `create` — Create a shared store backed by a remote
 * `info` — Show the shared store this repository uses
 * `list` — Show information about the registry of shared stores
-* `set-use-automatically` — Set whether new clones use a shared store without being asked to
-
-
+* `set-use-automatically` — Set whether new instances use a shared store without being asked to
 
 ## `lore shared-store create`
 
@@ -2802,16 +2894,14 @@ Create a shared store backed by a remote
 
   Possible values: `true`, `false`
 
-
-
+* `--max-size <bytes>` — Bytes the store holds before compaction reclaims space, defaults to 10 GiB. Change it later as `max_size` in the store's `shared_store.toml`
+* `--max-capacity <fragments>` — Fragments the store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Change it later as `max_capacity` in the store's `shared_store.toml`
 
 ## `lore shared-store info`
 
 Show the shared store this repository uses
 
 **Usage:** `lore shared-store info`
-
-
 
 ## `lore shared-store list`
 
@@ -2821,16 +2911,14 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up all instances each shared store is used by
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
+  still holds after a 3-second wait is listed without them, with a warning
 
   Possible values: `true`, `false`
 
-
-
-
 ## `lore shared-store set-use-automatically`
 
-Set whether new clones use a shared store without being asked to
+Set whether new instances use a shared store without being asked to
 
 **Usage:** `lore shared-store set-use-automatically <enabled>`
 
@@ -2840,12 +2928,9 @@ Set whether new clones use a shared store without being asked to
 
   Possible values: `true`, `false`
 
-
-
-
 <hr/>
 
 <small><i>
-    This document was generated automatically by
-    <a href="https://crates.io/crates/clap-markdown"><code>clap-markdown</code></a>.
+This document was generated automatically by
+<a href="https://crates.io/crates/clap-markdown"><code>clap-markdown</code></a>.
 </i></small>

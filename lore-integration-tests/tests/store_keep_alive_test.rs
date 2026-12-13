@@ -109,6 +109,7 @@ mod store_keep_alive_tests {
                 branch: "feature/first".into(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             },
             None,
         )
@@ -166,6 +167,7 @@ mod store_keep_alive_tests {
                 branch: "feature/second".into(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             },
             None,
         )
@@ -223,6 +225,8 @@ mod store_keep_alive_tests {
                 branch: "feature/second".into(),
                 message: "Merge feature/second into feature/first".into(),
                 no_commit: 0,
+                link_paths: Default::default(),
+                link_messages: Default::default(),
                 link: Default::default(),
                 ignore_links: 0,
                 inherit_metadata: Default::default(),

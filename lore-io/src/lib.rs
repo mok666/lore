@@ -15,7 +15,7 @@
 //! Backends are selected once and dispatched statically:
 //!
 //! - `psync` — positional syscalls executed on a dedicated bounded syscall
-//!   pool (`min(2 × cores, 16)` threads, idle-reaped). The portable
+//!   pool (by default `min(2 × cores, 16)` threads, idle-reaped). The portable
 //!   baseline backend and the semantic reference for all others.
 //! - `uring` (Linux 5.6+) — data-plane operations submitted to sharded
 //!   `io_uring` instances; synchronously-completing operations resolve on
@@ -26,8 +26,15 @@
 //!   kernel finishes during the issuing call never reach the port, and the
 //!   rest are completed by a single reaper. Control-plane operations run on
 //!   the syscall pool.
+//!
+//! The [`clone`] module is the exception: blocking calls that clone or copy the
+//! entries of a directory tree, which a caller on an async runtime runs on a
+//! blocking thread.
 
+#[cfg(target_os = "macos")]
+pub mod acl;
 mod buffer;
+pub mod clone;
 mod dir;
 #[cfg(not(feature = "test-util"))]
 mod driver;
@@ -38,9 +45,19 @@ mod file;
 #[cfg(feature = "test-util")]
 pub mod file;
 #[cfg(all(target_family = "windows", not(feature = "test-util")))]
+mod find;
+#[cfg(all(target_family = "windows", feature = "test-util"))]
+pub mod find;
+#[cfg(not(feature = "test-util"))]
+mod holes;
+#[cfg(feature = "test-util")]
+pub mod holes;
+#[cfg(all(target_family = "windows", not(feature = "test-util")))]
 mod iocp;
 #[cfg(all(target_family = "windows", feature = "test-util"))]
 pub mod iocp;
+#[cfg(target_family = "windows")]
+pub mod junction;
 #[cfg(target_family = "windows")]
 mod overlapped;
 #[cfg(not(feature = "test-util"))]
@@ -48,15 +65,35 @@ mod pool;
 #[cfg(feature = "test-util")]
 pub mod pool;
 #[cfg(not(feature = "test-util"))]
+mod priority;
+#[cfg(feature = "test-util")]
+pub mod priority;
+#[cfg(not(feature = "test-util"))]
 mod psync;
 #[cfg(feature = "test-util")]
 pub mod psync;
+pub mod rename;
+#[cfg(not(feature = "test-util"))]
+mod stat;
+#[cfg(feature = "test-util")]
+pub mod stat;
+#[cfg(feature = "test-util")]
+pub mod test_util;
+#[cfg(not(feature = "test-util"))]
+mod unbuffered;
+#[cfg(feature = "test-util")]
+pub mod unbuffered;
 #[cfg(target_os = "linux")]
 mod uring;
+#[cfg(target_family = "windows")]
+pub mod win_path;
 
+pub use buffer::AlignedBuf;
 pub use buffer::StableBuf;
 pub use buffer::StableBufList;
 pub use buffer::StableBufListMut;
+pub use buffer::UNBUFFERED_ALIGNMENT;
+pub use buffer::unbuffered_len;
 pub use buffer::uninit_buffer;
 pub use dir::DirEntry;
 pub use dir::DirStream;
@@ -64,12 +101,33 @@ pub use driver::BackendKind;
 pub use driver::IoDriver;
 pub use driver::WHOLE_FILE_LIMIT;
 pub use file::IoFile;
+pub use file::LockAttempt;
 pub use file::OpenOptions;
+pub use file::lock_refused;
+pub use holes::DataCursor;
 #[cfg(target_family = "windows")]
 pub use iocp::IocpStats;
+pub use pool::IdleHooks;
+pub use pool::Lent;
 pub use pool::PoolStats;
+pub use pool::lend_threads;
 pub use pool::requested_max_threads;
+pub use pool::run_file_operations_on_this_thread;
+pub use pool::set_default_max_threads;
+pub use pool::set_idle_hooks;
 pub use pool::set_max_threads;
+pub use psync::create_dir_all_private;
+pub use psync::create_dir_in_existing_parent;
+pub use psync::stat_blocking;
+pub use psync::sync_dir;
+pub use stat::Stat;
+pub use stat::StatKind;
+pub use stat::Symlinks;
+#[cfg(target_family = "windows")]
+pub use unbuffered::PADDED_WRITE_RETAINED;
+pub use unbuffered::record_unbuffered_fallback;
+pub use unbuffered::unbuffered_fallbacks;
+pub use unbuffered::unbuffered_refused;
 #[cfg(target_os = "linux")]
 pub use uring::UringStats;
 
@@ -80,4 +138,25 @@ pub use uring::UringStats;
 /// says the cap is not what is limiting the work.
 pub fn pool_stats() -> PoolStats {
     pool::SyscallPool::global().stats()
+}
+
+/// The deepest the process-wide syscall pool's queue has been since the previous call.
+///
+/// A burst shorter than the interval between samples reads as an empty queue in [`pool_stats`],
+/// and the high-water mark there only rises. This peak resets to the current depth on each call,
+/// so it belongs to a single reader.
+pub fn take_pool_queue_high_water() -> usize {
+    pool::SyscallPool::global().take_queue_high_water()
+}
+
+/// The most threads the process-wide syscall pool has had alive at once since the previous call.
+/// Resets on each call, so it belongs to a single reader.
+pub fn take_pool_threads_high_water() -> usize {
+    pool::SyscallPool::global().take_threads_high_water()
+}
+
+/// The longest any job has waited in the process-wide syscall pool's queue since the previous
+/// call, counting jobs still queued. Resets on each call, so it belongs to a single reader.
+pub fn take_pool_max_queue_wait() -> std::time::Duration {
+    pool::SyscallPool::global().take_max_queue_wait()
 }

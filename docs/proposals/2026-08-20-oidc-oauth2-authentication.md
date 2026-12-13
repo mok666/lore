@@ -5,7 +5,7 @@ authors:
   - Hannes Muurinen
 status: Approved
 created: 2026-08-20
-updated: 2026-09-25
+updated: 2026-11-16
 discussion: https://crowd.urc.internal.epicgames.net/epic/Lore/change-request/412
 ---
 
@@ -46,10 +46,13 @@ The most important changes from the current scheme:
 - **Uses the token permission claims for all authorization decisions.** The current ad-hoc
   authorization decisions, like granting branch protection bypass based on the
   `is_service_account` claim, are all replaced with explicit permissions like `push-protected`.
+  Any grant on a partition allows reading it, and every other operation checks an explicit
+  action, `write` or a privileged one, on every tier including a server with no auth configured,
+  so a read-only grant is enforceable.
 - **Migration is gradual and revertible.** The old and new paths run side by side through phased
   rollout, existing deployments keep working untouched, and the gRPC API retires only when its
   last client moves. While a server advertises both paths, a client-side flag picks which one a
-  caller takes, so a deployment can keep its fleet on the legacy path while individual users and CI
+  caller takes, so a deployment can keep its fleet on the gRPC path while individual users and CI
   jobs test the new one against the same server (D2).
 
 The rest of this document gives the technical design: the required OIDC provider capability profile
@@ -446,7 +449,7 @@ discriminates: deployments advertise `https://` URLs, and `https` is registered 
 fallback to `UcsAuthentication`, so an OIDC issuer, which is an `https://` URL by definition, cannot
 be told apart by scheme. Selection therefore keys on the presence of `oidc_issuer` below, gated
 during the migration by the opt-in described at the end of this section, and the scheme registry
-keeps serving the legacy path only.
+keeps serving the gRPC path only.
 
 `lore.environment.v1.Environment`
 ([`environment.proto`](../../lore-proto/proto/lore/environment/v1/environment.proto)) gains an
@@ -462,16 +465,17 @@ The rest of this proposal calls the first four fields
 | --- | --- | --- |
 | `issuer` | The first `[server.auth] jwt_issuer` entry, once its discovery document names the same issuer | Issuer URL. The client fetches `<issuer>/.well-known/openid-configuration`. |
 | `client_id` | `[server.auth.oidc]` | The public client ID Lorelib presents. |
-| `scopes` | `[server.auth.oidc]` | Default scopes to request. |
+| `scopes` | `[server.auth.oidc]` | Default scopes to request at a user login. |
+| `client_credentials_scopes` | `[server.auth.oidc]` | Scopes to request with the client credentials grant. |
 | `preferred` | `[server.auth.oidc]` | Whether a client that expresses no preference should take the OIDC path. Absent or false keeps it on `auth_url` while both are advertised. |
 | `resource_template` | `[server.auth.oidc]` | How to name a partition as an [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) resource, for example `https://lore.example.com/partitions/{id}`. The standard form and the default. |
 | `scope_template` | `[server.auth.oidc]` | How to name a partition as a scope value instead, for example `partition:{id}`. For providers that reject `resource` or never see it on the exchange grant. |
 | `token_exchange_issuer` | `[server.auth.oidc]` | The [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) endpoint to exchange against, whether that is the provider itself or a separate token service. |
-| `identity_claim` | `[server.auth] identity_claim` | The claim clients record as the user identity, `sub` by default (D7). Advertised so every client records the same form. |
+| `identity_claim` | none | Reserved: a deprecated field the server leaves empty and the client ignores. The identity is read from the token itself, its `identity` claim or else `sub` (D7). |
 
 `Endpoint` gains `user_url`, from `[environment.endpoint]`: the user directory clients resolve
-names at, `auth_url` by default (D7). Independent of the auth path, so an OIDC deployment can
-advertise a directory without a legacy auth service.
+names at, over `lore.user.v1.UserService` (D7). Independent of the auth path, so an OIDC deployment can
+advertise a directory without a gRPC auth service.
 
 The list of hosts a token may be sent to is deliberately *not* advertised here: it comes from the
 issuer-signed token, because the environment response is served by the same party a stolen token
@@ -517,18 +521,18 @@ The Lore server runs the same fetch against `jwt_issuer` to resolve `jwks_uri`, 
 
 A server on phases 3 and 4 advertises `auth_url` and `oidc_issuer` at once. Taking the OIDC path
 just because it is advertised would move a whole fleet the moment an operator adds the field, so a
-client-side setting, `auth_mode`, chooses instead. It takes `legacy`, `oidc` or `auto`, and `auto`
+client-side setting, `auth_mode`, chooses instead. It takes `grpc`, `oidc` or `auto`, and `auto`
 follows the new `oidc_preferred` field in the environment response. An operator therefore leaves
-the default on the legacy path while a few people test the new one, then flips the whole fleet
+the default on the gRPC path while a few people test the new one, then flips the whole fleet
 without a client release. Asking for a path the server does not advertise is a configuration error
 rather than a silent fall back to the other one.
 
 `auth_mode` is a global CLI flag rather than a `lore login` flag, since every operation that
-touches auth needs it, and it reads from `LORE_AUTH_MODE` and the per-user `config.toml` as well,
-so a tester opts in once instead of per command. The library carries the same value in
-`LoreGlobalArgs`, which is what lets one CI job or one embedding move on its own. The token store
-keys entries by the endpoint that issued them, so a switch in either direction leaves the other
-path's credentials intact. The setting retires with the legacy path in phase 5.
+touches auth needs it, and it reads from `LORE_AUTH_MODE` as well, so a tester opts in once per
+shell instead of per command. The library carries the
+same value in `LoreGlobalArgs`, which is what lets one CI job or one embedding move on its own.
+The token store keys entries by the endpoint that issued them, so a switch in either direction
+leaves the other path's credentials intact. The setting retires with the gRPC path in phase 5.
 
 ### D3. Standard grants replace the custom RPCs
 
@@ -538,7 +542,7 @@ path's credentials intact. The setting retires with the legacy path in phase 5.
 | `GetAuthSession` polling | [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628) token request, `grant_type=urn:ietf:params:oauth:grant-type:device_code`. Honors `interval`, `slow_down`, `expired_token`, `access_denied`. |
 | `ExchangeAPIKeyForUserToken` | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange with a Lore-specific `subject_token_type` naming the API key. Keeps the user binding, which `client_credentials` cannot express. See below. |
 | `ExchangeExternalTokenForUserToken(token, token_type)` | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange. `token_type` becomes a `subject_token_type` URI. |
-| (new) | `client_credentials` grant, for machine identities registered at the provider. Nothing migrates onto it. It is what a deployment on a stock provider uses for CI. |
+| (new) | `client_credentials` grant, for machine identities registered at the provider. Nothing migrates onto it. It is what a deployment on a stock provider uses for CI. It requests `client_credentials_scopes` rather than `scopes`, which can hold values only a user login may request. |
 | `ExchangeUserTokenForMultiresourceToken(resource_id[])` | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange with `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)) naming the partition, or the verbatim resource for non-partition callers (D2). Sent to whatever `token_exchange_issuer` names. |
 | `RefreshAuthSession` | `refresh_token` grant. Fills in `Authentication::refresh_authentication`, which currently returns `NotSupported`. |
 | `GetUserInfo`, `GetUserId`, `GetProviderUserId` | Moves off the auth path entirely, see D7. `GetProviderUserId` maps an internal ID to the upstream provider's ID. With an external issuer the provider's `sub` *is* the ID, so it has no successor. |
@@ -682,6 +686,13 @@ role or group claim, ignoring which partition was asked about (D8). The action v
 common to both tiers. What differs is whether an action is scoped to a partition or held
 everywhere.
 
+The vocabulary starts with two ordinary actions, `read` and `write`, which `UrcAuthApi` grants
+already list. `read` is implied by any grant on a partition: a caller who reaches it may read
+it, so reads make no check beyond reaching the partition. `write` has to be granted. Every
+operation that changes partition state asks `write` (D9), and an operation that needs one of the
+privileged actions (`obliterate`, `owner`, `admin`, `migrate`, `push-protected`, `set-protected`, `presign`)
+asks that action.
+
 `resources` is a list of `{resource_id, permission}` pairs, and the server reads the permission
 half. Both readers live in
 [`lore-server/src/grpc/mod.rs`](../../lore-server/src/grpc/mod.rs): `get_matching_permissions`
@@ -703,7 +714,7 @@ although both groups share a `bypass_protection` variable they waive different t
 
 A Tier 2 deployment grants these per partition in the resource claim. A Tier 1 deployment grants
 them globally through a role. One behavior to preserve: with no verifier configured the presign
-gate is open today, and the `AllowAllRepositoryAuthorizer` default keeps it that way.
+gate is open today, so `presign` is in `AllowAllRepositoryAuthorizer`'s fixed grant set (D8).
 
 ### D5. The domain check keeps its logic, and the issuer keeps the list
 
@@ -836,27 +847,51 @@ OIDC does not supply one. Deployments with a directory can implement `UserServic
 `UserService` implementation show identifiers.
 
 The lookup runs on the client and bypasses the Lore server, which keeps personal information out
-of it. So the directory is discovered like the auth service: the server advertises
-`user_url` on the endpoint, `auth_url` when absent, and the client selects the
-`UserService` implementation from that URL. The directory's host must be under a domain that is
-found in one of the token's `aud` names.
+of it. So the server advertises the directory on the endpoint, and the client picks the
+`UserService` implementation from what is advertised:
 
-The directory operations outlive the auth service, so they get a gRPC API of their own:
-`lore.user.v1.UserService`, carrying `GetUserInfo`, `GetUserId` and `LookupUserPermissions` with
-their messages copied field for field from `auth_api.proto`. The copy is wire-identical for
-simple migration.
+- `user_url` set: `lore.user.v1.UserService` at `user_url`.
+- Otherwise `auth_url` set: the legacy `GetUserInfo` and `GetUserId` RPCs at `auth_url`.
+- Neither: the token-only default above.
 
-There is a third position for deployments that do not need the unmapping property: record a
-human-readable claim as the identity itself. Nothing in the protocol constrains what `created_by`
-holds, so a setting, `identity_claim`, names the claim used as the user identity, `sub` by
-default, `preferred_username` for a deployment that wants readable history with no directory at
-all. The server advertises the value in the environment response so every client records the
-same form (D2), and reads it from `[server.auth]` for its own creator and ownership comparisons
-(D8). The same setting serves providers whose `sub` is a poor durable identity, such as Entra ID,
-where `sub` is pairwise per client application and the stable identifier is `oid`. Choosing a
-human-readable claim is an explicit opt-in with two costs: names become permanent in history, and
-claims other than `sub` are not guaranteed unique or immutable, so a rename forks a user's
-identity and a reused username collides with its previous holder.
+The directory's host must be under a domain that is found in one of the token's `aud` names.
+
+The directory operations outlive the auth service, so they get gRPC APIs of their own, in the
+vocabulary of the other `lore.*.v1` APIs. `lore.user.v1.UserService` has `UserGet` (IDs to users)
+and `UserFind` (a username or a display name to users), which the client calls.
+`lore.user.v1.RepositoryRegistryService`, served at the same `user_url`, is called by the Lore
+server with the caller's token. It has `RepositoryList` (the repositories the caller holds
+permissions on), and `RepositoryRegister` and `RepositoryUnregister`, which register the
+repositories the server creates and deletes and record the creator as the owner, as `RebacApi`'s
+`CreateResource` and `DeleteResource` at `auth_url` do on a `UrcAuthApi` deployment. The server
+picks the registry by the same rule: `user_url`, else `auth_url`, else no registration. On every
+path the server authorizes the delete before calling the registry: the creator while they can
+still reach the repository, or a caller holding `owner` or `admin` on it. The registry may refuse
+it too, as `DeleteResource` does for a caller without `admin`. A repeated `RepositoryRegister`
+under the same name succeeds, so `ALREADY_EXISTS` means the repository is registered under another
+name, and the server refuses the create.
+
+The registry RPCs first shipped on `UserService` as `PartitionList`, `PartitionAdd` and
+`PartitionRemove`. Partitions have no names, only repositories do, and the client never calls
+them, so they moved to their own service. The old RPCs were deprecated and then removed.
+
+**The user identity is read from the token.** Lore records a user as one string, in `created_by`
+and wherever else an identity is compared. Client and server take that string from the token's
+claims by the same rule: the first of these names the token carries decides.
+
+1. `identity`.
+2. `https://lore.org/claims/identity`, the namespaced alias for providers that require
+   namespaced custom claims.
+3. `sub`.
+
+A provider whose `sub` is a good unique identity doesn't need any extra configuration. A provider
+whose `sub` is not useful as a user ID can map any value it wants into `identity` claim. Entra ID,
+whose `sub` differs per client application, can map the stable `oid` as `identity` by configuring
+a claim mapping rule. Also a deployment that wants readable history without a user directory can
+map `preferred_username` into `identity`. A deployment where no single claim is unique can map a
+composition such as `tid:oid`.
+
+Only the first name present is read. If its value is empty or not a string, the token is invalid.
 
 #### The repository catalog
 
@@ -878,11 +913,17 @@ listing everything it holds, as a local server does today. That setting exists f
 alone and gates no access decision. A `UrcAuthApi` deployment gets an implementation that calls
 `LookupUserPermissions` and behaves exactly as today.
 
+A deployment advertising `user_url` gets an implementation that calls `RepositoryList` on the
+`lore.user.v1.RepositoryRegistryService` there. The answer is a stream of repository ids, which the catalog
+collects and pages itself as the baseline catalog pages the store.
+
 The choice is not bound to the authorizer. `repository_catalog` in `[server.auth]` names the
-catalog (`baseline` or `auth_service`) and `repository_catalog_url` the endpoint the auth-service
-catalog asks; absent, the catalog follows `auth_url`, set meaning the auth service and unset the
-baseline. So a Tier 1 or Tier 2 deployment whose auth service accepts its tokens keeps the
-`LookupUserPermissions` catalog, and a `UrcAuthApi` deployment can list from the store instead.
+catalog (`baseline`, `auth_service` or `user_service`) and `repository_catalog_url` the endpoint
+the auth-service catalog asks. Absent, the catalog follows the endpoints by the rule the client
+uses to pick its directory: `user_url` set means `user_service`, otherwise `auth_url` set means
+`auth_service`, and neither means the baseline. So a Tier 1 or Tier 2 deployment whose auth
+service accepts its tokens keeps the `LookupUserPermissions` catalog, and a `UrcAuthApi`
+deployment can list from the store instead.
 The catalog forwards the caller's own token, so the endpoint has to accept the tokens the server
 verifies. No client-side check is needed for that forwarding: the client's send-check (D5)
 already confines a token to servers under its `aud`, and the server it reaches holds the token
@@ -939,11 +980,16 @@ that. So when `jwt_issuer` holds an https URL the server fetches
 `iss` against the same value. `[server.auth.jwk].endpoint` stays as the override for providers with
 non-standard discovery.
 
-`[server.auth]` therefore gains `permission_claim`, `baseline_access`, `repository_catalog`,
-`repository_catalog_url`, `resource_claim`, `resource_id_claim`, `resource_id_template`,
-`resource_wildcard` and `identity_claim` (D7, `sub` by default, compared wherever the server
-checks a recorded identity). `permission_claim` is
-exercised from phase 2 onwards, because it is what Tier 1 runs on. `baseline_access` steers only
+A `token_exchange_issuer` that `jwt_issuer` doesn't list is a separate token service with keys of
+its own. The server discovers them the same way, from `<token_exchange_issuer>`, and verifies a token
+whose `iss` names the service against those keys only, and every other token against the
+`jwt_issuer` keys only, so neither can sign tokens in the other's name. `[server.auth.jwk].endpoint`
+applies to the `jwt_issuer` keys alone.
+
+`[server.auth]` therefore gains `permission_claim`, `implicit_actions`, `baseline_access`,
+`repository_catalog`, `repository_catalog_url`, `resource_claim`, `resource_id_claim`,
+`resource_id_template` and `resource_wildcard`. `permission_claim` and `implicit_actions` are
+exercised from phase 2 onwards, because they are what Tier 1 runs on. `baseline_access` steers only
 what the default `RepositoryCatalog` lists (D7), never an access decision. The other four only
 matter once a per-partition claim is in play, so phase 4 for a new deployment and immediately for
 a `UrcAuthApi` one. There is no service-account setting, because D4 turned that check into two
@@ -958,7 +1004,7 @@ needed because D1 made Tier 1 answer every partition question through this trait
 struct VerifiedToken<'a> { raw: &'a str, claims: &'a AuthorizationToken }
 
 check_repository_access(token: Option<&VerifiedToken>, repository: RepositoryId,
-                        action: Option<&str>) -> Result<(), Status>
+                        action: &str) -> Result<(), Status>
 ```
 
 Two changes from today's `check_repository_access(authorization: Option<String>, repository_id)`:
@@ -978,10 +1024,9 @@ Two changes from today's `check_repository_access(authorization: Option<String>,
   `is_service_account` (D4). Under Tier 2 the answer comes from the resource claim. Under Tier 1
   there is no resource claim, but a Tier 1 token will carry these as global permissions in
   `permission_claim`. A Tier 1 token that carries none of those permissions is denied those
-  operations, and a token that carries one holds it across every partition. `None` is the plain
-  reachability question the existing call sites ask. `AllowAllRepositoryAuthorizer` ignores
-  the action and permits it, which is what keeps a server with no `[server.auth]` able to do
-  everything locally.
+  operations, and a token that carries one holds it across every partition. The action is
+  required: every operation names the one it performs (D4, D9).
+  `AllowAllRepositoryAuthorizer` answers from a fixed grant set, below.
 
 The two implementations:
 
@@ -996,12 +1041,12 @@ Four implementations exist in total, and the deployment's configuration selects 
 
 ```mermaid
 flowchart TD
-    A{"[server.auth] configured?"} -- no --> AA["AllowAllRepositoryAuthorizer<br/>every check passes"]
+    A{"[server.auth] configured?"} -- no --> AA["AllowAllRepositoryAuthorizer<br/>fixed grants: read, write, obliterate, presign"]
     A -- yes --> B{"legacy UrcAuthApi deployment?"}
     B -- yes --> AC["AuthClientAuthorizer<br/>online CheckUserPermission call per check"]
     B -- no --> C{"resource_claim set?"}
     C -- "yes (Tier 2)" --> TC["ResourceGrantsAuthorizer<br/>per-partition grants read from the resource claim"]
-    C -- "no (Tier 1)" --> TR["GlobalGrantsAuthorizer<br/>global actions read from permission_claim"]
+    C -- "no (Tier 1)" --> TR["GlobalGrantsAuthorizer<br/>implicit_actions plus global actions from permission_claim"]
 ```
 
 #### Tier 2 authorizes from the resource claim
@@ -1010,8 +1055,9 @@ The decision rule is D4's claim model applied per call. `check_repository_access
 action)` reads the claim named by `resource_claim` and looks for an entry matching partition
 `p`. An entry matches when its resource — the entry field named by `resource_id_claim`,
 `resource_id` by default — equals what `resource_id_template` renders for `p`, or equals the
-configured `resource_wildcard`. No matching entry means denied. When the call names an action,
-the matching entries' `permission_claim` values, merged, must also include that action.
+configured `resource_wildcard`. No matching entry means denied. The matching entries'
+`permission_claim` values, merged, must also include the action asked, except `read`, which
+any matching entry grants.
 
 Under Tier 2 access to all partitions needs to be allowed explicitly. A token with no entry
 for a partition cannot touch it, plain reads included. A client that has not exchanged for a
@@ -1022,9 +1068,10 @@ See D4 for the claim shape and the wildcard semantics.
 #### Tier 1 grants actions globally, not per partition
 
 Tier 1 makes one decision per *action*, not per action-and-partition. Any principal that passes
-authentication reaches every partition the server holds, and a small number of principals hold
-extra actions that apply everywhere: `obliterate`, `owner`, `admin`, `migrate`, `push-protected`,
-`presign`. There is
+authentication reads every partition the server holds and, unless the deployment moves `write`
+into the role claim (`implicit_actions`, below), writes it, and a small number of
+principals hold extra actions that apply everywhere: `obliterate`, `owner`, `admin`, `migrate`, `push-protected`,
+`set-protected`, `presign`. There is
 no way to say "obliterate, but only in this partition." That is what distinguishes Tier 1 from
 Tier 2, and per-partition narrowing is exactly what P4 and Tier 2 exist to provide.
 
@@ -1034,24 +1081,35 @@ scope carrying a realm-roles mapper that writes `realm_access.roles` into every 
 no configuration at all, and Dex emits a flat `groups` claim. Role administration stays in the
 identity provider, which is where this migration is trying to move it.
 
-Two settings carry it, and `resource_claim` is what selects the tier. The third sits beside them
-in `[server.auth]` but touches listing only:
+Three settings carry it, and `resource_claim` is what selects the tier. The rest sit beside them
+in `[server.auth]` but touch listing only:
 
 | Setting | Meaning |
 | --- | --- |
 | `permission_claim` | Dotted path to the actions claim, for example `realm_access.roles` on Keycloak or `groups` on Dex. Claim values are action names. |
+| `implicit_actions` | Tier 1 only. Actions every token holder gets, added to whatever `permission_claim` carries and to `read`, which any token implies. Defaults to `["write"]`; `[]` makes write a role, or makes the server read-only without `permission_claim`. Any action may be listed, privileged ones included; an unknown name is a configuration error. The server refuses to start with it set beside `resource_claim` or `auth_url`, where it would do nothing. |
 | `resource_claim` | Present means Tier 2, and actions are scoped by the resource beside them. Absent means the `permission_claim` actions are global, which is Tier 1. |
 | `baseline_access` | What the default `RepositoryCatalog` (D7) lists when no custom implementation is configured. `denied`, the default, lists none. `reachable` lists every repository the server holds. It gates no access decision. |
-| `repository_catalog` | Which catalog (D7) answers the listing: `baseline`, per `baseline_access`, or `auth_service`, a `UrcAuthApi` service's `LookupUserPermissions`. Absent, `auth_service` when `auth_url` is set and `baseline` otherwise. |
+| `repository_catalog` | Which catalog (D7) answers the listing: `baseline`, per `baseline_access`; `auth_service`, a `UrcAuthApi` service's `LookupUserPermissions`; or `user_service`, `RepositoryList` at `user_url`. Absent, `user_service` when `user_url` is set, else `auth_service` when `auth_url` is set, and `baseline` otherwise. |
 | `repository_catalog_url` | The endpoint the `auth_service` catalog asks, `auth_url` by default. It receives the caller's token, so it must accept the tokens this server verifies. |
 
 A deployment that configures `[server.auth]` but no `permission_claim` leaves every authenticated
-principal with ordinary access and no admin actions at all. That fails closed on every privileged
-operation while leaving ordinary use working.
+principal with `implicit_actions` and no admin actions at all. That fails closed on every
+privileged operation while leaving ordinary use working.
 
-All the checks are disabled for servers that do not set `[server.auth]`.
-`AllowAllRepositoryAuthorizer` answers and permits everything, which is what keeps a deployment
-with no OIDC integration working as it does today.
+Servers that do not set `[server.auth]` verify no tokens, and `AllowAllRepositoryAuthorizer`
+answers every check, with or without a token, from a fixed grant set: `read`, `write`,
+`obliterate` and `presign`. That is what a server with no auth permits today, so it keeps working
+as it does, apart from the repository delete change below. `owner` is deliberately not in the set, so that actions later tied to it are not
+handed to anonymous callers. Repository administration, delete and branch protect and unprotect,
+admits `owner` or `admin`, or `write` for the repository's creator (D9), and without a token there
+is no identity to compare: every caller is `<unknown>`, while the recorded creator is whatever
+identity the client sent at create. So the creator path needs only `write` there, which keeps a
+local server protecting branches as it does today. It also lets any caller delete a repository
+created by a client with an `identity` configured, which no caller could delete before. `admin`, `migrate`, `push-protected` and `set-protected` are not
+in the set either, so admin lock stays refused and protected branches stay protected. Stating the
+set in the authorizer replaces the call sites that currently special-case "no token" to get the
+same answer.
 
 The existing `AuthClientAuthorizer` stays for `UrcAuthApi` deployments.
 
@@ -1081,7 +1139,7 @@ existence by name. The Compatibility note about status codes covers the intercep
 | --- | --- | --- |
 | [`auth/jwt_interceptor.rs:71`](../../lore-server/src/auth/jwt_interceptor.rs) | gRPC interceptor | The partition check moves onto the configured authorizer, either inside the interceptor or in the handlers it covers. Synchronous call site. See below. |
 | [`repository_query.rs`](../../lore-server/src/grpc/handlers/repository_query.rs) | repository query and get, v0 and v1 | Move onto the configured authorizer, keeping `RepositoryNotFound` on denial. |
-| [`quic/storage_service_v4.rs:189`](../../lore-server/src/quic/storage_service_v4.rs) | QUIC storage authorize | `check_repository_access(token, repo, None)` at session start, once per session rather than per operation. |
+| [`quic/storage_service_v4.rs:189`](../../lore-server/src/quic/storage_service_v4.rs) | QUIC storage authorize | Enumerate the caller's grants at session start, once per session, and answer each command's action from them. |
 | [`protocol/storage/connect.rs:87`](../../lore-server/src/protocol/storage/connect.rs) | QUIC storage connect | Same, at connect. |
 | [`protocol/storage/copy.rs:143`](../../lore-server/src/protocol/storage/copy.rs) | QUIC cross-partition copy, source side | `check_repository_access` on the source partition. |
 | [`grpc/storage/v1/copy.rs:83`](../../lore-server/src/grpc/storage/v1/copy.rs) | gRPC cross-partition copy, source side | Same. |
@@ -1148,6 +1206,28 @@ defined in the headers in a standardized way. The lock action checks, and notifi
 subscribe are the current exceptions that authorize calls through a partition declared in the
 request body.
 
+**Every operation asks one action.** The entry-point check, whether the tower layer, the QUIC
+session start and connect, or the HTTP middleware, enumerates the caller's grants on the partition
+it names and admits the request unless the partition is unreachable. It asks no action itself. Each handler then asks the one action its
+operation needs. Operations that need a privileged action ask it instead of `write`: admin lock
+asks `migrate`, obliterate asks `obliterate`, presign asks `presign`. Repository administration,
+delete and branch protect and unprotect, admits `owner` or `admin`, or `write` for the
+repository's creator. Protect and unprotect also admit `set-protected`. Where a privileged action waives an ordinary check, as on unlocking another
+user's lock or pushing to a protected branch, the handler accepts the privileged action or falls
+back to `write` with the ordinary check applied. Other operations that change partition state ask `write`: storage put, put-resolved, copy
+destination, the mutable store and compare-and-swap, and a verify that heals, on gRPC and QUIC alike; branch create,
+delete, push and metadata set; lock; repository metadata set. Everything else is a read, which
+the entry point's reachability check already decided, so it makes no check of its own. The
+handler checks
+answer in memory from the grants the entry point enumerated, so they add no authorizer round trip
+on any tier. On the legacy path that means no extra `CheckUserPermission` call: an access token is
+answered from its `resources` claim with no call, and an identity token gets the one call the entry
+point already makes, whose response carries the full permission list. The privileged checks above
+stack on top of these. A test enumerates every RPC
+of the partition-scoped services and fails on one with no action assigned, so a new RPC cannot skip
+the decision. On a server with no `[server.auth]` the allow-all set (D8) answers these as such a
+server behaves today, apart from repository delete (D8).
+
 **Notification is the exception either way.** `NotificationService::subscribe`
 ([`notification_service.rs`](../../lore-server/src/grpc/notification_service.rs)) takes the
 partition from `SubscribeRequest.repository`, the request *body*, and registers the stream on that
@@ -1171,8 +1251,8 @@ than requiring a claim for a partition that does not exist.
   them and reads `auth_url` as it does now, and a new client falls back to `auth_url` when
   `oidc_issuer` is absent or when the deployment has not made OIDC the default (D2).
   No `UrcAuthApi` method changes. The OIDC client stops calling them. A new
-  client against an old server sees no `oidc_issuer` and uses the legacy path. An old client
-  against a new server works as long as the server keeps its legacy `auth_url` advertised, which the
+  client against an old server sees no `oidc_issuer` and uses the gRPC path. An old client
+  against a new server works as long as the server keeps its gRPC `auth_url` advertised, which the
   migration phases require until the last phase. Two trait signatures change.
 - **What `lore repo list` shows** — A deployment with no `RepositoryCatalog` implementation lists
   every partition the server holds rather than the subset the caller was granted (D7). On Tier 1
@@ -1197,12 +1277,12 @@ than requiring a claim for a partition that does not exist.
   it. The
   granted-scope field the refresh path wants is additive and `#[serde(default)]`. An existing
   `tokenstore.toml` parses unchanged, and entries written by the new client and read by an old one
-  lose only that field. Tokens on the legacy path keep working untouched, as does partition
+  lose only that field. Tokens on the gRPC path keep working untouched, as does partition
   data. The legacy `tokens.toml` is already left alone by the current code and stays that way.
 - **CLI and public API** — The CLI gains a global `--auth-mode` flag and the library an `auth_mode`
   field on `LoreGlobalArgs`, both optional and both defaulting to what the server advertises (D2).
   The field appends to `lore_global_args_t`, and a C caller that leaves it unset gets that same
-  default. Both retire with the legacy path in phase 5.
+  default. Both retire with the gRPC path in phase 5.
   `lore login` gains `--client-id` and `--client-secret`, the latter
   reading from an environment variable or stdin rather than taking a literal by default (see
   Security Considerations). No flag selects the grant in phase 3. The device grant serves both the
@@ -1215,7 +1295,14 @@ than requiring a claim for a partition that does not exist.
   output formats are unchanged. `lore-capi` gains no new entry points, but its existing
   `flag_service_account` field loses its meaning once deployments stop emitting the claim, and
   reads as `0` for everyone.
-- **Configuration** — `[server.auth]` gains the six fields in D8, all optional. Two existing
+- **Read-only grants start meaning what they say** — Today any entry naming a partition gives
+  full access to it. Once every operation that changes state asks `write` (D9), a grant without
+  `write` can no longer push, lock or edit metadata. Any grant still reads. Branch protect and unprotect, which any caller with access could use, need
+  `owner`, `admin` or `set-protected`, or `write` for the repository's creator. `UrcAuthApi` already lists the two separately, so no grant has to change. Tier 1
+  read and write are unaffected by default, since `implicit_actions` grants both. A server with no
+  `[server.auth]` keeps its permissions, except that any caller can delete a repository created
+  by a client with an `identity` configured (D8).
+- **Configuration** — `[server.auth]` gains the fields listed in D8, all optional. Two existing
   fields stop being optional: with `[server.auth]` present, the server refuses to start unless both
   `jwt_issuer` and `jwt_audience` are set (see Security Considerations). That is the one breaking
   configuration change here. A deployment running today with `[server.auth]` and no `jwt_audience`
@@ -1252,8 +1339,9 @@ and `idp` stop being required. Tokens that verify today continue to verify ident
 **Phase 2, the server accepts standard tokens.** Discovery-based `jwks_uri`, the configurable
 resource claim, the [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) profile check, both new `RepositoryAuthorizer` implementations, and
 **all of D9**: the trait signature change and every enforcement point rewired, including the
-repository-query handlers and the services the interceptor covers.
-Servers keep their existing config and behave as before, and a new config selects the new path.
+repository-query handlers and the services the interceptor covers, each asking the one
+action its operation needs. Servers keep their existing config and behave as before, apart from
+the permission changes listed under Compatibility, and a new config selects the new path.
 
 This phase also owns the test infrastructure, including the two providers the Goals ask for. Testing
 against one proves Lore works with that provider, and the second proves more general compatibility.
@@ -1263,8 +1351,8 @@ phase-3 client on Tier 1 reaches the interceptor's services on its first push, a
 query` reaches the repository-query handlers immediately after.
 
 **Phase 3, client OIDC provider, Tier 1.** The OIDC `Authentication` implementation, discovery, the
-device grant, client credentials, refresh, and revocation. Tokens on the legacy path are unaffected.
-The server starts advertising `oidc_issuer` alongside `auth_url`, with the legacy path still the
+device grant, client credentials, refresh, and revocation. Tokens on the gRPC path are unaffected.
+The server starts advertising `oidc_issuer` alongside `auth_url`, with the gRPC path still the
 default for clients that express no preference. Users and CI jobs opt into the new path with
 `auth_mode` (D2), which is how the new implementation gets exercised against a real deployment
 before anyone else moves, and the operator flips the default with `oidc_preferred` when it holds
@@ -1275,15 +1363,15 @@ in parallel for the whole phase, which is what makes rollback cheap: clear `oidc
 A deployment on the custom-issuer variant can advertise `oidc_issuer` only once its auth service
 serves discovery, the device grant and tokens whose `iss` is the issuer URL (D1). That work
 happens outside this repository and needs starting early. Until it lands the deployment stays on
-the legacy path, which this phase leaves fully working.
+the gRPC path, which this phase leaves fully working.
 
 **Phase 4, Tier 2.** Token exchange with resource indicators. Gated per deployment by
 `token_exchange_issuer` and one of the two partition-naming templates (D2), so a deployment that
 sets none of them stays on Tier 1 indefinitely. For a deployment on the custom-issuer variant this
 phase waits on that issuer's exchange grant (D1), and nothing regresses while it is pending: the
-deployment stays on the legacy path or on Tier 1 until the grant is live.
+deployment stays on the gRPC path or on Tier 1 until the grant is live.
 
-**Phase 5, retire the legacy client path.** Only once no supported deployment advertises a
+**Phase 5, retire the gRPC client path.** Only once no supported deployment advertises a
 non-OIDC `auth_url`, and `auth_mode` goes with it. For a deployment still serving
 `UrcAuthApi` the route to that state is the
 custom-issuer variant: the same service adds the standard endpoints (D1) and serves both
@@ -1306,7 +1394,7 @@ here and are the natural follow-up. A deployment that grants a wide suffix is ex
 as it is today.
 
 **Downgrade during migration.** For the duration of phases 3 and 4 a server advertises both a
-legacy `auth_url` and an OIDC issuer, so an attacker who can modify the environment response can
+gRPC `auth_url` and an OIDC issuer, so an attacker who can modify the environment response can
 steer a client to whichever is weaker. The environment endpoint is served over TLS and the client
 validates the certificate, so this needs a compromised transport, the same position from which the
 attacker could strip auth entirely today. An attacker cannot steer a client that pins `auth_mode`
@@ -1344,6 +1432,12 @@ The action parameter added to the interface also allows a hybrid approach, where
 are answered from the token with no network call, while writes, or only destructive actions such
 as `obliterate`, do online checks for every call.
 
+**Tier 1 gives every token holder write access by default.** `implicit_actions` defaults to
+`["write"]`, which matches what an authenticated principal can do on such a server today.
+Anyone the provider will issue a token to with the right `aud` can push to every partition. A
+deployment whose provider serves a wider population than its writers sets `implicit_actions` to
+`[]` and grants the rest through roles.
+
 **`baseline_access = "reachable"` discloses partition names to every authenticated caller.**
 With it set, `lore repo list` returns what the server holds rather than what the caller was
 granted (D7). That is correct under Tier 1, where reachability is global anyway, and an
@@ -1362,9 +1456,10 @@ identifier. Today's tokens always carry a display name and username whether or n
 **The forgettable name mapping survives intact by default.** Revision history records a user
 identifier and not a name, so an operator can unmap that identifier from a person, on a departure
 or an erasure request, without rewriting history. Resolving names through a directory at read time
-is what makes that possible, and D7 keeps it that way. The identity-claim option in D7 trades the
-property away deliberately: a deployment that records `preferred_username` into history chooses
-readability over erasability, and the default stays `sub`. The `UserService` default answers
+is what makes that possible, and D7 keeps it that way. The `identity` claim in D7 trades the
+property away deliberately: an issuer that copies `preferred_username` into it puts names into
+history, choosing readability over erasability, and a token without the claim stays on `sub`. The
+`UserService` default answers
 from the caller's own token rather than accumulating a local cache of other people's names.
 
 **Tokens stay out of logs.** The existing discipline holds: `set_sensitive` on the gRPC
@@ -1388,7 +1483,7 @@ endpoint's `body_excerpt`: bounded, and never echoing a credential.
   auth service, including serving discovery at a URL its tokens carry as `iss` (D1). This is work
   outside this repository, and for the deployment driving this proposal it is in hand.
   — *invalidated if:* an auth service cannot be extended, in which case that deployment stays on
-  the legacy path and phase 5 waits on it.
+  the gRPC path and phase 5 waits on it.
 
 **Risks**
 

@@ -12,11 +12,13 @@ use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Partition;
 use lore_revision::runtime::execution_context;
+use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
 use lore_storage::StoreError;
 use lore_storage::StoreGetData;
 use lore_storage::StoreMatchResult;
 use lore_storage::StoreObliterateStats;
+use lore_storage::immutable_store::CopyBehavior;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::LabelArray;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
@@ -128,8 +130,7 @@ where
                     let Some(store) = weak.upgrade() else {
                         break;
                     };
-                    let client = store.client_container.client().read().await;
-                    let stats = client.connection_stats().await;
+                    let stats = store.client_container.connection_stats().await;
                     if let Some(stats) = stats {
                         quic_instruments.observe(&stats);
                     }
@@ -168,12 +169,9 @@ where
         repository: Partition,
         addresses: Vec<Address>,
     ) -> Result<QueryResponse, StoreError> {
-        let meta = ServiceRequestMeta {
-            client_epoch: self.client_container.epoch(),
-            address: None,
-        };
+        let (meta, client) = self.client_container.request_client(None);
 
-        let service_result = async {
+        let service_result = async move {
             let context = execution_context();
             let request = Query {
                 header: ReplicationHeader {
@@ -185,7 +183,6 @@ where
                 },
                 addresses,
             };
-            let client = self.client_container.client().read().await;
             client.local_query(request).await
         }
         .observe(
@@ -207,6 +204,16 @@ impl<ClientType> ImmutableStore for Replica<ClientType>
 where
     ClientType: StoreClient,
 {
+    /// Nothing on disk to claim.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        Ok(None)
+    }
+
     /// The peer answers exact addresses only, so nothing it returns can have come from another
     /// partition.
     fn isolates_partitions(&self) -> bool {
@@ -269,12 +276,8 @@ where
             return Err(StoreError::internal("client is unhealthy"));
         }
 
-        let meta = ServiceRequestMeta {
-            client_epoch: self.client_container.epoch(),
-            address: Some(address),
-        };
+        let (meta, client) = self.client_container.request_client(Some(address));
 
-        let store = self.clone();
         let service_result = async move {
             let context = execution_context();
             let request = GetMetadata {
@@ -287,7 +290,6 @@ where
                 },
                 address,
             };
-            let client = store.client_container.client().read().await;
             client.local_get_metadata(request).await
         }
         .observe(
@@ -314,14 +316,9 @@ where
             return Err(StoreError::internal("client is unhealthy"));
         }
 
-        let meta = ServiceRequestMeta {
-            client_epoch: self.client_container.epoch(),
-            address: Some(address),
-        };
+        let (meta, client) = self.client_container.request_client(Some(address));
 
-        let replica = self.clone();
-        let client = replica.client_container.client().read().await;
-        let service_result = async {
+        let service_result = async move {
             let context = execution_context();
             let request = Get {
                 header: ReplicationHeader {
@@ -362,14 +359,9 @@ where
             return Err(StoreError::internal("client is unhealthy"));
         }
 
-        let meta = ServiceRequestMeta {
-            client_epoch: self.client_container.epoch(),
-            address: Some(address),
-        };
+        let (meta, client) = self.client_container.request_client(Some(address));
 
-        let replica = self.clone();
-        let client = replica.client_container.client().read().await;
-        let service_result = async {
+        let service_result = async move {
             let request = make_put_message(repository, address, fragment, payload, force)?;
             client.local_put(request).await?;
             Ok(())
@@ -425,7 +417,7 @@ where
         None
     }
 
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, _options: FlushOptions) -> Result<(), StoreError> {
         Ok(())
     }
 
@@ -439,7 +431,7 @@ where
         _source_address: Address,
         _destination_partition: Partition,
         _destination_context: Context,
-        _durable: bool,
+        _behavior: CopyBehavior,
     ) -> Result<(), StoreError> {
         Err(StoreError::internal("copy not supported on read replica"))
     }

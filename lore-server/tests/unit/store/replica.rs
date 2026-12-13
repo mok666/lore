@@ -32,6 +32,7 @@ use lore_storage::StoreError;
 use lore_storage::StoreGetData;
 use lore_storage::StoreMatch;
 use lore_storage::StoreMatchResult;
+use lore_storage::immutable_store::CopyBehavior;
 use lore_telemetry::LabelArray;
 use lore_transport::ProtocolError;
 use lore_transport::quic::client::ConnectionStats;
@@ -212,7 +213,10 @@ async fn copy_returns_error() {
                     address,
                     partition,
                     lore_base::types::Context::default(),
-                    false,
+                    CopyBehavior {
+                        durable: false,
+                        do_not_replicate: false,
+                    },
                 )
                 .await
                 .expect_err("copy should not be supported on read replica");
@@ -331,14 +335,12 @@ mod handle_service_response {
                 .expect("Creation should work");
                 let replica = Arc::new(replica);
 
-                let start_epoch = replica.client_container.epoch();
+                let (meta, _) = replica.client_container.request_client(None);
+                let start_epoch = meta.client_epoch;
                 let error = handle_service_response::<(), MockClient>(
                     Err(ReplicationStoreClientError::ConnectionFailed),
                     replica.clone(),
-                    ServiceRequestMeta {
-                        client_epoch: start_epoch,
-                        address: None,
-                    },
+                    meta.clone(),
                 )
                 .unwrap_err();
                 assert!(matches!(error, StoreError::Internal(_)));
@@ -349,6 +351,19 @@ mod handle_service_response {
 
                 // unblock and observe new client regenerated
                 tx.send(Ok(make_mock_client())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(replica.client_container.is_healthy());
+                assert_eq!(replica.client_container.epoch(), start_epoch + 1);
+
+                // Reporting the replaced client's failure again leaves its successor in place. A
+                // regeneration would mark the client unhealthy and wait on the empty factory.
+                let error = handle_service_response::<(), MockClient>(
+                    Err(ReplicationStoreClientError::ConnectionFailed),
+                    replica.clone(),
+                    meta,
+                )
+                .unwrap_err();
+                assert!(matches!(error, StoreError::Internal(_)));
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert!(replica.client_container.is_healthy());
                 assert_eq!(replica.client_container.epoch(), start_epoch + 1);
@@ -880,6 +895,7 @@ mod get {
                                 match_made: lore_storage::StoreMatch::MatchFull,
                                 partition: repository.into(),
                                 payload: Some(payload.clone()),
+                                content: None,
                             })
                         });
                 }
@@ -1025,6 +1041,7 @@ mod get_metadata {
                             match_made: lore_storage::StoreMatch::MatchFull,
                             partition: repository.into(),
                             payload: None,
+                            content: None,
                         })
                     });
 
@@ -1081,6 +1098,7 @@ mod get_metadata {
                             match_made: lore_storage::StoreMatch::MatchPartition,
                             partition: repository.into(),
                             payload: None,
+                            content: None,
                         })
                     });
 

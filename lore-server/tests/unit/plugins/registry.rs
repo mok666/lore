@@ -34,12 +34,14 @@ use lore_server::plugins::traits::NotificationPluginContext;
 use lore_server::plugins::traits::NotificationPluginFactory;
 use lore_server::plugins::traits::PluginError;
 use lore_server::plugins::traits::TopologyPluginFactory;
+use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
 use lore_storage::KeyValueStream;
 use lore_storage::MutableStore;
 use lore_storage::StoreError;
 use lore_storage::StoreGetData;
 use lore_storage::StoreObliterateStats;
+use lore_storage::immutable_store::CopyBehavior;
 use opentelemetry_sdk::resource::ResourceDetector;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::Receiver;
@@ -58,6 +60,16 @@ struct MockImmutableStore;
 
 #[async_trait]
 impl ImmutableStore for MockImmutableStore {
+    /// Nothing on disk to claim.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        Ok(None)
+    }
+
     async fn query(
         self: Arc<Self>,
         _partition: Partition,
@@ -130,7 +142,7 @@ impl ImmutableStore for MockImmutableStore {
         None
     }
 
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, _options: FlushOptions) -> Result<(), StoreError> {
         Ok(())
     }
 
@@ -144,7 +156,7 @@ impl ImmutableStore for MockImmutableStore {
         _source_address: Address,
         _destination_partition: Partition,
         _destination_context: Context,
-        _durable: bool,
+        _behavior: CopyBehavior,
     ) -> Result<(), StoreError> {
         Err(StoreError::internal("Copy not supported by this store"))
     }
@@ -155,6 +167,20 @@ struct MockMutableStore;
 
 #[async_trait]
 impl MutableStore for MockMutableStore {
+    /// Nothing on disk to claim.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        Ok(None)
+    }
+
+    fn stored_typed_key(&self, key: Hash, _key_type: KeyType) -> Hash {
+        key
+    }
+
     async fn load(
         self: Arc<Self>,
         _partition: Partition,
@@ -189,11 +215,12 @@ impl MutableStore for MockMutableStore {
         self: Arc<Self>,
         _partition: Partition,
         _key_type: KeyType,
+        _consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         Err(StoreError::internal("Not implemented"))
     }
 
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, _options: FlushOptions) -> Result<(), StoreError> {
         Ok(())
     }
 }

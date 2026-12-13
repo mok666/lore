@@ -66,6 +66,7 @@ mod forwarded_request {
     use lore_proto::lore::repository::v1::RepositoryCreateRequest;
     use lore_proto::lore::repository::v1::RepositoryCreateResponse;
     use lore_revision::lore::RepositoryId;
+    use lore_server::authnz::repository_registry::RepositoryRegistry;
     use lore_server::grpc::forwarded_requests::ForwardedRequestResult;
     use lore_server::grpc::forwarded_requests::ForwardedRequests;
     use lore_server::grpc::forwarded_requests::InternalClientError;
@@ -163,6 +164,13 @@ mod forwarded_request {
                 response: Arc::clone(&self.response),
             })
         }
+
+        fn forwarded_lock_service(
+            &self,
+        ) -> Box<dyn lore_server::grpc::forwarded_requests::lock_service::ForwardedLockServiceClient>
+        {
+            unreachable!("forwarded_lock_service should not be called in repository_create tests")
+        }
     }
 
     fn make_request(repository_id: RepositoryId, name: &str) -> Request<RepositoryCreateRequest> {
@@ -201,7 +209,7 @@ mod forwarded_request {
 
             let response = handler(
                 make_request(repository_id, "test-repo"),
-                None, /* no auth */
+                &RepositoryRegistry::Unregistered,
                 immutable_store,
                 mutable_store,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
@@ -236,7 +244,7 @@ mod forwarded_request {
 
             let err = handler(
                 make_request(repository_id, "test-repo"),
-                None,
+                &RepositoryRegistry::Unregistered,
                 immutable_store,
                 mutable_store,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
@@ -267,7 +275,7 @@ mod forwarded_request {
 
             let err = handler(
                 make_request(repository_id, "test-repo"),
-                None,
+                &RepositoryRegistry::Unregistered,
                 immutable_store,
                 mutable_store,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
@@ -300,7 +308,7 @@ mod forwarded_request {
 
             let response = handler(
                 make_request(repository_id, "my-repo"),
-                None, /* no auth */
+                &RepositoryRegistry::Unregistered,
                 immutable_store,
                 mutable_store,
                 &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
@@ -315,6 +323,253 @@ mod forwarded_request {
                 .repository
                 .expect("response should include Repository");
             assert_eq!(repo.name, "my-repo");
+        }))
+        .await;
+    }
+}
+
+mod zero_repository_id {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_proto::lore::repository::v1::RepositoryCreateRequest;
+    use lore_revision::lore::RepositoryId;
+    use lore_revision::repository;
+    use lore_revision::repository::RepositoryContext;
+    use lore_server::authnz::repository_registry::RepositoryRegistry;
+    use lore_server::grpc::repository::v1::repository_create::*;
+    use lore_server::hooks::HookDispatcher;
+    use tonic::Request;
+
+    use crate::store::test_support::test_store_create;
+
+    struct TestInstrumentProvider;
+
+    impl lore_telemetry::InstrumentProvider for TestInstrumentProvider {
+        fn namespace(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    /// The all-zero id names the namespace-root partition: the create is
+    /// refused and no repository metadata is stored there.
+    #[tokio::test]
+    async fn is_refused_and_stores_nothing() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let request = Request::new(RepositoryCreateRequest {
+                id: bytes::Bytes::from_static(&[0u8; 16]),
+                name: "claimed-name".into(),
+                default_branch_id: bytes::Bytes::from(lore_base::types::Context::from(
+                    uuid::Uuid::now_v7(),
+                )),
+                default_branch_name: "main".into(),
+                ..Default::default()
+            });
+            let status = handler(
+                request,
+                &RepositoryRegistry::Unregistered,
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &None,
+                &HookDispatcher::empty(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect_err("the zero id must be refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+            let namespace_root = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                RepositoryId::default(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let err = repository::metadata_hash(namespace_root)
+                .await
+                .expect_err("no repository metadata may be stored");
+            assert!(err.is_address_not_found(), "unexpected error: {err:?}");
+        }))
+        .await;
+    }
+}
+
+mod cancelled_request {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_proto::lore::repository::v1::RepositoryCreateRequest;
+    use lore_revision::lore::RepositoryId;
+    use lore_revision::repository;
+    use lore_revision::repository::RepositoryContext;
+    use lore_revision::runtime::Cancellation;
+    use lore_server::authnz::repository_registry::RepositoryRegistry;
+    use lore_server::grpc::repository::v1::repository_create::*;
+    use lore_server::hooks::HookDispatcher;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use rand::random;
+    use tonic::Request;
+
+    use crate::store::test_support::test_store_create;
+
+    struct TestInstrumentProvider;
+
+    impl lore_telemetry::InstrumentProvider for TestInstrumentProvider {
+        fn namespace(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    /// A cancelled create answers CANCELLED before it registers the name or stores the
+    /// repository's metadata.
+    #[tokio::test]
+    async fn answers_cancelled_and_stores_nothing() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let id = random::<RepositoryId>();
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let request = Request::new(RepositoryCreateRequest {
+                id: bytes::Bytes::copy_from_slice(id.data()),
+                name: "cancelled-create".into(),
+                default_branch_id: bytes::Bytes::from(lore_base::types::Context::from(
+                    uuid::Uuid::now_v7(),
+                )),
+                default_branch_name: "main".into(),
+                ..Default::default()
+            });
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let status = with_request_cancellation(
+                cancellation,
+                handler(
+                    request,
+                    &RepositoryRegistry::Unregistered,
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    &None,
+                    &HookDispatcher::empty(),
+                    &TestInstrumentProvider,
+                ),
+            )
+            .await
+            .expect_err("a cancelled create stops before it stores anything");
+            assert_eq!(status.code(), tonic::Code::Cancelled, "{status:?}");
+
+            let context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                id,
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let err = repository::metadata_hash(context)
+                .await
+                .expect_err("no repository metadata is stored");
+            assert!(err.is_address_not_found(), "unexpected error: {err:?}");
+        }))
+        .await;
+    }
+}
+
+mod name_race {
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_proto::lore::repository::v1::RepositoryCreateRequest;
+    use lore_revision::lore::RepositoryId;
+    use lore_server::authnz::repository_registry::RepositoryRegistry;
+    use lore_server::grpc::repository::v1::repository_create::*;
+    use lore_server::hooks::HookDispatcher;
+    use rand::random;
+    use tonic::Request;
+
+    use crate::store::test_support::RacedNameWriteStore;
+    use crate::store::test_support::TestInstrumentProvider;
+    use crate::store::test_support::bind_without_metadata;
+    use crate::store::test_support::bound_id;
+    use crate::store::test_support::test_store_create;
+
+    /// Another repository binds the name after the create checked it. The create answers
+    /// `ALREADY_EXISTS` and keeps that binding.
+    #[tokio::test]
+    async fn a_create_keeps_a_name_another_repository_bound_since_its_check() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let id = random::<RepositoryId>();
+        let other = random::<RepositoryId>();
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let request = Request::new(RepositoryCreateRequest {
+                id: bytes::Bytes::copy_from_slice(id.data()),
+                name: "the-repository".into(),
+                default_branch_id: bytes::Bytes::from(lore_base::types::Context::from(
+                    uuid::Uuid::now_v7(),
+                )),
+                default_branch_name: "main".into(),
+                ..Default::default()
+            });
+            let status = handler(
+                request,
+                &RepositoryRegistry::Unregistered,
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+                &None,
+                &HookDispatcher::empty(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect_err("another repository holds the name");
+            assert_eq!(status.code(), tonic::Code::AlreadyExists, "{status:?}");
+
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "the-repository").await,
+                other
+            );
+        }))
+        .await;
+    }
+
+    /// The name maps to a repository that has no metadata, as a delete that raced a lookup by ID
+    /// can leave it. A create of the name takes it.
+    #[tokio::test]
+    async fn a_create_takes_a_name_bound_to_a_repository_without_metadata() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let id = random::<RepositoryId>();
+        let deleted = random::<RepositoryId>();
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            bind_without_metadata(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                "the-repository",
+                deleted,
+            )
+            .await;
+            let request = Request::new(RepositoryCreateRequest {
+                id: bytes::Bytes::copy_from_slice(id.data()),
+                name: "the-repository".into(),
+                default_branch_id: bytes::Bytes::from(lore_base::types::Context::from(
+                    uuid::Uuid::now_v7(),
+                )),
+                default_branch_name: "main".into(),
+                ..Default::default()
+            });
+            handler(
+                request,
+                &RepositoryRegistry::Unregistered,
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &None,
+                &HookDispatcher::empty(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect("the create takes the name");
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "the-repository").await,
+                id
+            );
         }))
         .await;
     }

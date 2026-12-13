@@ -16,11 +16,11 @@ use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
 use lore_revision::repository::RepositoryMetadata;
+use lore_revision::state::no_link_traversal;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tracing::debug;
-use tracing::info;
 use tracing::warn;
 
 use super::record::build_repository;
@@ -32,9 +32,14 @@ use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
+use crate::grpc::get_is_service_account;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
+use crate::grpc::handlers::repository_query::check_name_binds_id;
 use crate::grpc::handlers::repository_query::check_repository_query_authorization;
+use crate::grpc::handlers::repository_query::lookup_error_status;
+use crate::grpc::handlers::repository_query::metadata_hash_or_remove_name;
+use crate::grpc::handlers::repository_query::remove_stale_name;
 use crate::util::setup_execution;
 
 /// `lore.repository.v1.RepositoryService.RepositoryGet` handler.
@@ -57,6 +62,7 @@ pub async fn handler(
     let caller_context = CallerContext {
         repository_id: RepositoryId::default(), // the queried repository is named by the request
         user_id: get_user_id(request.extensions()),
+        is_service_account: get_is_service_account(request.extensions()),
         correlation_id: extract_correlation_id(&request).unwrap_or_default(),
         authorization: extract_authorization_header(&request),
     };
@@ -124,6 +130,7 @@ pub async fn repository_get_implementation(
         immutable_store,
         mutable_store,
         RepositoryId::default(),
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
@@ -141,7 +148,11 @@ pub async fn repository_get_implementation(
                     )
                     .await
                     .filter_slow_down()?
-                    .map_err(|_err| Status::not_found(format!("Repository {id} not found")))?;
+                    .map_err(|err| {
+                        lookup_error_status(&err, || {
+                            Status::not_found(format!("Repository {id} not found"))
+                        })
+                    })?;
                     (id, metadata, metadata_hash)
                 }
                 Query::Name(name) => {
@@ -154,7 +165,11 @@ pub async fn repository_get_implementation(
                     )
                     .await
                     .filter_slow_down()?
-                    .map_err(|_err| Status::not_found(format!("Repository {name} not found")))?;
+                    .map_err(|err| {
+                        lookup_error_status(&err, || {
+                            Status::not_found(format!("Repository {name} not found"))
+                        })
+                    })?;
                     (id, metadata, metadata_hash)
                 }
             };
@@ -170,7 +185,6 @@ pub async fn repository_get_implementation(
 /// metadata pointer hash. Performs the same authz check + name-mapping
 /// repair the legacy v0 handler does. `authorizer: None` skips the access
 /// check for internal lookups.
-#[allow(clippy::map_err_ignore)]
 pub(super) async fn repository_load_id(
     repository: Arc<RepositoryContext>,
     id: RepositoryId,
@@ -178,14 +192,7 @@ pub(super) async fn repository_load_id(
     token: Option<&VerifiedToken<'_>>,
 ) -> Result<(RepositoryMetadata, Hash), RepositoryError> {
     if let Some(authorizer) = authorizer {
-        check_repository_query_authorization(authorizer, token, id)
-            .await
-            .map_err(|status| {
-                debug!(%id, "User authorization failed: {status}");
-                RepositoryError::from(RepositoryNotFound {
-                    repository: id.to_string(),
-                })
-            })?;
+        check_repository_query_authorization(authorizer, token, id, id).await?;
     }
 
     let repository = Arc::new(repository.to_server_context(id));
@@ -198,30 +205,7 @@ pub(super) async fn repository_load_id(
         .await
         .forward_with::<RepositoryError, _>(|| format!("Repository {id} metadata not found"))?;
 
-    let name_repository = Arc::new(repository.to_server_context(RepositoryId::default()));
-    match repository::id_from_name(name_repository, &metadata.name).await {
-        Ok(resolved_id) if resolved_id != id => {
-            warn!(
-                "Repository {} name {} maps to different repository {}, returning not found",
-                id, metadata.name, resolved_id
-            );
-            return Err(RepositoryError::from(RepositoryNotFound {
-                repository: id.to_string(),
-            }));
-        }
-        Err(_) => {
-            info!(
-                "Repairing missing name -> ID mapping: {} -> {}",
-                metadata.name, id
-            );
-            // no filter_slow_down()? usage here: repairing the name mapping is
-            // best-effort, and the repository has already been resolved.
-            let _ = repository::store_name_to_id(repository.clone(), &metadata.name, id)
-                .await
-                .inspect_err(|err| warn!("Failed to repair name -> ID mapping: {err}"));
-        }
-        Ok(_) => {}
-    }
+    check_name_binds_id(repository.clone(), &metadata.name, id).await?;
 
     Ok((metadata, metadata_hash))
 }
@@ -230,7 +214,6 @@ pub(super) async fn repository_load_id(
 /// caller passed a parseable `RepositoryId` as the name. Self-heals a
 /// stale name → id mapping by deleting it when the metadata's name
 /// disagrees.
-#[allow(clippy::map_err_ignore)]
 pub(super) async fn repository_load_name(
     repository: Arc<RepositoryContext>,
     name: &str,
@@ -247,22 +230,11 @@ pub(super) async fn repository_load_name(
     let id = repository::id_from_name(name_repository, name).await?;
 
     if let Some(authorizer) = authorizer {
-        check_repository_query_authorization(authorizer, token, id)
-            .await
-            .map_err(|status| {
-                debug!(%id, "User authorization failed: {status}");
-                RepositoryError::from(RepositoryNotFound {
-                    repository: name.to_string(),
-                })
-            })?;
+        check_repository_query_authorization(authorizer, token, id, name).await?;
     }
 
     let repository = Arc::new(repository.to_server_context(id));
-    let metadata_hash = repository::metadata_hash(repository.clone())
-        .await
-        .forward_with::<RepositoryError, _>(|| {
-            format!("Repository {name} metadata hash not found")
-        })?;
+    let metadata_hash = metadata_hash_or_remove_name(repository.clone(), name, id).await?;
     let metadata = repository::metadata(repository.clone(), metadata_hash)
         .await
         .forward_with::<RepositoryError, _>(|| format!("Repository {name} metadata not found"))?;
@@ -272,9 +244,7 @@ pub(super) async fn repository_load_name(
             "Stale name -> ID mapping: {} maps to {} but metadata name is {}, deleting mapping",
             name, id, metadata.name
         );
-        let _ = repository::delete_name_to_id(repository.clone(), name)
-            .await
-            .inspect_err(|err| warn!("Failed to delete stale name -> ID mapping: {err}"));
+        remove_stale_name(repository.clone(), name, id).await;
         return Err(RepositoryError::from(RepositoryNotFound {
             repository: name.to_string(),
         }));

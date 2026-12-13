@@ -294,44 +294,74 @@ pub async fn r2(label: &str) -> Option<Arc<dyn R2Client>> {
 
 /// Make sure the endpoint has the bucket, the way an operator would before a deployment.
 async fn ensure_bucket(settings: &R2Settings) -> Result<(), Box<dyn std::error::Error>> {
+    use http::Method;
+    use lore_aws::aws::ClientCore;
+    use lore_aws::aws::creds::CachedCredentials;
+    use lore_aws::aws::creds::Credentials;
+    use lore_aws::aws::creds::StaticProvider;
+    use lore_aws::aws::error::AwsCallError;
+    use lore_aws::aws::http::HttpClient;
+    use lore_aws::aws::http::HttpRequest;
+    use lore_aws::aws::s3::S3Protocol;
     use lore_aws::clients::AwsClientBuilder;
+    use lore_aws::clients::StoreKind;
 
     let http_settings = lore_aws::clients::HttpClientSettings::default();
-    let credentials = aws_sdk_s3::config::Credentials::new(
+    let credentials = Credentials::new(
         settings.credentials().access_key_id(),
         settings.credentials().secret_access_key(),
         None,
         None,
-        "lore-cloudflare-tests",
     );
 
     let client = AwsClientBuilder::builder()
         .with_http_settings(&http_settings)
-        .with_credentials_provider(credentials)
+        .for_store(StoreKind::Immutable)
+        .with_static_credentials(credentials.clone())
         .maybe_endpoint(settings.endpoint_url().map(|url| url.to_string()))
         .maybe_region(settings.region().map(|region| region.to_string()))
         .build_config()
-        .await
         .s3_with_path_style(settings.force_path_style())
         .build()
         .await?;
 
-    if client.bucket_exists(settings.bucket().to_string()).await? {
+    if client.bucket_exists(settings.bucket()).await? {
         return Ok(());
     }
 
     tracing::info!(bucket = settings.bucket(), "Creating the test bucket");
 
-    match client
-        .sdk_client()
-        .create_bucket()
-        .bucket(settings.bucket())
-        .send()
+    let endpoint = settings
+        .endpoint_url()
+        .ok_or("R2 test settings require an endpoint_url")?;
+    let region: Arc<str> = Arc::from(settings.region().unwrap_or("auto"));
+    let http = HttpClient::new(&http_settings)?;
+    let core = ClientCore::new(
+        http,
+        Arc::new(CachedCredentials::new(Arc::new(StaticProvider::new(
+            credentials,
+        )))),
+        region,
+        url::Url::parse(endpoint)?,
+        std::time::Duration::from_millis(settings.timeout_millis()),
+        false,
+    );
+
+    let bucket = settings.bucket();
+    match core
+        .send::<S3Protocol>(|| HttpRequest::new(Method::PUT, core.url(&format!("/{bucket}"), None)))
         .await
     {
         Ok(_) => Ok(()),
         // Two tests can reach this at once in a fresh endpoint.
-        Err(error) if error.as_service_error().is_some() => Ok(()),
+        Err(AwsCallError::Service(error))
+            if matches!(
+                error.code_str(),
+                "BucketAlreadyOwnedByYou" | "BucketAlreadyExists"
+            ) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error.into()),
     }
 }

@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod file_failure_tests;
+mod link_commit_tests;
 mod operation_tests;
+mod rehash_bench;
+mod rehash_tests;
+mod second_parent_tests;
 mod statistics_level_tests;
+mod sweep_tests;
+mod walk_tests;
+mod weave_tests;
 
 use lore_base::error::NotALayer;
 use lore_revision::commit::*;

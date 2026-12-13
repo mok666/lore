@@ -26,7 +26,7 @@ use support::LostCommitExecutor;
 use support::StatementLog;
 
 /// The battery, as the store a deployment gets.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_store_satisfies_the_battery_its_callers_rely_on() {
     let Some(client) = support::client("the mutable store battery").await else {
         return;

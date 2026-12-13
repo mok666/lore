@@ -49,8 +49,6 @@ use lore_revision::interface::LoreArray;
 use lore_storage::StorageError;
 use lore_storage::options::WriteOptions;
 use lore_storage::write::write_resolved;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -63,7 +61,9 @@ use crate::storage::store::StoreInternal;
 
 /// One put-resolved item — the buffer to store and the mutable key to publish it under.
 #[repr(C)]
-#[derive(Copy, Clone, PartialEq, Deserialize, Serialize, ValidateText)]
+#[derive(
+    Copy, Clone, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 pub struct LoreStoragePutResolvedItem {
     /// Caller-chosen id echoed back in `PUT_ITEM_COMPLETE`
     pub id: u64,
@@ -83,16 +83,37 @@ pub struct LoreStoragePutResolvedItem {
     /// Tag the fragment with `PayloadLocalCachePriority` so future remote reads always cache it
     /// locally
     pub local_cache: u8,
+    /// Ask the remote whether it already holds each fragment at its exact address before
+    /// compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+    /// remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+    /// round trip per fragment the local store does not know as stored remotely. A fragment it
+    /// knows under another context the remote holds is copied from there first, and asked about
+    /// only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+    /// sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+    /// before setting its fields: a non-zero padding byte from a caller built against an older
+    /// header turns the query on
+    pub remote_query: u8,
     /// Leaf fragment size cap for large buffers; `0` lets the writer choose. Ignored for buffers
     /// under `FRAGMENT_SIZE_THRESHOLD`
     pub fixed_size_chunk: u64,
 }
+
+// Lock the C ABI layout of `LoreStoragePutResolvedItem` on a 64-bit target. `remote_query` sits in
+// the padding after `local_cache`, so a caller built against a header without it passes an item of
+// the same size, with `fixed_size_chunk` at the same offset.
+const _: () = assert!(std::mem::size_of::<LoreStoragePutResolvedItem>() == 104);
+const _: () = assert!(std::mem::offset_of!(LoreStoragePutResolvedItem, fixed_size_chunk) == 96);
+const _: () = assert!(
+    std::mem::offset_of!(LoreStoragePutResolvedItem, remote_query)
+        == std::mem::offset_of!(LoreStoragePutResolvedItem, local_cache) + 1
+);
 
 impl core::fmt::Debug for LoreStoragePutResolvedItem {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoreStoragePutResolvedItem")
             .field("id", &self.id)
             .field("remote_write", &self.remote_write)
+            .field("remote_query", &self.remote_query)
             .field("local_cache", &self.local_cache)
             .field("fixed_size_chunk", &self.fixed_size_chunk)
             .finish()
@@ -101,7 +122,16 @@ impl core::fmt::Debug for LoreStoragePutResolvedItem {
 
 /// Arguments for `lore_storage_put_resolved`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(put_resolved_local)]
 pub struct LoreStoragePutResolvedArgs {
     /// Open storage handle
@@ -112,12 +142,12 @@ pub struct LoreStoragePutResolvedArgs {
 }
 
 /// Store one or more buffers and publish a mutable key naming each.
-pub async fn put_resolved(
+pub fn put_resolved(
     globals: LoreGlobalArgs,
     args: LoreStoragePutResolvedArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, put_resolved_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, put_resolved_local)
 }
 
 async fn put_resolved_local(
@@ -127,6 +157,7 @@ async fn put_resolved_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
+    let stats = globals.stats();
     storage_call(
         globals,
         callback,
@@ -143,7 +174,7 @@ async fn put_resolved_local(
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "put_resolved", |item| {
+            crate::storage::fan_out_items!(items, "put_resolved", stats = stats, |item| {
                 let session = reuse.session_for(
                     &store,
                     item.partition,
@@ -205,6 +236,9 @@ async fn store_and_publish(
     }
     if item.local_cache != 0 {
         write_options = write_options.with_local_cache_priority();
+    }
+    if item.remote_query != 0 {
+        write_options = write_options.with_remote_query();
     }
 
     write_resolved(

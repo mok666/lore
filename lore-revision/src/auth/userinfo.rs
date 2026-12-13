@@ -4,20 +4,18 @@ use std::sync::Arc;
 
 use lore_credential::get_domain_or_empty;
 use lore_credential::insecure_decode_token;
+use lore_credential::is_expired;
+use lore_credential::is_token_expired;
 use lore_credential::token_store::vulnerable_all_tokens;
 use lore_credential::verify_jwt_usage_for_remote;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
 use lore_transport::UserService;
-use lore_transport::auth::user_service;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::errors::*;
-use crate::event::EventError;
 use crate::event::LoreEvent;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -39,19 +37,11 @@ pub enum UserInfoError {
     SlowDown,
 }
 
-impl EventError for UserInfoError {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Event data resolving a user identity to a display name.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreAuthUserInfoEventData {
     /// User identity
@@ -62,7 +52,9 @@ pub struct LoreAuthUserInfoEventData {
 
 /// Event data describing a stored authentication identity.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreAuthIdentityEventData {
     /// Auth service URL
@@ -77,6 +69,8 @@ pub struct LoreAuthIdentityEventData {
     pub expires: u64,
     /// Cached token (only populated when requested)
     pub token: LoreString,
+    /// The token's claims as a JSON object (only populated when requested)
+    pub claims: LoreString,
 }
 
 struct UserServiceAccess {
@@ -86,14 +80,15 @@ struct UserServiceAccess {
 }
 
 /// Exchanges the caller's authentication token for a repository-scoped one
-/// and looks up the service behind the connection's `user_url`.
+/// and looks up the user directory the connection's server advertises.
 async fn open_user_service(
     remote: &Connection,
     repository: RepositoryId,
     identity: &str,
 ) -> Result<UserServiceAccess, UserInfoError> {
-    let auth_url = remote.auth_url();
-    let user_url = remote.user_url().to_string();
+    let auth_endpoint = remote.auth_endpoint();
+    let directory = remote.user_directory();
+    let user_url = directory.url().to_string();
     let execution = execution_context();
     let globals = execution.globals();
 
@@ -108,18 +103,18 @@ async fn open_user_service(
             globals.identity_token()
         };
         return Ok(UserServiceAccess {
-            service: user_service::find(&user_url),
+            service: directory.service(),
             user_url,
             token: supplied.to_string(),
         });
     }
 
     lore_debug!(
-        "Get authorization token for identity {identity} using auth url {auth_url} for service {user_url}"
+        "Get authorization token for identity {identity} using auth url {auth_endpoint} for service {user_url}"
     );
     let user_domain = get_domain_or_empty(&user_url);
     let token = lore_transport::auth::exchange::exchange(
-        auth_url,
+        auth_endpoint,
         identity,
         repository,
         user_domain.clone(),
@@ -138,7 +133,7 @@ async fn open_user_service(
         .forward::<UserInfoError>("The token is not suitable for the user service")?;
 
     Ok(UserServiceAccess {
-        service: user_service::find(&user_url),
+        service: directory.service(),
         user_url,
         token,
     })
@@ -188,8 +183,7 @@ pub(crate) async fn resolve_user_info(
     };
     let auth_url = remote
         .as_ref()
-        .map(|remote| remote.auth_url().to_string())
-        .unwrap_or_default();
+        .map_or_default(|remote| remote.auth_url().to_string());
 
     let user_ids_vec: Vec<String> = ids
         .as_slice()
@@ -282,9 +276,11 @@ pub fn resolve_user_info_boxed(
 }
 
 /// Emits the authorization (access) token for the repository as an
-/// [`LoreEvent::AuthIdentity`] event.
+/// [`LoreEvent::AuthIdentity`] event, as [`access_token_event`] describes.
 pub async fn repository_access_token(
     repository: Arc<RepositoryContext>,
+    with_token: bool,
+    with_claims: bool,
 ) -> Result<(), UserInfoError> {
     let remote = repository
         .remote()
@@ -299,7 +295,7 @@ pub async fn repository_access_token(
 
     lore_debug!("Get authorization token for identity {user_id} using auth url {auth_url}");
     let token = lore_transport::auth::exchange::exchange(
-        auth_url.as_str(),
+        remote.auth_endpoint(),
         user_id.as_str(),
         repository.id,
         remote_domain,
@@ -309,27 +305,61 @@ pub async fn repository_access_token(
     .await
     .forward::<UserInfoError>("Failed authorization token exchange")?;
 
+    LoreEvent::AuthIdentity(access_token_event(
+        auth_url,
+        repository.id,
+        user_id,
+        token,
+        with_token,
+        with_claims,
+    )?)
+    .send();
+
+    Ok(())
+}
+
+/// The [`LoreEvent::AuthIdentity`] data for the authorization `token` of
+/// `user_id` on `repository`. It carries the token only with `with_token`, and
+/// the token's claims as compact JSON only with `with_claims`, which fails with
+/// `NotSupported` when `token` is not a JWT.
+#[lore_macro::test_pub]
+fn access_token_event(
+    auth_url: String,
+    repository: RepositoryId,
+    user_id: String,
+    token: String,
+    with_token: bool,
+    with_claims: bool,
+) -> Result<LoreAuthIdentityEventData, UserInfoError> {
     // Expiry and authorized domains come from the token itself, matching what
     // `auth list` reports for stored authorization entries.
     let (authorized_domains, expires) = match lore_credential::insecure_decode_token(&token) {
         Ok(decoded) => (
             decoded.claims.acceptable_root_domains().join(", "),
-            decoded.claims.expires * 1000,
+            decoded.claims.expires.saturating_mul(1000),
         ),
         Err(_) => (String::new(), 0),
     };
+    let claims = if with_claims {
+        lore_credential::insecure_decode_claims(&token)
+            .map_err(|err| NotSupported {
+                operation: format!("showing the claims of a token that is not a JWT: {err}"),
+            })?
+            .to_string()
+    } else {
+        String::new()
+    };
+    let token = if with_token { token } else { String::new() };
 
-    LoreEvent::AuthIdentity(LoreAuthIdentityEventData {
+    Ok(LoreAuthIdentityEventData {
         auth_url: auth_url.into(),
-        resource: repository.id.to_string().into(),
+        resource: repository.to_string().into(),
         user_id: user_id.into(),
         authorized_domains: authorized_domains.into(),
         expires,
         token: token.into(),
+        claims: claims.into(),
     })
-    .send();
-
-    Ok(())
 }
 
 /// Strip every occurrence of the current-user id from the input list.
@@ -351,22 +381,34 @@ fn strip_current_user(ids: Vec<String>, current_user_id: &str) -> (bool, Vec<Str
 
 /// Event data carrying a user token along with the identity it belongs to.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreAuthUserTokenEventData {
     /// User identity
     pub id: LoreString,
     /// Display name for the user
     pub name: LoreString,
-    /// The token string
+    /// The token string, or empty when the caller did not ask for it
     pub token: LoreString,
     /// Preferred username from the token
     pub preferred_username: LoreString,
     /// Non-zero if the identity is a service account
     #[serde(with = "u8_as_bool")]
     pub flag_service_account: u8,
-    /// Expiry time in milliseconds since UNIX epoch, or 0 if unavailable
+    /// Expiry time of `token` in milliseconds since UNIX epoch, or 0 if unavailable
     pub expires: u64,
+    /// When the stored refresh token stops working, in milliseconds since the UNIX epoch. 0
+    /// if there is no refresh token, or if the provider did not give a deadline.
+    pub refresh_expires: u64,
+    /// Non-zero if a refresh token is stored for the identity
+    #[serde(with = "u8_as_bool")]
+    pub refreshable: u8,
+    /// Non-zero if `token` has not expired, or if it has but the stored refresh token can still
+    /// renew it
+    #[serde(with = "u8_as_bool")]
+    pub session_valid: u8,
 }
 
 /// Result of resolving a user identity from locally cached JWT tokens.
@@ -382,6 +424,40 @@ pub struct ResolvedIdentity {
     /// [`auth::verify_jwt_usage_for_remote`]. Use this field only for local
     /// display purposes (names, expiry, service account flag).
     pub local_user_info: Option<lore_credential::UserInfo>,
+    /// The deadline of the refresh token stored beside the token in `local_user_info`, in
+    /// milliseconds since the UNIX epoch, or `Some(0)` when the provider named none. `None`
+    /// without one, and when the token was supplied rather than read from the store, as a
+    /// supplied token is never refreshed.
+    pub refresh_expires: Option<u64>,
+}
+
+impl ResolvedIdentity {
+    /// Whether the token in `local_user_info` is still valid, or a stored refresh token can
+    /// still renew it.
+    pub fn session_valid(&self) -> bool {
+        self.local_user_info
+            .as_ref()
+            .is_some_and(|info| token_session_valid(info, self.refresh_expires))
+    }
+}
+
+/// Whether a login described by `info` is still usable: its token has not expired (measured
+/// against `lifetime_ms` or `iat` and `received_at` when available), or a refresh token can still
+/// renew it.
+pub fn token_session_valid(info: &lore_credential::UserInfo, refresh_expires: Option<u64>) -> bool {
+    if !is_token_expired(
+        info.issued_at,
+        info.expires,
+        info.received_at,
+        info.lifetime_ms,
+    ) {
+        return true;
+    }
+    match refresh_expires {
+        Some(0) => true,
+        Some(refresh_expires) => !is_expired(refresh_expires),
+        None => false,
+    }
 }
 
 fn display_name(info: &lore_credential::UserInfo) -> String {
@@ -434,16 +510,23 @@ pub(crate) async fn resolve_local_user_info(
         .await
         {
             let name = display_name(&info);
+            let refresh_expires = if identity_token.is_empty() {
+                lore_credential::token_store::load_refresh_expires(auth_url, user_id).await
+            } else {
+                None
+            };
             results.push(ResolvedIdentity {
                 id: info.id.clone(),
                 name,
                 local_user_info: Some(info),
+                refresh_expires,
             });
         } else {
             results.push(ResolvedIdentity {
                 id: user_id.clone(),
                 name: user_id.clone(),
                 local_user_info: None,
+                refresh_expires: None,
             });
         }
     }

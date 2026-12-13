@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use lore_base::lore_spawn_net;
 use lore_proto::RebacApiClient as RebacApiGrpcClient;
 use lore_proto::rebac::CreateResourceRequest;
 use lore_proto::rebac::CreateResourceResponse;
@@ -18,9 +17,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::codegen::InterceptedService;
-use tonic::transport::ClientTlsConfig;
-
-use crate::grpc::ServerResultExt;
+use tonic::transport::Channel;
 
 pub type RebacApiResult<T> = Result<Response<T>, Status>;
 
@@ -38,31 +35,13 @@ pub trait RebacApiClient {
 }
 
 pub struct RebacClientHelper {
-    client:
-        RebacApiGrpcClient<InterceptedService<tonic::transport::Channel, CorrelationInterceptor>>,
+    client: RebacApiGrpcClient<InterceptedService<Channel, CorrelationInterceptor>>,
 }
 
 impl RebacClientHelper {
-    async fn new(auth_url: String) -> Result<RebacClientHelper, Status> {
-        let mut endpoint = tonic::transport::Endpoint::from_shared(auth_url.clone())
-            .warn_map_err(|_| Status::internal("Failed to create rebac endpoint"))?;
-        if auth_url.starts_with("https://") {
-            endpoint = endpoint
-                .tls_config(
-                    ClientTlsConfig::new()
-                        .assume_http2(true)
-                        .with_native_roots(),
-                )
-                .warn_map_err(|_| Status::internal("Failed to configure TLS for rebac"))?;
-        }
-        // Connect from net so the hyper/h2 driver tasks this spawns bind there
-        // rather than to the core runtime the caller runs on.
-        let channel = lore_spawn_net!(async move { endpoint.connect().await })
-            .await
-            .warn_map_err(|_| Status::internal("rebac connection task failed"))?
-            .warn_map_err(|_| Status::internal("Failed to connect to rebac service"))?;
+    pub fn new(channel: Channel) -> Self {
         let client = RebacApiGrpcClient::with_interceptor(channel, CorrelationInterceptor);
-        Ok(RebacClientHelper { client })
+        Self { client }
     }
 }
 
@@ -91,10 +70,6 @@ impl RebacApiClient for RebacClientHelper {
         )
         .result
     }
-}
-
-pub async fn grpc_get_rebac_client(auth_url: String) -> Result<RebacClientHelper, Status> {
-    RebacClientHelper::new(auth_url).await
 }
 
 impl InstrumentProvider for RebacClientHelper {
