@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! The R2 client, and the settings it is built from.
 //!
-//! R2 is S3 at another endpoint, so the client is [`lore_aws::s3::S3Impl`], the one the AWS store
+//! R2 is S3 at another endpoint, so the client is [`lore_aws::s3::S3`], the one the AWS store
 //! already uses. Request signing, the HTTP pool, the retry the SDK applies on its own and the
 //! telemetry are then the same on both stores, and a change to one cannot silently apply to only
 //! the other. What is *not* shared is the credential chain: an R2 deployment has no IAM role and
@@ -32,8 +32,8 @@ use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::HttpClientSettings;
 use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
+use lore_aws::s3::S3;
 use lore_aws::s3::S3Error;
-use lore_aws::s3::S3Impl;
 use lore_storage::SlowDown;
 use lore_storage::StoreError;
 use lore_storage::errors::NotFound;
@@ -394,7 +394,7 @@ pub async fn connect(settings: &R2Settings) -> Result<Arc<dyn R2Client>, R2Conne
 
 /// An [`R2Client`] that is really an S3 client pointed at R2.
 pub struct S3R2Client {
-    s3: S3Impl,
+    s3: S3,
     bucket: String,
 }
 

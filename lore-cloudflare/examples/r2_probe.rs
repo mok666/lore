@@ -36,8 +36,8 @@ use lore_aws::aws_error::AwsError;
 use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
+use lore_aws::s3::S3;
 use lore_aws::s3::S3Error;
-use lore_aws::s3::S3Impl;
 use lore_cloudflare::R2Credentials;
 use lore_cloudflare::R2Settings;
 
@@ -127,7 +127,7 @@ async fn run() -> Result<(), String> {
 ///
 /// If it does not, `get_metadata` cannot read a fragment from a HEAD and has to fall back to a
 /// `GetObject` — which reads the payload to learn its shape, the cost the metadata avoids.
-async fn item_1_metadata(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_1_metadata(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let metadata = ObjectMetadata::from([(
         ByteStr::from_static(FRAGMENT_KEY),
         ByteStr::from_static(FRAGMENT_VALUE),
@@ -191,7 +191,7 @@ async fn item_1_metadata(client: &S3Impl, bucket: &str, key: &str, table: &mut T
 ///
 /// The store reads a payload in pieces, so a `Range` that is ignored (or answered 200 with the
 /// whole object) would make every read the size of the payload it is trying to avoid.
-async fn item_2_range(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_2_range(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     match client.get_object(bucket, key, Some(0..RANGE_END)).await {
         Ok(mut output) => {
             let content_length = output.content_length();
@@ -238,7 +238,7 @@ async fn item_2_range(client: &S3Impl, bucket: &str, key: &str, table: &mut Tabl
 }
 
 /// Item 3: does `lore-aws`'s built-in S3 client checksum survive R2?
-async fn item_3_checksum(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_3_checksum(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let payload = Bytes::from(vec![5u8; 256]);
 
     match client.put_object(bucket, key, payload, None).await {
@@ -265,7 +265,7 @@ async fn item_3_checksum(client: &S3Impl, bucket: &str, key: &str, table: &mut T
 /// The store's `delete_payload` drops the version sweep the AWS one does, on the assumption that
 /// R2 has no versioning. A `ListObjectVersions` that succeeds would be that assumption breaking,
 /// and a delete that leaves a readable object would be worse.
-async fn item_4_versioning(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_4_versioning(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let versions_before = client.list_versions(bucket, key).await;
     let before = match &versions_before {
         Ok(output) => format!("成功 ({} versions)", output.versions.len()),
@@ -325,7 +325,7 @@ async fn item_4_versioning(client: &S3Impl, bucket: &str, key: &str, table: &mut
 /// also the one item that can say the bucket is not there, which is the difference between a
 /// measurement and a page of 404s — so it reports that back to the caller.
 async fn item_5_placement(
-    client: &S3Impl,
+    client: &S3,
     settings: &R2Settings,
     bucket: &str,
     table: &mut Table,
@@ -373,7 +373,7 @@ async fn item_5_placement(
 /// Cloudflare's table gives a key one write per second. Content-addressed payloads make a repeated
 /// PUT safe, so the store's answer to a 429 is to hand `SlowDown` to the caller rather than to
 /// retry — this says whether that path is reachable at all.
-async fn item_6_duplicate_put(client: &S3Impl, bucket: &str, key: &str, table: &mut Table) {
+async fn item_6_duplicate_put(client: &S3, bucket: &str, key: &str, table: &mut Table) {
     let payload = Bytes::from(vec![9u8; 128]);
 
     let started = Instant::now();
@@ -408,7 +408,7 @@ async fn item_6_duplicate_put(client: &S3Impl, bucket: &str, key: &str, table: &
 ///
 /// A deletion is idempotent, so an object whose own item already deleted it is deleted again here
 /// on purpose: the point is that the bucket has nothing of ours when the process exits.
-async fn cleanup(client: &S3Impl, bucket: &str, keys: &[&str], table: &mut Table) {
+async fn cleanup(client: &S3, bucket: &str, keys: &[&str], table: &mut Table) {
     let mut deleted = Vec::new();
     for key in keys {
         match client.delete_object(bucket, key, None).await {
@@ -469,7 +469,7 @@ fn settings_from_environment() -> Result<R2Settings, String> {
 ///
 /// The bucket is not checked here: `head_bucket` is one of the measured items, and it has to be
 /// able to fail without taking the rest of the probe with it.
-async fn build_client(settings: &R2Settings) -> Result<S3Impl, String> {
+async fn build_client(settings: &R2Settings) -> Result<S3, String> {
     settings
         .validate()
         .map_err(|message| format!("the R2 settings are invalid: {message}"))?;
