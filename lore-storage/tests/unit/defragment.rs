@@ -2723,6 +2723,397 @@ mod defragment_integration {
             "a hole is a fragment with no payload"
         );
     }
+
+    /// Bytes of each leaf of [`two_level_list`].
+    const LEAF_BYTES: usize = 1024;
+
+    /// Content of `sublists` lists of `leaves` leaves of [`LEAF_BYTES`] bytes each, under a root
+    /// list. The lists and every leaf but the last of each list are stored in `store`, so that
+    /// each task that loads one reads it from a packfile. The last leaf of each list is served by
+    /// the stand-in remote alone ([`lore_storage::test_util::serve_remote`]), so that a load
+    /// fetches it, and a read with the cache on stores its payload in `store` from the task that
+    /// fetched it, a packfile write. The root is stored as well. Answers the root's address,
+    /// fragment and payload, and the content.
+    async fn two_level_list(
+        store: &Arc<dyn ImmutableStore>,
+        partition: Partition,
+        context: Context,
+        sublists: u8,
+        leaves: u8,
+    ) -> (Address, Fragment, Bytes, Vec<u8>) {
+        let mut content = Vec::new();
+        let mut root_entries = Vec::new();
+        for sublist in 0..sublists {
+            let sublist_start = content.len() as u64;
+            let mut refs = Vec::new();
+            for leaf in 0..leaves {
+                let payload = vec![sublist.wrapping_mul(leaves).wrapping_add(leaf); LEAF_BYTES];
+                let address = if leaf + 1 == leaves {
+                    let address = Address {
+                        hash: hash::hash_slice(&payload),
+                        context,
+                    };
+                    let fragment = Fragment {
+                        flags: 0,
+                        size_payload: LEAF_BYTES as u32,
+                        size_content: LEAF_BYTES as u64,
+                    };
+                    lore_storage::test_util::serve_remote(
+                        address,
+                        fragment,
+                        Bytes::from(payload.clone()),
+                    );
+                    address
+                } else {
+                    put_leaf(store, partition, context, payload.clone()).await.0
+                };
+                refs.push(FragmentReference {
+                    hash: address.hash,
+                    offset_content: content.len() as u64,
+                });
+                content.extend_from_slice(&payload);
+            }
+            let sublist_address = put_list(
+                store,
+                partition,
+                context,
+                &refs,
+                content.len() as u64 - sublist_start,
+            )
+            .await;
+            root_entries.push((sublist_address, sublist_start));
+        }
+        let size = content.len() as u64;
+        let root = put_list(store, partition, context, &refs_at(&root_entries), size).await;
+        let (fragment, payload) = list_over(&root_entries, size);
+        (root, fragment, payload, content)
+    }
+
+    /// Sublists, and leaves per sublist, of [`two_level_list`]'s content in these tests.
+    const SUBLISTS: u8 = 3;
+    const LEAVES: u8 = 4;
+
+    /// The reads from the store's packfiles of a read of [`two_level_list`]'s content handed its
+    /// root: one for each sublist and for each leaf the store holds.
+    const PACKFILE_READS: u64 = SUBLISTS as u64 * LEAVES as u64;
+
+    /// The fewest writes the store queues for a read of [`two_level_list`]'s content with the
+    /// cache on: one for each leaf fetched from the remote, whose payload it stores.
+    const FETCHED_LEAF_WRITES: u64 = SUBLISTS as u64;
+
+    /// A pipeline writing a file from lists and leaves it loads from the store, and from the remote
+    /// for the leaves it lacks, carries the scope it is polled in to every task it spawns, at each
+    /// level of the lists and for each leaf. It reads with the cache on, so each fetched leaf's
+    /// payload is stored from its fetch task. So the store's writes of the fetched leaves and the
+    /// file's writes queue at normal priority outside every scope and at high inside a
+    /// high-priority scope, and inside a top-priority scope every read and write queues at top.
+    #[tokio::test]
+    async fn a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2B; 16]);
+        let context = Context::from([0x2B; 16]);
+        for scope in Priority::ALL {
+            let (dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let size = content.len() as u64;
+            let (file, _) = lore_storage::defragment::open_file_write(
+                dir.path().join("target.bin"),
+                size as usize,
+                false,
+                false,
+            )
+            .await
+            .expect("create target file");
+            let pipeline = defragment_pipeline(
+                store.clone(),
+                partition,
+                root,
+                fragment,
+                payload,
+                0..size,
+                DefragmentSink::File {
+                    file,
+                    size: size as usize,
+                    unbuffered: None,
+                },
+                ReadOptions::default().with_decompress().with_cache(),
+                crate::store_fixture::stand_in_session(),
+                None,
+            );
+            let (written, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+            written.expect("the pipeline writes the file");
+
+            assert_eq!(
+                std::fs::read(dir.path().join("target.bin")).expect("read the file"),
+                content
+            );
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                u64::from(SUBLISTS * LEAVES) + FETCHED_LEAF_WRITES,
+                "a file's pipeline",
+            );
+        }
+    }
+
+    /// A pipeline writing a file opened unbuffered carries its scope to the tasks of the file's
+    /// writes, as [`a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task`] checks
+    /// for a file written through the file cache: the unbuffered writes, and where the volume
+    /// refuses those, the writes through the file cache the writer falls back to.
+    #[cfg(target_family = "windows")]
+    #[tokio::test]
+    async fn an_unbuffered_pipeline_carries_its_scope_to_every_write() {
+        use lore_io::pool::scope::Priority;
+        use lore_io::unbuffered::test_util::Refusal;
+        use lore_io::unbuffered::test_util::refuse_unbuffered;
+        let partition = Partition::from([0x2C; 16]);
+        let context = Context::from([0x2C; 16]);
+        for refused in [false, true] {
+            for scope in Priority::ALL {
+                let (dir, store) = make_store().await;
+                let (root, fragment, payload, content) =
+                    two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+                let size = content.len() as u64;
+                let target = dir.path().join("target");
+                std::fs::create_dir(&target).expect("create the target directory");
+                if refused {
+                    refuse_unbuffered(&target, Refusal::Write);
+                }
+                let path = target.join("target.bin");
+                let (file, unbuffered) =
+                    lore_storage::defragment::open_file_write(&path, size as usize, false, true)
+                        .await
+                        .expect("create target file");
+                assert!(unbuffered, "the volume takes unbuffered writes");
+                let before = lore_io::unbuffered_fallbacks();
+                let pipeline = defragment_pipeline(
+                    store.clone(),
+                    partition,
+                    root,
+                    fragment,
+                    payload,
+                    0..size,
+                    DefragmentSink::File {
+                        file,
+                        size: size as usize,
+                        unbuffered: Some(path.clone()),
+                    },
+                    ReadOptions::default().with_decompress().with_cache(),
+                    crate::store_fixture::stand_in_session(),
+                    None,
+                );
+                let (written, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+                written.expect("the pipeline writes the file");
+
+                assert_eq!(std::fs::read(&path).expect("read the file"), content);
+                if refused {
+                    assert!(
+                        lore_io::unbuffered_fallbacks() > before,
+                        "the refused writes fall back to the file cache"
+                    );
+                }
+                crate::queued_at::assert_queued_at(
+                    scope,
+                    counts,
+                    PACKFILE_READS,
+                    FETCHED_LEAF_WRITES + 1,
+                    "an unbuffered file's pipeline",
+                );
+            }
+        }
+    }
+
+    /// A pipeline streaming content it loads from the store and the remote carries its scope to
+    /// every task it spawns, as [`a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task`]
+    /// checks for a file's.
+    #[tokio::test]
+    async fn a_streaming_pipeline_carries_its_scope_to_every_task() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2C; 16]);
+        let context = Context::from([0x2C; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let (sender, mut receiver) = channel(content.len());
+            let pipeline = defragment_pipeline(
+                store.clone(),
+                partition,
+                root,
+                fragment,
+                payload,
+                0..content.len() as u64,
+                DefragmentSink::Stream { sender },
+                ReadOptions::default().with_decompress().with_cache(),
+                crate::store_fixture::stand_in_session(),
+                None,
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+            streamed.expect("the pipeline streams the content");
+
+            let mut received = Vec::new();
+            while let Ok(piece) = receiver.try_recv() {
+                received.extend_from_slice(&piece.expect("a piece"));
+            }
+            assert_eq!(received, content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                FETCHED_LEAF_WRITES,
+                "a streaming pipeline",
+            );
+        }
+    }
+
+    /// A streamed read of content it loads from the store and the remote carries its scope to the
+    /// pipeline it spawns, and through it to every task the pipeline spawns.
+    #[tokio::test]
+    async fn a_streamed_read_carries_its_scope_to_its_pipeline() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2E; 16]);
+        let context = Context::from([0x2E; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, _fragment, _payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let (sender, mut receiver) = channel(content.len());
+            let read = lore_storage::read::read_stream(
+                store.clone(),
+                partition,
+                root,
+                None,
+                ReadOptions::default().with_cache(),
+                sender,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, async {
+                let streamed = read.await;
+                let mut received = Vec::new();
+                while let Some(piece) = receiver.recv().await {
+                    received.extend_from_slice(&piece.expect("a piece"));
+                }
+                streamed.map(|_| received)
+            })
+            .await;
+
+            assert_eq!(streamed.expect("the read streams the content"), content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS + 1,
+                FETCHED_LEAF_WRITES,
+                "a streamed read",
+            );
+        }
+    }
+
+    /// A resolved read streaming the leaves of content it loads from the store and the remote
+    /// carries its scope to the pipeline it spawns, and through it to every task the pipeline
+    /// spawns.
+    #[tokio::test]
+    async fn a_resolved_stream_carries_its_scope_to_its_pipeline() {
+        use lore_base::types::KeyType;
+        use lore_io::pool::scope::Priority;
+        use lore_storage::local::mutable_store::LocalMutableStore;
+        use lore_storage::local::mutable_store::MutableStoreSettings;
+        use lore_storage::mutable_store::MutableStore;
+        let partition = Partition::from([0x2F; 16]);
+        let context = Context::from([0x2F; 16]);
+        for scope in Priority::ALL {
+            let (dir, store) = make_store().await;
+            let (root, _fragment, _payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let mutable: Arc<dyn MutableStore> = Arc::new(
+                LocalMutableStore::new(
+                    Some(PathBuf::from(dir.as_ref())),
+                    MutableStoreSettings::default(),
+                    store.clone(),
+                )
+                .await
+                .expect("create mutable store"),
+            );
+            let key = hash::hash_slice(b"a key naming the listed content");
+            mutable
+                .clone()
+                .store(partition, key, root.hash, KeyType::Resolve)
+                .await
+                .expect("publish the mapping");
+            let (sender, mut receiver) = channel(content.len());
+            let read = lore_storage::read::read_resolved_stream(
+                store.clone(),
+                mutable,
+                partition,
+                key,
+                context,
+                0,
+                ReadOptions::default().with_decompress().with_cache(),
+                sender,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, async {
+                let streamed = read.await;
+                let mut received = Vec::new();
+                while let Some(leaf) = receiver.recv().await {
+                    received.extend_from_slice(&leaf.expect("a leaf").1);
+                }
+                streamed.map(|_| received)
+            })
+            .await;
+
+            assert_eq!(streamed.expect("the read streams the leaves"), content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS + 1,
+                FETCHED_LEAF_WRITES,
+                "a resolved stream",
+            );
+        }
+    }
+
+    /// A read into a caller's buffer of content it loads from the store and the remote carries its
+    /// scope to every subread it spawns, at each level of the lists.
+    #[tokio::test]
+    async fn a_read_into_a_buffer_carries_its_scope_to_every_subread() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2D; 16]);
+        let context = Context::from([0x2D; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let mut memory = vec![0u8; content.len()];
+            // SAFETY: `memory` outlives the read, which returns once every handle to it is gone.
+            let target =
+                unsafe { lore_storage::CallerBuffer::new(memory.as_mut_ptr(), memory.len()) };
+            let read = read_defragment(
+                store.clone(),
+                partition,
+                root,
+                0..content.len(),
+                fragment,
+                payload,
+                target,
+                ReadOptions::default().with_decompress().with_cache(),
+                0,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (done, counts) = crate::queued_at::queued_in_scope(scope, read).await;
+            done.expect("the read fills the buffer");
+
+            assert_eq!(memory, content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                FETCHED_LEAF_WRITES,
+                "a read into a buffer",
+            );
+        }
+    }
 }
 
 mod whole_leaf {
@@ -2847,5 +3238,652 @@ mod list_checks {
             offset_content: 100,
         };
         assert!(sublist_coverage(&zero, &sub_list, 100, &(100..200)).is_err());
+    }
+}
+
+mod check_held {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use lore_base::cancellation::Cancellation;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::test_util::TempDir;
+    use lore_storage::AddressNotFound;
+    use lore_storage::StoreError;
+    use lore_storage::local::immutable_store::ImmutableStoreSettings;
+    use lore_storage::local::immutable_store::LocalImmutableStore;
+    use lore_storage::options::ReadOptions;
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::LEAF_SIZE;
+    use lore_storage::test_util::put_leaf;
+    use lore_storage::test_util::put_list;
+
+    use super::*;
+
+    fn partition() -> Partition {
+        Partition::from([0x5e; 16])
+    }
+
+    /// A local store, wrapped to keep each content call it sees, to fail each call of the kind
+    /// `failing` names, and to cancel the cancellation `cancelling` holds at a load of the hash it
+    /// holds, reporting `max_query_batch`.
+    struct Fixture {
+        _dir: TempDir,
+        store: Arc<dyn ImmutableStore>,
+        calls: Arc<Mutex<Vec<(ImmutableCall, Address)>>>,
+        failing: Arc<Mutex<Option<ImmutableCall>>>,
+        cancelling: Arc<Mutex<Option<(Hash, Cancellation)>>>,
+    }
+
+    impl Fixture {
+        async fn new(max_query_batch: Option<usize>) -> Self {
+            let dir = TempDir::new("lore-storage-check-held-");
+            let inner = LocalImmutableStore::new(
+                Some(PathBuf::from(dir.as_ref())),
+                ImmutableStoreSettings::default(),
+            )
+            .await
+            .expect("create test store");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let failing = Arc::new(Mutex::new(None));
+            let cancelling = Arc::new(Mutex::new(None::<(Hash, Cancellation)>));
+            let (kept, fails, cancels) = (calls.clone(), failing.clone(), cancelling.clone());
+            let store = HookedImmutableStore::wrap_with_query_batch(
+                inner,
+                max_query_batch,
+                move |call, _, address| {
+                    kept.lock().unwrap().push((call, address));
+                    if let Some((hash, cancellation)) = &*cancels.lock().unwrap()
+                        && call == ImmutableCall::Get
+                        && address.hash == *hash
+                    {
+                        cancellation.cancel();
+                    }
+                    match *fails.lock().unwrap() {
+                        Some(failing) if failing == call => {
+                            Err(StoreError::internal("the store is unavailable"))
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            );
+            Self {
+                _dir: dir,
+                store,
+                calls,
+                failing,
+                cancelling,
+            }
+        }
+
+        async fn leaf(&self, seed: u64, store: bool) -> Hash {
+            put_leaf(&self.store, partition(), seed, store).await
+        }
+
+        async fn list(&self, entries: &[(Hash, u64)], size_content: u64) -> Address {
+            put_list(&self.store, partition(), entries, size_content).await
+        }
+
+        /// A list of two stored leaves from `offset`, which `seed` makes distinct.
+        async fn leaf_list(&self, seed: u64, offset: u64) -> Address {
+            let first = self.leaf(seed, true).await;
+            let second = self.leaf(seed + 1, true).await;
+            self.list(
+                &[(first, offset), (second, offset + LEAF_SIZE)],
+                2 * LEAF_SIZE,
+            )
+            .await
+        }
+
+        /// Describes `address` as a fragment with `flags`, `size_payload` and `size_content`, stored
+        /// without its payload.
+        async fn put_described(
+            &self,
+            address: Address,
+            flags: u32,
+            size_payload: u32,
+            size_content: u64,
+        ) {
+            self.store
+                .clone()
+                .put(
+                    partition(),
+                    address,
+                    Fragment {
+                        flags,
+                        size_payload,
+                        size_content,
+                    },
+                    None,
+                    false,
+                )
+                .await
+                .expect("describe a fragment");
+        }
+
+        async fn check(&self, address: Address, check: &mut HeldCheck) -> Result<(), StorageError> {
+            self.calls.lock().unwrap().clear();
+            check_held(
+                &self.store,
+                partition(),
+                address,
+                ReadOptions::default().with_strict_local(),
+                check,
+            )
+            .await
+        }
+
+        /// How many calls of `kind` naming `hash` the store saw since the last check began.
+        fn seen(&self, kind: ImmutableCall, hash: Hash) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(call, address)| *call == kind && address.hash == hash)
+                .count()
+        }
+
+        fn seen_any(&self, kind: ImmutableCall) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(call, _)| *call == kind)
+                .count()
+        }
+    }
+
+    /// The address `err` reports as not held, which must be `AddressNotFound`.
+    fn not_held(err: StorageError) -> [u8; 48] {
+        match err {
+            StorageError::AddressNotFound(found) => found.address,
+            err => panic!("expected AddressNotFound, got {err:?}"),
+        }
+    }
+
+    fn missing(hash: Hash) -> [u8; 48] {
+        AddressNotFound::from(Address::zero_context_hash(hash)).address
+    }
+
+    /// A list naming a leaf the store lacks is not held, and the leaf it lacks is the one named.
+    #[tokio::test]
+    async fn a_list_naming_a_leaf_the_store_lacks_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let held = fixture.leaf(1, true).await;
+        let lacking = fixture.leaf(2, false).await;
+        let root = fixture
+            .list(&[(held, 0), (lacking, LEAF_SIZE)], 2 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A content whose address names nothing stored is not held.
+    #[tokio::test]
+    async fn a_root_the_store_lacks_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let lacking = fixture.leaf(1, false).await;
+
+        let err = fixture
+            .check(
+                Address::zero_context_hash(lacking),
+                &mut HeldCheck::default(),
+            )
+            .await
+            .expect_err("the root is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A tree of lists is held where every list and leaf is, and a check of it loads each list
+    /// once, reads no leaf, describes each list below the root once, and describes or asks for each
+    /// leaf once.
+    #[tokio::test]
+    async fn a_nested_tree_is_held_and_no_leaf_is_read() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+
+        fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect("every fragment is held");
+        for list in [root, first, second] {
+            assert_eq!(fixture.seen(ImmutableCall::Get, list.hash), 1);
+        }
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 3);
+        for list in [first, second] {
+            assert_eq!(fixture.seen(ImmutableCall::GetMetadata, list.hash), 1);
+        }
+        for seed in [10, 11, 20, 21] {
+            let leaf = fixture.leaf(seed, false).await;
+            let described = fixture.seen(ImmutableCall::GetMetadata, leaf);
+            assert_eq!(described + fixture.seen(ImmutableCall::Query, leaf), 1);
+        }
+    }
+
+    /// A list of lists whose first sublist the store lacks is not held, and names that sublist.
+    #[tokio::test]
+    async fn a_list_of_lists_lacking_its_first_sublist_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let lacking = fixture.leaf(30, false).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(&[(lacking, 0), (second.hash, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("the first sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A sublist the store lacks, or one lacking a leaf, makes the tree not held.
+    #[tokio::test]
+    async fn a_nested_tree_lacking_a_list_or_a_leaf_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let lacking = fixture.leaf(30, false).await;
+        let without_list = fixture
+            .list(&[(first.hash, 0), (lacking, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(without_list, &mut HeldCheck::default())
+            .await
+            .expect_err("a sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+
+        let held = fixture.leaf(40, true).await;
+        let short = fixture
+            .list(
+                &[(held, 2 * LEAF_SIZE), (lacking, 3 * LEAF_SIZE)],
+                2 * LEAF_SIZE,
+            )
+            .await;
+        let without_leaf = fixture
+            .list(
+                &[(first.hash, 0), (short.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let err = fixture
+            .check(without_leaf, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf of a sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A list declaring far more content than any process holds, its range a hole or holes beside
+    /// a leaf, is held without asking for its holes.
+    #[tokio::test]
+    async fn a_list_of_holes_declaring_a_huge_size_is_held() {
+        let fixture = Fixture::new(None).await;
+        let only_hole = fixture.list(&[(Hash::default(), 0)], 1 << 62).await;
+        fixture
+            .check(only_hole, &mut HeldCheck::default())
+            .await
+            .expect("a hole names no fragment");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 0);
+
+        let leaf = fixture.leaf(1, true).await;
+        let beside = fixture
+            .list(
+                &[
+                    (Hash::default(), 0),
+                    (leaf, 1 << 61),
+                    (Hash::default(), (1 << 61) + LEAF_SIZE),
+                ],
+                1 << 62,
+            )
+            .await;
+        fixture
+            .check(beside, &mut HeldCheck::default())
+            .await
+            .expect("the leaf beside the holes is held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 1);
+    }
+
+    /// The leaves of a list are asked for in batches no larger than the store takes.
+    #[tokio::test]
+    async fn leaves_are_asked_for_in_batches_the_store_takes() {
+        let fixture = Fixture::new(Some(3)).await;
+        let mut entries = Vec::new();
+        for seed in 0..10 {
+            entries.push((fixture.leaf(seed, true).await, seed * LEAF_SIZE));
+        }
+        let root = fixture.list(&entries, 10 * LEAF_SIZE).await;
+        fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect("every leaf is held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 9);
+
+        let lacking = fixture.leaf(100, false).await;
+        entries[8].0 = lacking;
+        let root = fixture.list(&entries, 10 * LEAF_SIZE).await;
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf in the last batch is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A list verified for one content is not walked again for another naming it, and is still
+    /// checked against the window each entry naming it gives it.
+    #[tokio::test]
+    async fn a_list_shared_between_contents_is_walked_once() {
+        let fixture = Fixture::new(None).await;
+        let shared = fixture.leaf_list(10, 0).await;
+        let first_tail = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let second_tail = fixture.leaf_list(30, 4 * LEAF_SIZE).await;
+        let first = fixture
+            .list(
+                &[(shared.hash, 0), (first_tail.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let second = fixture
+            .list(
+                &[
+                    (shared.hash, 0),
+                    (first_tail.hash, 2 * LEAF_SIZE),
+                    (second_tail.hash, 4 * LEAF_SIZE),
+                ],
+                6 * LEAF_SIZE,
+            )
+            .await;
+        let mut check = HeldCheck::default();
+        fixture.check(first, &mut check).await.expect("held");
+        fixture.check(second, &mut check).await.expect("held");
+        assert_eq!(fixture.seen(ImmutableCall::Get, shared.hash), 0);
+        assert_eq!(fixture.seen(ImmutableCall::Get, first_tail.hash), 0);
+        assert_eq!(fixture.seen(ImmutableCall::Get, second_tail.hash), 1);
+        fixture.check(first, &mut check).await.expect("held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 0);
+
+        let narrower = fixture
+            .list(
+                &[(shared.hash, 0), (first_tail.hash, LEAF_SIZE)],
+                3 * LEAF_SIZE,
+            )
+            .await;
+        let err = fixture
+            .check(narrower, &mut check)
+            .await
+            .expect_err("the shared list is wider than its entry");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A tree as deep as a read walks is held, and one a level deeper is refused.
+    #[tokio::test]
+    async fn a_tree_deeper_than_a_read_walks_is_refused() {
+        let fixture = Fixture::new(None).await;
+        let mut top = fixture.leaf_list(0, 0).await;
+        let mut size = 2 * LEAF_SIZE;
+        for level in 1..=MAX_FRAGMENT_TREE_DEPTH as u64 {
+            let beside = fixture.leaf_list(level * 10, size).await;
+            top = fixture
+                .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+                .await;
+            size += 2 * LEAF_SIZE;
+        }
+        fixture
+            .check(top, &mut HeldCheck::default())
+            .await
+            .expect("a tree a read walks is held");
+
+        let beside = fixture.leaf_list(1000, size).await;
+        let deeper = fixture
+            .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(deeper, &mut HeldCheck::default())
+            .await
+            .expect_err("one level deeper than a read walks");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A leaf among the fragment lists of a list is refused without being read.
+    #[tokio::test]
+    async fn a_leaf_among_lists_is_refused_unread() {
+        let fixture = Fixture::new(None).await;
+        let list = fixture.leaf_list(10, 0).await;
+        let leaf = fixture.leaf(20, true).await;
+        let root = fixture
+            .list(&[(list.hash, 0), (leaf, 2 * LEAF_SIZE)], 3 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf among lists");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+        assert_eq!(fixture.seen(ImmutableCall::Get, leaf), 0);
+    }
+
+    /// A sublist whose content differs from the window its entry gives it is refused.
+    #[tokio::test]
+    async fn a_sublist_wider_or_narrower_than_its_entry_is_refused() {
+        for size_content in [3 * LEAF_SIZE, 5 * LEAF_SIZE] {
+            let fixture = Fixture::new(None).await;
+            let first = fixture.leaf_list(10, 0).await;
+            let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+            let root = fixture
+                .list(
+                    &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                    size_content,
+                )
+                .await;
+            let err = fixture
+                .check(root, &mut HeldCheck::default())
+                .await
+                .expect_err("the last sublist does not fill its window");
+            assert!(err.is_invalid_arguments(), "{size_content}: {err:?}");
+        }
+    }
+
+    /// A list of leaves holding an entry wider than a fragment is refused, as a read refuses it.
+    #[tokio::test]
+    async fn a_leaf_entry_wider_than_a_fragment_is_refused() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf(1, true).await;
+        let second = fixture.leaf(2, true).await;
+        let wide = lore_storage::FRAGMENT_SIZE_THRESHOLD as u64 + 1;
+        let root = fixture
+            .list(&[(first, 0), (second, wide)], wide + LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("an entry wider than a leaf");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A list of one entry, which a read accepts and an older writer stored, is held, and a list
+    /// whose offsets are out of order, which a read refuses, is refused.
+    #[tokio::test]
+    async fn a_list_is_checked_as_a_read_checks_it() {
+        let fixture = Fixture::new(None).await;
+        let leaf = fixture.leaf(1, true).await;
+        let single = fixture.list(&[(leaf, 0)], LEAF_SIZE).await;
+        fixture
+            .check(single, &mut HeldCheck::default())
+            .await
+            .expect("a list of one entry");
+
+        let other = fixture.leaf(2, true).await;
+        let unordered = fixture
+            .list(&[(leaf, LEAF_SIZE), (other, 0)], 2 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(unordered, &mut HeldCheck::default())
+            .await
+            .expect_err("offsets out of order");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A store failing to describe, load or ask for a fragment fails the check with its error, which
+    /// is neither absence nor a refused list.
+    #[tokio::test]
+    async fn a_store_failure_is_reported_as_it_fails() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        for call in [
+            ImmutableCall::GetMetadata,
+            ImmutableCall::Get,
+            ImmutableCall::Query,
+        ] {
+            *fixture.failing.lock().unwrap() = Some(call);
+            let err = fixture
+                .check(root, &mut HeldCheck::default())
+                .await
+                .expect_err("the store fails");
+            assert!(err.is_internal(), "{call:?}: {err:?}");
+        }
+    }
+
+    /// A fragment list the store describes but holds no payload for is not held, and is named.
+    #[tokio::test]
+    async fn a_list_whose_payload_is_gone_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let root = fixture.leaf_list(10, 0).await;
+        let gone = Address::zero_context_hash(Hash::from([0x6a; 32]));
+        let size_payload = 2 * size_of::<FragmentReference>() as u32;
+        fixture
+            .put_described(
+                gone,
+                FragmentFlags::PayloadFragmented.bits(),
+                size_payload,
+                2 * LEAF_SIZE,
+            )
+            .await;
+        let parent = fixture
+            .list(&[(root.hash, 0), (gone.hash, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+
+        for (address, lacking) in [(gone, gone), (parent, gone)] {
+            let err = fixture
+                .check(address, &mut HeldCheck::default())
+                .await
+                .expect_err("the payload of a list is gone");
+            assert_eq!(not_held(err), missing(lacking.hash));
+        }
+    }
+
+    /// A leaf content the store describes but holds no payload for is not held.
+    #[tokio::test]
+    async fn a_leaf_root_whose_payload_is_gone_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let gone = Address::zero_context_hash(fixture.leaf(1, false).await);
+        fixture
+            .put_described(gone, 0, LEAF_SIZE as u32, LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(gone, &mut HeldCheck::default())
+            .await
+            .expect_err("the payload of the leaf is gone");
+        assert_eq!(not_held(err), missing(gone.hash));
+    }
+
+    /// A leaf content a store describes as durably stored, as a remote store describes what it
+    /// holds, is held without its payload stored locally.
+    #[tokio::test]
+    async fn a_leaf_root_stored_durably_is_held() {
+        let dir = TempDir::new("lore-storage-check-held-durable-");
+        let store: Arc<dyn ImmutableStore> = LocalImmutableStore::new(
+            Some(PathBuf::from(dir.as_ref())),
+            ImmutableStoreSettings {
+                implicit_durable_stored: true,
+                ..ImmutableStoreSettings::default()
+            },
+        )
+        .await
+        .expect("create test store");
+        let leaf = Address::zero_context_hash(put_leaf(&store, partition(), 1, false).await);
+        store
+            .clone()
+            .put(
+                partition(),
+                leaf,
+                Fragment {
+                    flags: 0,
+                    size_payload: LEAF_SIZE as u32,
+                    size_content: LEAF_SIZE,
+                },
+                None,
+                false,
+            )
+            .await
+            .expect("describe a leaf");
+
+        check_held(
+            &store,
+            partition(),
+            leaf,
+            ReadOptions::default().with_strict_local(),
+            &mut HeldCheck::default(),
+        )
+        .await
+        .expect("a leaf stored durably");
+    }
+
+    /// A check cancelled after it has loaded the root list stops with `Cancelled` before it loads
+    /// another list.
+    #[tokio::test]
+    async fn a_cancelled_check_stops_part_way() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let cancellation = Cancellation::new();
+        *fixture.cancelling.lock().unwrap() = Some((root.hash, cancellation.clone()));
+
+        let err = on_call(
+            &cancellation,
+            fixture.check(root, &mut HeldCheck::default()),
+        )
+        .await
+        .expect_err("the check is cancelled");
+        assert!(err.is_cancelled(), "{err:?}");
+        assert_eq!(fixture.seen(ImmutableCall::Get, root.hash), 1);
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 1);
+    }
+
+    /// A leaf content is held where the store describes it, and is not read.
+    #[tokio::test]
+    async fn a_leaf_root_is_held_unread() {
+        let fixture = Fixture::new(None).await;
+        let leaf = fixture.leaf(1, true).await;
+        fixture
+            .check(Address::zero_context_hash(leaf), &mut HeldCheck::default())
+            .await
+            .expect("a stored leaf");
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 0);
     }
 }

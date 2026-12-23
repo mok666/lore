@@ -305,6 +305,16 @@ fn served_changes_beside_a_settle_replay_to_the_state() {
         })
     });
     assert!(took_over, "a created file took a revision file's path over");
+    // A claim that turned its directory dirty and one that found it dirty, each held to its level.
+    for claimed in [true, false] {
+        assert!(
+            (runs.iter().flat_map(|run| &run.calls)).any(|call| {
+                std::ptr::eq(call.kind, &crate::harness::catalogue::SERVED_CLAIM)
+                    && call.outcome == Outcome::Done(Answer::Claimed(claimed))
+            }),
+            "no claim answered {claimed}"
+        );
+    }
     // A settle that cleared a directory, which the checkpoint held to its committed one (C11c).
     assert!(
         (runs.iter().flat_map(|run| &run.calls)).any(|call| {
@@ -437,6 +447,19 @@ fn listings_beside_served_changes_of_their_directories_replay_to_the_state() {
     assert!(
         collected_some(&runs),
         "no collection of the dirty paths collected one"
+    );
+}
+
+#[test]
+fn wide_lookup_index_beside_mutations_replays_to_the_state() {
+    let runs: Vec<Run> = [2, 6, 13]
+        .into_iter()
+        .map(|seed| replayed(Mix::WideLookup, seed))
+        .collect();
+    made(on_states(&runs), Mix::WideLookup.makes());
+    assert!(
+        runs.iter().any(|run| run.indexed_dirs > 0),
+        "wide-lookup runs must actually populate LookupIndex"
     );
 }
 

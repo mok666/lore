@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
@@ -12,14 +13,25 @@ use lore_revision::commit::CommittedLink;
 use lore_revision::commit::LinkCommits;
 use lore_revision::commit::MovedLinkBranch;
 use lore_revision::commit::UncommittedPin;
+use lore_revision::commit::commit_in_memory_revision;
+use lore_revision::commit::latest_behind_or_advanced;
 use lore_revision::commit::refuse_link_commits;
 use lore_revision::commit::refuse_scoped_link_commit;
 use lore_revision::commit::reject_unmovable_link_mounts;
+use lore_revision::commit::reject_unsettled_discard;
 use lore_revision::commit::repins;
 use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::NodeExtFlags;
+use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
+use lore_revision::repository::RepositoryContext;
+use lore_revision::state::Ext;
 use lore_revision::state::LinkReference;
+use lore_revision::state::Mark;
+use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
@@ -279,6 +291,201 @@ async fn a_commit_refuses_a_staged_repository_whose_mounts_follow_different_bran
         .await;
 }
 
+/// A commit refuses to drop a link node whose row the link registry keeps, staged for deletion
+/// itself or below a deleted directory, and a conflict nobody resolved below a deleted directory,
+/// and drops a link whose row is taken out of the registry, as `lore link remove` stages it.
+#[tokio::test]
+async fn a_commit_refuses_to_drop_a_link_the_registry_keeps_or_an_unresolved_conflict() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (state, linked, a, b) =
+                in_memory::linking_twice(&repository, Hash::from_u64(1)).await;
+            let roots = [(RelativePath::new(), ROOT_NODE)];
+            let link = NodeFlags::Link.bits();
+            let directory = (ROOT_NODE + 100, 0);
+
+            let refused = reject_unsettled_discard(&repository, &state, &roots, &[(a, link)], &[])
+                .await
+                .expect_err("the registry keeps the dropped link");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            let refused =
+                reject_unsettled_discard(&repository, &state, &roots, &[directory], &[(b, link)])
+                    .await
+                    .expect_err("the registry keeps the link below the dropped directory");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            let refused = reject_unsettled_discard(
+                &repository,
+                &state,
+                &roots,
+                &[directory],
+                &[(ROOT_NODE + 101, NodeFlags::StagedMergeConflict.bits())],
+            )
+            .await
+            .expect_err("the conflict below the dropped directory is unresolved");
+            assert!(refused.is_conflict(), "{refused:?}");
+
+            state
+                .link_remove(repository.clone(), linked, a)
+                .await
+                .expect("removing the link from the registry");
+            reject_unsettled_discard(&repository, &state, &roots, &[(a, link)], &[])
+                .await
+                .expect("the registry no longer holds the dropped link");
+        })
+        .await;
+}
+
+/// How [`state_registering_a_link`] holds the link `lib/a`.
+#[derive(Clone, Copy)]
+enum LinkHeld {
+    /// Staged as an add.
+    Staged,
+    /// Only marked dirty as an add.
+    DirtyAdd,
+    /// With no change flag, below the directory `lib` only marked dirty as an add.
+    BelowADirtyAdd,
+}
+
+/// A state holding a staged file and the link `lib/a`, held as `held`, with its row in the link
+/// registry. Answers the repository, the state and the link node.
+async fn state_registering_a_link(held: LinkHeld) -> (Arc<RepositoryContext>, Arc<State>, NodeID) {
+    let (immutable, mutable, _execution) = test_store_create().await.expect("making test stores");
+    let repository = in_memory::repository(immutable, mutable);
+    let state = State::new();
+    in_memory::add(
+        &state,
+        repository.clone(),
+        ROOT_NODE,
+        in_memory::file("README.txt"),
+        "README.txt",
+    )
+    .await;
+    let dirty_add = Mark::dirty(NodeFlags::DirtyAdd, Ext::Set(NodeExtFlags::NoFlags), true);
+    let lib = state
+        .node_add(
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::directory("lib"),
+            "lib",
+        )
+        .await
+        .expect("adding the directory");
+    let linked = RepositoryId::from(uuid::Uuid::now_v7());
+    let pin = Hash::from_u64(1);
+    let link = in_memory::link_node("a", linked, pin);
+    let node = match held {
+        LinkHeld::Staged => in_memory::add(&state, repository.clone(), lib, link, "a").await,
+        LinkHeld::DirtyAdd | LinkHeld::BelowADirtyAdd => {
+            let node = state
+                .node_add(repository.clone(), lib, link, "a")
+                .await
+                .expect("adding the link node");
+            let marked = if matches!(held, LinkHeld::DirtyAdd) {
+                node
+            } else {
+                lib
+            };
+            state
+                .node_mark(&repository, marked, dirty_add)
+                .await
+                .expect("marking the node dirty");
+            node
+        }
+    };
+    state
+        .link_add(
+            repository.clone(),
+            linked,
+            BranchId::default(),
+            pin,
+            node,
+            LinkFlags::NoFlags,
+        )
+        .await
+        .expect("registering the link");
+    (repository, state, node)
+}
+
+/// The link nodes of the rows of the link registry of `state`.
+async fn registered_nodes(repository: &Arc<RepositoryContext>, state: &State) -> Vec<NodeID> {
+    state
+        .link_list(repository.clone())
+        .await
+        .expect("listing the registry")
+        .iter()
+        .map(LinkReference::local_node)
+        .collect()
+}
+
+/// A commit refuses a registry row whose link node is not staged and is new to the revision, which
+/// the commit would leave out, before it changes the link node or the row.
+#[tokio::test]
+async fn a_commit_refuses_a_registered_link_that_is_not_staged() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let branch = in_memory::branch_id();
+            for held in [LinkHeld::DirtyAdd, LinkHeld::BelowADirtyAdd] {
+                let (repository, state, link) = state_registering_a_link(held).await;
+                let flags = state
+                    .node(repository.clone(), link)
+                    .await
+                    .expect("reading the link node")
+                    .flags;
+
+                let refused = commit_in_memory_revision(
+                    repository.clone(),
+                    &in_memory::token(),
+                    state.clone(),
+                    in_memory::metadata_on(branch),
+                    Hash::default(),
+                    Hash::default(),
+                    branch,
+                )
+                .await
+                .expect_err("the registry keeps a link the commit leaves out");
+
+                assert!(refused.error.is_invalid_arguments(), "{refused}");
+                let node = state
+                    .node(repository.clone(), link)
+                    .await
+                    .expect("reading the link node");
+                assert_eq!(node.flags, flags);
+                assert_eq!(registered_nodes(&repository, &state).await, [link]);
+            }
+        })
+        .await;
+}
+
+/// A commit takes a registered link staged as an add, and a later commit keeps it, unstaged then.
+#[tokio::test]
+async fn a_commit_takes_a_registered_link_staged_or_committed() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let branch = in_memory::branch_id();
+            let (repository, state, link) = state_registering_a_link(LinkHeld::Staged).await;
+
+            let first = in_memory::commit(&repository, &state, Hash::default(), branch).await;
+            let committed = in_memory::revision_state(&repository, first).await;
+            assert_eq!(registered_nodes(&repository, &committed).await, [link]);
+
+            in_memory::add(
+                &committed,
+                repository.clone(),
+                ROOT_NODE,
+                in_memory::file("NOTES.txt"),
+                "NOTES.txt",
+            )
+            .await;
+            let second = in_memory::commit(&repository, &committed, first, branch).await;
+            let committed = in_memory::revision_state(&repository, second).await;
+            assert_eq!(registered_nodes(&repository, &committed).await, [link]);
+        })
+        .await;
+}
+
 /// Rolling back a failed commit moves each linked branch it moved back to the latest it replaced,
 /// clearing the divergent status it stored, and leaves a branch another commit moved since there.
 /// A commit that published the revision pinning them keeps them.
@@ -337,6 +544,54 @@ async fn rolling_back_a_commit_restores_its_branches_and_keeps_one_moved_since()
                     .expect("reading the latest status")
             );
             assert_eq!(latest(moved_since).await, other);
+        })
+        .await;
+}
+
+/// A revision of `repository` on `parent` adding `name`.
+async fn child(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    parent: Hash,
+    name: &str,
+) -> Hash {
+    let state = if parent.is_zero() {
+        State::new()
+    } else {
+        in_memory::revision_state(repository, parent).await
+    };
+    in_memory::add(
+        &state,
+        repository.clone(),
+        ROOT_NODE,
+        in_memory::file(name),
+        name,
+    )
+    .await;
+    in_memory::commit(repository, &state, parent, in_memory::branch_id()).await
+}
+
+/// A commit through a link replaces a latest on the history of either revision it builds on, the
+/// second parent of a merge included, and refuses a latest on neither as advanced.
+#[tokio::test]
+async fn a_link_commit_replaces_a_latest_behind_either_base_and_refuses_another() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = in_memory::repository(immutable, mutable);
+            let branch = in_memory::branch_id();
+            let first = child(&repository, Hash::default(), "a.bin").await;
+            let second = child(&repository, first, "b.bin").await;
+            let unrelated = child(&repository, Hash::default(), "u.bin").await;
+            let mount = path("vendor/lib");
+
+            let behind_other =
+                latest_behind_or_advanced(&repository, branch, &mount, &[unrelated, second], first)
+                    .await;
+            let on_neither =
+                latest_behind_or_advanced(&repository, branch, &mount, &[unrelated], first).await;
+
+            assert_eq!(behind_other.ok(), Some(first));
+            assert!(on_neither.is_err_and(|err| err.is_branch_advanced()));
         })
         .await;
 }

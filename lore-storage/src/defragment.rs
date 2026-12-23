@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lore_base::cancellation::CancellationCheck;
 use lore_base::runtime::DetachingJoinSet;
+use lore_error_set::prelude::*;
 use lore_io::IoDriver;
 use lore_io::IoFile;
 use lore_io::OpenOptions;
@@ -26,12 +29,17 @@ use crate::concurrency::fragment_budget_kib;
 use crate::concurrency::fragment_limiter;
 use crate::concurrency::fragment_permit_count;
 use crate::error::StorageError;
+use crate::errors::AddressNotFound;
+use crate::errors::InvalidArguments;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
 use crate::immutable_store::ImmutableStore;
+use crate::immutable_store::validate_fragment_size;
 use crate::local::store_lock::StoreGuard;
 use crate::options::ReadOptions;
 use crate::read::load_fragment;
+use crate::store_types::StoreMatch;
+use crate::store_types::StoreMatchResult;
 use crate::typed_bytes::TypedBytes;
 use crate::types::Address;
 use crate::types::Context;
@@ -546,6 +554,390 @@ pub fn sublist_coverage(
     Ok(())
 }
 
+/// A fragment list checked as a read checks one before it trusts its entries ([`checked_list`]).
+pub struct CheckedList {
+    /// The payload, aligned for its entries.
+    pub list: Bytes,
+    /// The first entry.
+    pub first: FragmentReference,
+    /// Where the content the list stands for ends, counted as its entries' offsets are.
+    level_end: u64,
+    /// Whether an entry is a hole, which makes the list a list of leaves.
+    pub holes: bool,
+}
+
+impl CheckedList {
+    /// The entries of the list.
+    fn references(&self) -> &[FragmentReference] {
+        self.list.as_type_slice::<FragmentReference>()
+    }
+
+    /// Checks the list as a read checks a list of leaves: no entry but a hole spans more than a
+    /// fragment.
+    pub fn check_leaves(&self) -> Result<(), StorageError> {
+        refuse_entries_larger_than_a_leaf(self.references(), self.level_end)
+    }
+}
+
+/// The addresses of the fragments `references` name, stored under `context`, holes left out.
+pub fn fragment_addresses(
+    references: &[FragmentReference],
+    context: Context,
+) -> impl Iterator<Item = Address> + '_ {
+    references
+        .iter()
+        .filter(|reference| !reference.is_hole())
+        .map(move |reference| Address {
+            context,
+            hash: reference.hash,
+        })
+}
+
+/// Most addresses one query of [`retain_queried`] names, unless the store's
+/// [`ImmutableStore::max_query_batch`] is smaller.
+const QUERY_BATCH: usize = 128;
+
+/// Most addresses one query of [`retain_queried`] names of `store`: 128, or the store's
+/// [`ImmutableStore::max_query_batch`] where that is smaller.
+pub fn query_batch(store: &Arc<dyn ImmutableStore>) -> usize {
+    store
+        .max_query_batch()
+        .filter(|batch| *batch > 0)
+        .map_or(QUERY_BATCH, |batch| batch.min(QUERY_BATCH))
+}
+
+/// Keeps of `addresses`, in their order, those whose answer from `store` in `partition` `keep`
+/// takes. They are asked for with [`ImmutableStore::query`] in batches of at most [`query_batch`]
+/// addresses, the answers to one batch held in `answers`, and `Cancelled` stops it between two
+/// batches.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn retain_queried<'a>(
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    addresses: &'a mut Vec<Address>,
+    answers: &'a mut Vec<StoreMatchResult>,
+    keep: impl Fn(&StoreMatchResult) -> bool + Send + 'a,
+) -> impl Future<Output = Result<(), StorageError>> + Send + 'a {
+    async move {
+        let batch = query_batch(store);
+        let cancellation = CancellationCheck::current();
+        let (mut kept, mut start) = (0, 0);
+        while start < addresses.len() {
+            cancellation.check()?;
+            let end = addresses.len().min(start + batch);
+            answers.resize(end - start, StoreMatchResult::default());
+            store
+                .clone()
+                .query(partition, &addresses[start..end], answers)
+                .await
+                .forward::<StorageError>("asking for the fragments of a fragment list")?;
+            for (index, answer) in (start..end).zip(answers.iter()) {
+                if keep(answer) {
+                    addresses[kept] = addresses[index];
+                    kept += 1;
+                }
+            }
+            start = end;
+        }
+        addresses.truncate(kept);
+        Ok(())
+    }
+}
+
+/// Checks `payload`, the payload of the fragment list `fragment` describes, as a read checks a
+/// list before it trusts its entries: the size of the payload ([`validate_fragment_size`]), at
+/// least one entry, offsets strictly increasing inside the content window ([`scan_entries`]), and
+/// in a list holding a hole, no other entry wider than a fragment. A list a read accepts passes,
+/// so content stored before ingest checked lists
+/// ([`validate_fragment_list`](crate::immutable_store::validate_fragment_list)) is not refused.
+pub fn checked_list(fragment: &Fragment, payload: Bytes) -> Result<CheckedList, StorageError> {
+    validate_fragment_size(fragment).forward::<StorageError>("checking a fragment list")?;
+    let list = payload.to_aligned::<FragmentReference>();
+    let references = list.as_type_slice::<FragmentReference>();
+    let Some(&first) = references.first() else {
+        return Err(StorageError::internal(format!(
+            "fragment list is empty, claiming {} bytes of content",
+            fragment.size_content
+        )));
+    };
+    let level_end = first
+        .offset_content
+        .checked_add(fragment.size_content)
+        .ok_or_else(|| StorageError::internal("fragment list content window overflows"))?;
+    let holes = scan_entries(references, level_end, &(0..0))?.holes;
+    if holes {
+        refuse_entries_larger_than_a_leaf(references, level_end)?;
+    }
+    Ok(CheckedList {
+        list,
+        first,
+        level_end,
+        holes,
+    })
+}
+
+/// A fragment list [`check_held`] has verified: its first entry and the content size it declares,
+/// which [`sublist_coverage`] checks each entry naming it against.
+#[derive(Clone, Copy)]
+struct VerifiedList {
+    first: FragmentReference,
+    size_content: u64,
+}
+
+/// What [`check_held`] keeps across the contents one caller checks: the fragment lists it has
+/// verified, so that a list several contents name is walked once, and the addresses of one list's
+/// leaves with the answers to one batch of them, allocated once.
+#[derive(Default)]
+pub struct HeldCheck {
+    verified: BTreeMap<Address, VerifiedList>,
+    leaves: Vec<Address>,
+    answers: Vec<StoreMatchResult>,
+}
+
+/// A fragment list a [`check_held`] walk is in: the list checked, whether its entries name fragment
+/// lists, whether its first entry is a leaf the store holds at [`StoreMatch::MatchFull`] with its
+/// payload, and the next entry to check.
+struct HeldLevel {
+    address: Address,
+    checked: CheckedList,
+    verified: VerifiedList,
+    names_lists: bool,
+    first_held: bool,
+    next: usize,
+}
+
+/// How a store describes a fragment: whether it is a fragment list, and whether the store holds it
+/// at [`StoreMatch::MatchFull`] with its payload, stored locally or durably
+/// ([`FragmentFlags::PayloadStoredLocal`] or [`FragmentFlags::PayloadStoredDurable`]).
+struct Described {
+    list: bool,
+    held: bool,
+}
+
+/// Checks that `store` holds every fragment of the content at `address` in `partition`, reading no
+/// leaf: `AddressNotFound` names the first fragment it lacks, `InvalidArguments` refuses a fragment
+/// list a read refuses, `Cancelled` stops the walk before each entry of a list of lists and between
+/// two queries of leaves, and any other error is a failure of `store`, a load failing as
+/// [`load_fragment`] fails it under `options`.
+///
+/// The root is described ([`ImmutableStore::get_metadata`]), and a leaf root is held where the
+/// store holds it at [`StoreMatch::MatchFull`] with its payload, stored locally or durably. A
+/// fragment list is loaded from `store` alone, one it holds no payload for failing the load as
+/// `AddressNotFound`, and checked as a read checks it: [`checked_list`], [`sublist_coverage`]
+/// against the entry naming it, and no deeper than [`MAX_FRAGMENT_TREE_DEPTH`] below the root. The
+/// entries of a list are of one tier, as a read takes them: a list holding a hole names leaves,
+/// and otherwise its first entry, described, says which. Every entry of a list of fragment lists is
+/// described once, before it is loaded. The leaves of a list are held only at
+/// [`StoreMatch::MatchFull`], and are asked for with [`retain_queried`], its holes and a first leaf
+/// described as held left out.
+///
+/// The walk keeps one list per level and the addresses of one list's leaves. A list `check` has
+/// verified is not walked again, so contents sharing lists cost the lists they hold between them.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn check_held<'a>(
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    options: ReadOptions,
+    check: &'a mut HeldCheck,
+) -> impl Future<Output = Result<(), StorageError>> + Send + 'a {
+    async move {
+        if check.verified.contains_key(&address) {
+            return Ok(());
+        }
+        let root = describe(store, partition, address).await?;
+        if !root.list {
+            return if root.held {
+                Ok(())
+            } else {
+                Err(StorageError::from(AddressNotFound::from(address)))
+            };
+        }
+        let cancellation = CancellationCheck::current();
+        let mut levels = Vec::with_capacity(MAX_FRAGMENT_TREE_DEPTH + 1);
+        levels.push(held_level(store, partition, address, options).await?);
+        loop {
+            cancellation.check()?;
+            let Some(level) = levels.last_mut() else {
+                return Ok(());
+            };
+            let Some((entry, window, context)) = next_list_entry(level).map_err(refused)? else {
+                if !level.names_lists {
+                    require_leaves_held(store, partition, level, check).await?;
+                }
+                check.verified.insert(level.address, level.verified);
+                levels.pop();
+                continue;
+            };
+            let child = Address {
+                context,
+                hash: entry.hash,
+            };
+            let first = entry.hash == level.checked.first.hash;
+            if let Some(verified) = check.verified.get(&child) {
+                sublist_coverage(
+                    &entry,
+                    std::slice::from_ref(&verified.first),
+                    verified.size_content as usize,
+                    &window,
+                )
+                .map_err(refused)?;
+                continue;
+            }
+            if levels.len() > MAX_FRAGMENT_TREE_DEPTH {
+                return Err(StorageError::from(InvalidArguments {
+                    reason: format!(
+                        "fragment tree recursion depth exceeded {MAX_FRAGMENT_TREE_DEPTH}"
+                    ),
+                }));
+            }
+            if !first && !describe(store, partition, child).await?.list {
+                return Err(StorageError::from(InvalidArguments {
+                    reason: format!(
+                        "fragment list entry at content offset {} names a leaf among fragment lists",
+                        entry.offset_content
+                    ),
+                }));
+            }
+            let sublevel = held_level(store, partition, child, options).await?;
+            sublist_coverage(
+                &entry,
+                sublevel.checked.references(),
+                sublevel.verified.size_content as usize,
+                &window,
+            )
+            .map_err(refused)?;
+            levels.push(sublevel);
+        }
+    }
+}
+
+/// The next entry of `level` to check, with its content window and the context its fragment is
+/// stored under, or `None` where `level` names leaves or has no entry left.
+fn next_list_entry(
+    level: &mut HeldLevel,
+) -> Result<Option<(FragmentReference, Range<u64>, Context)>, StorageError> {
+    let references = level.checked.references();
+    if !level.names_lists || level.next == references.len() {
+        return Ok(None);
+    }
+    let index = level.next;
+    level.next += 1;
+    let window = entry_window(references, index, level.checked.level_end)?;
+    Ok(Some((references[index], window, level.address.context)))
+}
+
+/// `err`, a check refusing a fragment list, as `InvalidArguments`, which no store answers.
+fn refused(err: StorageError) -> StorageError {
+    StorageError::InvalidArguments(
+        InvalidArguments {
+            reason: String::from("the fragment list is malformed"),
+        }
+        .chain_err_from(err, "checking a fragment list"),
+    )
+}
+
+/// How `store` describes the fragment at `address` in `partition`, or `AddressNotFound` where it
+/// describes none.
+async fn describe(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+) -> Result<Described, StorageError> {
+    match store.clone().get_metadata(partition, address).await {
+        Ok(described) if described.match_made != StoreMatch::MatchNone => Ok(Described {
+            list: described.fragment.flags & FragmentFlags::PayloadFragmented.bits() != 0,
+            held: described.match_made == StoreMatch::MatchFull
+                && described.fragment.flags
+                    & (FragmentFlags::PayloadStoredLocal | FragmentFlags::PayloadStoredDurable)
+                        .bits()
+                    != 0,
+        }),
+        Ok(_) => Err(StorageError::from(AddressNotFound::from(address))),
+        Err(err) if err.is_absent() => Err(StorageError::from(AddressNotFound::from(address))),
+        Err(err) => Err(err.forward("describing a fragment of the content checked")),
+    }
+}
+
+/// The fragment list at `address` in `partition`, loaded from `store` alone and checked as a read
+/// checks it, as a level of a [`check_held`] walk.
+async fn held_level(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    options: ReadOptions,
+) -> Result<HeldLevel, StorageError> {
+    let (fragment, payload) =
+        load_fragment(store.clone(), partition, address, options, None).await?;
+    if fragment.flags & FragmentFlags::PayloadFragmented.bits() == 0 {
+        return Err(StorageError::from(InvalidArguments {
+            reason: format!("{address} is described as a fragment list and loads as a leaf"),
+        }));
+    }
+    let checked = checked_list(&fragment, payload).map_err(refused)?;
+    let first = checked.first;
+    let (names_lists, first_held) = if checked.holes {
+        (false, false)
+    } else {
+        let described = describe(
+            store,
+            partition,
+            Address {
+                context: address.context,
+                hash: first.hash,
+            },
+        )
+        .await?;
+        if !described.list {
+            checked.check_leaves().map_err(refused)?;
+        }
+        (described.list, !described.list && described.held)
+    };
+    Ok(HeldLevel {
+        address,
+        checked,
+        verified: VerifiedList {
+            first,
+            size_content: fragment.size_content,
+        },
+        names_lists,
+        first_held,
+        next: 0,
+    })
+}
+
+/// Fails with `AddressNotFound` naming the first leaf of `level` that `store` does not hold at
+/// [`StoreMatch::MatchFull`], asked for with [`retain_queried`] into the addresses `check` holds. A
+/// hole names no fragment and is not asked for, nor is a first leaf the walk found held.
+async fn require_leaves_held(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    level: &HeldLevel,
+    check: &mut HeldCheck,
+) -> Result<(), StorageError> {
+    check.leaves.clear();
+    check.leaves.extend(fragment_addresses(
+        &level.checked.references()[usize::from(level.first_held)..],
+        level.address.context,
+    ));
+    retain_queried(
+        store,
+        partition,
+        &mut check.leaves,
+        &mut check.answers,
+        |answer| answer.match_made != StoreMatch::MatchFull,
+    )
+    .await?;
+    match check.leaves.first() {
+        Some(&missing) => Err(StorageError::from(AddressNotFound::from(missing))),
+        None => Ok(()),
+    }
+}
+
 /// Walks the entries of an intermediate level that `window` reaches, recursing into each.
 ///
 /// Entries the window misses are never loaded. That is the whole of what a ranged read saves
@@ -660,7 +1052,7 @@ async fn walk_intermediate_level(
         let remote_session = remote_session.clone();
         let claim = claim.clone();
         let base_index = first_index + 1;
-        lore_base::lore_spawn!(async move {
+        lore_base::lore_spawn!(lore_io::carry_priority(async move {
             for (offset, hash) in hashes.into_iter().enumerate() {
                 let index = base_index + offset;
                 let subaddress = Address { context, hash };
@@ -668,17 +1060,17 @@ async fn walk_intermediate_level(
                 let remote_session = remote_session.clone();
                 let claim = claim.clone();
                 let handle: JoinHandle<Result<(Fragment, Bytes), StorageError>> =
-                    lore_base::lore_spawn!(async move {
+                    lore_base::lore_spawn!(lore_io::carry_priority(async move {
                         let _claim = claim;
                         load_fragment(store, partition, subaddress, options, remote_session).await
-                    });
+                    }));
 
                 if prefetch_tx.send((index, handle)).await.is_err() {
                     break;
                 }
             }
             Ok(())
-        })
+        }))
     };
 
     // The index travels with its handle so the sublist that arrives is checked against the
@@ -813,13 +1205,16 @@ async fn fetch_unordered(
 
         let expected_size = leaf.expected_size;
         let clip = leaf.clip.clone();
-        lore_base::lore_spawn!(tasks, async move {
-            let (loaded_fragment, buffer) =
-                load_fragment(store, partition, subaddress, options, remote_session).await?;
-            let buffer = checked_leaf(&loaded_fragment, buffer, expected_size, &clip)?;
-            send_to_sink(&tx, DataMessage::Payload(offset, buffer, permit)).await;
-            Ok(())
-        });
+        lore_base::lore_spawn!(
+            tasks,
+            lore_io::carry_priority(async move {
+                let (loaded_fragment, buffer) =
+                    load_fragment(store, partition, subaddress, options, remote_session).await?;
+                let buffer = checked_leaf(&loaded_fragment, buffer, expected_size, &clip)?;
+                send_to_sink(&tx, DataMessage::Payload(offset, buffer, permit)).await;
+                Ok(())
+            })
+        );
 
         // Collect any completed tasks
         while let Some(join_result) = tasks.try_join_next() {
@@ -918,7 +1313,7 @@ fn fetch_resuming(
                         };
                         lore_base::lore_spawn!(
                             tasks,
-                            check_hole_edges(file.clone(), parts, permit)
+                            lore_io::carry_priority(check_hole_edges(file.clone(), parts, permit))
                         );
                     }
                 }
@@ -939,7 +1334,7 @@ fn fetch_resuming(
 
             lore_base::lore_spawn!(
                 tasks,
-                place_leaf(
+                lore_io::carry_priority(place_leaf(
                     store.clone(),
                     partition,
                     leaf,
@@ -949,7 +1344,7 @@ fn fetch_resuming(
                     options,
                     remote_session.clone(),
                     claim.clone(),
-                )
+                ))
             );
 
             while let Some(join_result) = tasks.try_join_next() {
@@ -1535,7 +1930,7 @@ where
     let launcher: JoinHandle<Result<(), StorageError>> = {
         let store = store.clone();
         let remote_session = remote_session.clone();
-        lore_base::lore_spawn!(async move {
+        lore_base::lore_spawn!(lore_io::carry_priority(async move {
             while let Some(leaf) = next_leaf(&mut leaf_rx, &fetch_queue_tx).await {
                 if leaf.is_hole() {
                     let length = leaf.clip.end - leaf.clip.start;
@@ -1560,28 +1955,30 @@ where
                 let clip = leaf.clip.clone();
                 let claim = claim.clone();
 
-                let handle: JoinHandle<FetchResult<T>> = lore_base::lore_spawn!(async move {
-                    let _claim = claim;
-                    let (loaded_fragment, buffer) =
-                        load_fragment(store, partition, subaddress, options, remote_session)
-                            .await?;
-                    if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
-                        return Err(StorageError::internal(
-                            "expected leaf fragment but peer returned an intermediate fragment list",
-                        ));
-                    }
-                    Ok((
-                        make_leaf(loaded_fragment, buffer, expected_size, clip)?,
-                        permit,
-                    ))
-                });
+                let handle: JoinHandle<FetchResult<T>> = lore_base::lore_spawn!(
+                    lore_io::carry_priority(async move {
+                        let _claim = claim;
+                        let (loaded_fragment, buffer) =
+                            load_fragment(store, partition, subaddress, options, remote_session)
+                                .await?;
+                        if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
+                            return Err(StorageError::internal(
+                                "expected leaf fragment but peer returned an intermediate fragment list",
+                            ));
+                        }
+                        Ok((
+                            make_leaf(loaded_fragment, buffer, expected_size, clip)?,
+                            permit,
+                        ))
+                    })
+                );
 
                 if fetch_queue_tx.send(Queued::Fetch(handle)).await.is_err() {
                     break;
                 }
             }
             Ok(())
-        })
+        }))
     };
 
     // Consumer: await handles in FIFO order, send to caller's channel
@@ -1717,13 +2114,16 @@ async fn write_to_file(
             continue;
         };
         let file = file.clone();
-        lore_base::lore_spawn!(tasks, async move {
-            let _permit = permit;
-            file.write_all_at(payload, offset as u64)
-                .await
-                .map(|_returned| ())
-                .map_err(|e| StorageError::internal_with_context(e, "write to file"))
-        });
+        lore_base::lore_spawn!(
+            tasks,
+            lore_io::carry_priority(async move {
+                let _permit = permit;
+                file.write_all_at(payload, offset as u64)
+                    .await
+                    .map(|_returned| ())
+                    .map_err(|e| StorageError::internal_with_context(e, "write to file"))
+            })
+        );
 
         while let Some(join_result) = tasks.try_join_next() {
             result = result.and(
@@ -2035,8 +2435,14 @@ async fn write_unbuffered(
             && let Some(write) = next_write(&mut ready)
         {
             match &cached {
-                Some(cached) => lore_base::lore_spawn!(tasks, write_cached(cached.clone(), write)),
-                None => lore_base::lore_spawn!(tasks, write_sector(file.clone(), write)),
+                Some(cached) => lore_base::lore_spawn!(
+                    tasks,
+                    lore_io::carry_priority(write_cached(cached.clone(), write))
+                ),
+                None => lore_base::lore_spawn!(
+                    tasks,
+                    lore_io::carry_priority(write_sector(file.clone(), write))
+                ),
             };
         }
         if !open && tasks.is_empty() {
@@ -2225,6 +2631,10 @@ async fn open_cached(path: &Path) -> Result<IoFile, StorageError> {
 /// [`claim_for_task`](crate::immutable_store::claim_for_task), which every task the pipeline
 /// spawns that touches `store` holds until it ends.
 ///
+/// Each task the pipeline spawns carries the caller's priority on the syscall pool
+/// ([`lore_io::carry_priority`]), so a caller polling it inside [`lore_io::high_priority`] has
+/// every fetch and write of its leaves queued at high priority, not only those of its own polls.
+///
 /// Dropped, the pipeline detaches its tasks, which run on to their end: the walk and the fetch
 /// pool drain the loads they started, and the write sink writes what they deliver, as into a
 /// temporary file its caller has unlinked. Into the file of a read that resumes
@@ -2250,7 +2660,7 @@ pub async fn defragment_pipeline(
     // Stage 1: Tree walker
     let store_walker = store.clone();
     let session_walker = remote_session.clone();
-    let walker = lore_base::lore_spawn!(walk_fragment_tree(
+    let walker = lore_base::lore_spawn!(lore_io::carry_priority(walk_fragment_tree(
         store_walker,
         partition,
         address,
@@ -2261,21 +2671,22 @@ pub async fn defragment_pipeline(
         options,
         session_walker,
         claim.clone(),
-    ));
+    )));
 
     match sink {
         DefragmentSink::Stream { sender } => {
             let store_fetch = store.clone();
             let session_fetch = remote_session.clone();
-            let fetcher = lore_base::lore_spawn!(fetch_ordered_and_stream(
-                store_fetch,
-                partition,
-                leaf_rx,
-                sender,
-                options,
-                session_fetch,
-                claim,
-            ));
+            let fetcher =
+                lore_base::lore_spawn!(lore_io::carry_priority(fetch_ordered_and_stream(
+                    store_fetch,
+                    partition,
+                    leaf_rx,
+                    sender,
+                    options,
+                    session_fetch,
+                    claim,
+                )));
 
             let (walk_result, fetch_result) = tokio::join!(walker, fetcher);
             joined(walk_result).and(joined(fetch_result))
@@ -2339,7 +2750,7 @@ fn spawn_fetch_and_write(
     let (data_tx, data_rx) = channel::<DataMessage>(PIPELINE_DATA_CHANNEL_SIZE);
     let fetcher = if options.resume_write {
         let resumed = options.resume_held.then(|| file.clone());
-        lore_base::lore_spawn!(fetch_resuming(
+        lore_base::lore_spawn!(lore_io::carry_priority(fetch_resuming(
             store,
             partition,
             leaf_rx,
@@ -2348,9 +2759,9 @@ fn spawn_fetch_and_write(
             remote_session,
             resumed,
             claim,
-        ))
+        )))
     } else {
-        lore_base::lore_spawn!(fetch_unordered(
+        lore_base::lore_spawn!(lore_io::carry_priority(fetch_unordered(
             store,
             partition,
             leaf_rx,
@@ -2358,16 +2769,19 @@ fn spawn_fetch_and_write(
             options,
             remote_session,
             claim,
-        ))
+        )))
     };
     #[cfg(target_family = "windows")]
     if let Some(path) = unbuffered {
-        let writer = lore_base::lore_spawn!(write_unbuffered(file, path, size, data_rx));
+        let writer = lore_base::lore_spawn!(lore_io::carry_priority(write_unbuffered(
+            file, path, size, data_rx
+        )));
         return (fetcher, writer);
     }
     #[cfg(not(target_family = "windows"))]
     let _ = unbuffered;
-    let writer = lore_base::lore_spawn!(write_to_file(file, size, data_rx));
+    let writer =
+        lore_base::lore_spawn!(lore_io::carry_priority(write_to_file(file, size, data_rx)));
     (fetcher, writer)
 }
 
@@ -2375,7 +2789,8 @@ fn spawn_fetch_and_write(
 /// with its fragment and loaded as `options` asks.
 ///
 /// Not a [`DefragmentSink`] variant, which would grow every future holding a sink. `claim` as
-/// [`defragment_pipeline`] takes it.
+/// [`defragment_pipeline`] takes it, and its tasks carry the caller's priority as that pipeline's
+/// do.
 #[allow(clippy::too_many_arguments)]
 pub async fn defragment_pipeline_leaves(
     store: Arc<dyn ImmutableStore>,
@@ -2392,7 +2807,7 @@ pub async fn defragment_pipeline_leaves(
 
     let store_walker = store.clone();
     let session_walker = remote_session.clone();
-    let walker = lore_base::lore_spawn!(walk_fragment_tree(
+    let walker = lore_base::lore_spawn!(lore_io::carry_priority(walk_fragment_tree(
         store_walker,
         partition,
         address,
@@ -2403,8 +2818,8 @@ pub async fn defragment_pipeline_leaves(
         options,
         session_walker,
         claim.clone(),
-    ));
-    let fetcher = lore_base::lore_spawn!(fetch_ordered_leaves(
+    )));
+    let fetcher = lore_base::lore_spawn!(lore_io::carry_priority(fetch_ordered_leaves(
         store,
         partition,
         leaf_rx,
@@ -2412,7 +2827,7 @@ pub async fn defragment_pipeline_leaves(
         options,
         remote_session,
         claim,
-    ));
+    )));
 
     let (walk_result, fetch_result) = tokio::join!(walker, fetcher);
     joined(walk_result).and(joined(fetch_result))
@@ -2515,7 +2930,7 @@ pub async fn read_defragment(
         let remote_session = remote_session.clone();
         lore_base::lore_spawn!(
             subreads,
-            read_defragment_subread(
+            lore_io::carry_priority(read_defragment_subread(
                 store,
                 partition,
                 subaddress,
@@ -2525,7 +2940,7 @@ pub async fn read_defragment(
                 depth + 1,
                 remote_session,
                 scan.holes,
-            )
+            ))
         );
 
         while let Some(subresult) = subreads.try_join_next() {
@@ -2679,9 +3094,9 @@ fn read_defragment_subread(
     })
 }
 
-/// Refuses an entry of `fragment_list`, whose level ends at `level_end`, that is not a hole and
-/// spans more than a fragment: a list holding a hole is a list of leaves, as every walk of one
-/// checks before it reads an entry.
+/// Refuses an entry of `fragment_list`, a list of leaves whose level ends at `level_end`, that is
+/// not a hole and spans more than a fragment. A list holding a hole is a list of leaves, as every
+/// walk of one checks before it reads an entry.
 fn refuse_entries_larger_than_a_leaf(
     fragment_list: &[FragmentReference],
     level_end: u64,
@@ -2691,7 +3106,7 @@ fn refuse_entries_larger_than_a_leaf(
         let size = entry.end - entry.start;
         if size > crate::FRAGMENT_SIZE_THRESHOLD as u64 && !fragment_list[index].is_hole() {
             return Err(StorageError::internal(format!(
-                "fragment list entry {index} beside a hole spans {size} bytes, more than a fragment"
+                "fragment list entry {index} of a list of leaves spans {size} bytes, more than a fragment"
             )));
         }
     }

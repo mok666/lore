@@ -261,11 +261,11 @@ fn a_truncated_or_extended_event_fails_to_decode() {
 
 /// The allocations `encode` makes on this thread.
 fn allocations(encode: impl FnOnce() -> Vec<u8>) -> u64 {
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     drop(encode());
     let after = lore_base::allocator::thread_allocation_count();
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     after - before
 }
 
@@ -292,4 +292,26 @@ fn an_event_encodes_without_a_buffer_of_its_own() {
         allocations(|| bitcode::encode(&event)),
         allocations(|| bitcode::encode(&(0u8, data)))
     );
+}
+
+/// The cancel token stays in the process that holds it: the global arguments encode as they do
+/// without one, and decode with no token.
+#[test]
+fn the_cancel_token_is_left_out_of_the_global_arguments() {
+    use lore_revision::interface::LoreGlobalArgs;
+
+    let without = LoreGlobalArgs {
+        repository_path: "instance".into(),
+        stats: 1,
+        event_interval_ms: 50,
+        ..Default::default()
+    };
+    let with = LoreGlobalArgs {
+        cancel_token: 0x0001_0002,
+        ..without.clone()
+    };
+    assert_eq!(bitcode::encode(&with), bitcode::encode(&without));
+    let decoded: LoreGlobalArgs =
+        bitcode::decode(&bitcode::encode(&with)).expect("the arguments decode");
+    assert_eq!(decoded, without);
 }

@@ -37,10 +37,10 @@ fn http_settings(extra_keys: &str) -> HttpSettings {
 const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
 
 #[test]
-fn local_store_monitor_checks_every_thirty_seconds_below_ten_gibibytes() {
+fn local_store_monitor_checks_every_ten_seconds_below_ten_gibibytes() {
     let settings = LocalStoreMonitorSettings::default();
 
-    assert_eq!(settings.check_interval_seconds, 30);
+    assert_eq!(settings.check_interval_seconds, 10);
     assert_eq!(settings.low_space_threshold_bytes, TEN_GIB);
 }
 
@@ -51,7 +51,7 @@ fn server_settings_default_the_local_store_monitor_table() {
     let server: ServerSettings =
         toml::from_str("").expect("[server] with no tables should deserialize");
 
-    assert_eq!(server.local_store_monitor.check_interval_seconds, 30);
+    assert_eq!(server.local_store_monitor.check_interval_seconds, 10);
     assert_eq!(
         server.local_store_monitor.low_space_threshold_bytes,
         TEN_GIB
@@ -2863,5 +2863,141 @@ mod branch_push_max_fragment_lookups_in_flight {
                 && error.to_string().contains("must be at most"),
             "the error names the setting and its maximum: {error}"
         );
+    }
+}
+
+mod quic_settings_stream_held_limits {
+    use super::*;
+
+    #[test]
+    fn the_caps_default_to_their_documented_values() {
+        let quic: QuicSettings = toml::from_str("host = \"0.0.0.0\"\nport = 41337")
+            .expect("[server.quic] should deserialize");
+
+        assert_eq!(quic.unauthorized_stream_held_bytes_limit, 10 << 20);
+        assert_eq!(quic.authorized_stream_held_bytes_limit, 50 << 20);
+        assert_eq!(quic.unauthorized_stream_held_chunks_limit, 1024);
+        assert_eq!(quic.authorized_stream_held_chunks_limit, 16384);
+    }
+}
+
+mod load {
+    use super::*;
+
+    /// Several entries in each map of the settings, so that two loads iterating a map in
+    /// different orders would give different hashes.
+    const SETTINGS_WITH_MAPS: &str = r#"
+        [server.uds.forward]
+        lore = "https://lore.example.com"
+        auth = "https://auth.example.com"
+        notify = "https://notify.example.com"
+
+        [telemetry.additional_labels]
+        region = "eu"
+        cluster = "c1"
+        tier = "prod"
+
+        [plugins.aws]
+        region = "us-east-1"
+
+        [plugins.consul]
+        address = "localhost:8500"
+
+        [plugins.nexus]
+        url = "https://example.com"
+
+        [plugins.fixed]
+        peers = []
+
+        [hooks.compliance]
+        enabled = true
+
+        [hooks.change_request_message]
+        enabled = true
+
+        [hooks.audit]
+        enabled = true
+    "#;
+
+    /// Computes the settings hash using the built-in defaults, `local` as `local.toml`, and `vars`
+    /// as the only `LORE__` and `RUST_LOG` variables in the environment. No region file is
+    /// selected.
+    fn settings_hash(local: &str, vars: &[(&str, &str)]) -> String {
+        let config = lore_base::test_util::TempDir::new("lore-server-settings-hash-");
+        fs::write(config.path().join("local.toml"), local).expect("the local config is written");
+        // Reading the environment while holding the same lock other tests use to change it
+        // prevents those tests from changing it during the read.
+        temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
+            let unset = std::env::vars()
+                .map(|(name, _)| name)
+                .filter(|name| name.starts_with("LORE__"))
+                .chain(["RUST_LOG".to_string(), "LORE_PLATFORM_REGION".to_string()])
+                .filter(|name| !vars.iter().any(|(set, _)| set == name))
+                .map(|name| (name, None));
+            let vars: Vec<(String, Option<&str>)> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), Some(*value)))
+                .chain(unset)
+                .collect();
+            temp_env::with_vars(vars, || {
+                Settings::load(config.path().to_str(), None)
+                    .map(|(_, hash)| hash.to_string())
+                    .expect("the settings load")
+            })
+        })
+    }
+
+    #[test]
+    fn the_same_configuration_has_the_same_settings_hash_on_every_load() {
+        let hashes: Vec<_> = (0..16)
+            .map(|_| settings_hash(SETTINGS_WITH_MAPS, &[]))
+            .collect();
+
+        for hash in &hashes {
+            assert_eq!(*hash, hashes[0], "every load hashes alike");
+        }
+    }
+
+    #[test]
+    fn a_plugin_value_counts_toward_the_settings_hash() {
+        let before = settings_hash("[plugins.consul]\naddress = \"localhost:8500\"\n", &[]);
+        let after = settings_hash("[plugins.consul]\naddress = \"localhost:8501\"\n", &[]);
+
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn an_environment_override_counts_toward_the_settings_hash() {
+        let without = settings_hash(SETTINGS_WITH_MAPS, &[]);
+        let with = settings_hash(
+            SETTINGS_WITH_MAPS,
+            &[("LORE__PLUGINS__CONSUL__ADDRESS", "localhost:8501")],
+        );
+
+        assert_ne!(without, with);
+    }
+
+    #[test]
+    fn a_change_of_case_counts_toward_the_settings_hash() {
+        let lower = settings_hash("[plugins.nexus]\nurl = \"https://example.com/repo\"\n", &[]);
+        let upper = settings_hash("[plugins.nexus]\nurl = \"https://example.com/Repo\"\n", &[]);
+
+        assert_ne!(lower, upper);
+    }
+
+    #[test]
+    fn the_log_filter_counts_toward_the_settings_hash() {
+        let info = settings_hash(SETTINGS_WITH_MAPS, &[("RUST_LOG", "info")]);
+        let debug = settings_hash(SETTINGS_WITH_MAPS, &[("RUST_LOG", "debug")]);
+
+        assert_ne!(info, debug);
+    }
+
+    #[test]
+    fn a_key_the_server_does_not_read_counts_toward_the_settings_hash() {
+        let without = settings_hash(SETTINGS_WITH_MAPS, &[]);
+        let with = settings_hash(&format!("{SETTINGS_WITH_MAPS}\n[unread]\nkey = 1\n"), &[]);
+
+        assert_ne!(without, with);
     }
 }

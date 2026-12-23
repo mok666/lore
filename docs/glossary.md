@@ -129,6 +129,10 @@ Also see: branch, revision identifier.
 
 ## C
 
+### Cancel token
+
+A handle a program that calls the Lore library creates to ask one or more calls to stop (`lore_cancel_token_create`, `lore_cancel`). A cancelled call stops where stopping is safe and completes with the cancelled status.
+
 ### Case handling
 
 The policy for staging a path whose name changed only in letter case (`lore stage --case`). It decides whether Lore stops, keeps the repository's case, or takes the file system's.
@@ -166,6 +170,12 @@ To apply one revision's changes on top of the current revision, creating a new r
 Compare to: revert.
 
 Also see: conflict.
+
+### Chunk (stream)
+
+A piece of a QUIC stream's data as the server reads it, about one per STREAM frame received. The server caps the chunks a stream holds that are not yet framed into messages.
+
+Compare to: fragment, chunking.
 
 ### Chunking
 
@@ -612,6 +622,14 @@ A mode in which commands work only with what's on the machine, without contactin
 
 Also see: remote URL.
 
+### Ordinary instance
+
+A repository instance whose working tree is a plain directory on disk, with the Lore directory inside it. It's what `lore clone` makes by default (`--vfs none`).
+
+Compare to: virtual instance.
+
+Also see: repository instance, working tree.
+
 ## P
 
 ### Partition
@@ -896,6 +914,14 @@ A per-instance list of path patterns (`.lore/view`) that decides which of the re
 Compare to: ignore file.
 
 Also see: sparse working tree.
+
+### Virtual instance
+
+A repository instance whose working tree is a mount that a VFS presents, SWFS on Windows or FUSE on Linux, in place of files written to disk (`--vfs`). The service process holds the mount. The instance's Lore directory is in its external directory, outside the working tree. While the instance isn't mounted, its path is empty or missing.
+
+Compare to: ordinary instance.
+
+Also see: VFS, SWFS, service process, repository instance, Lore directory.
 
 ## W
 

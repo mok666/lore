@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 //! Who may write repository metadata, on both repository services: every write takes write
 //! access, and a change of the unmergeable key also takes repository administration, with
-//! authentication on and off. The server's decision against the stored list is in
-//! [`unmergeable`].
+//! authentication on and off, and no write adds, changes or removes a read-only key. The server's
+//! decision against the stored list is in [`unmergeable`], and the read-only key rule on its own
+//! in [`read_only`].
+mod read_only;
 mod unmergeable;
 
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use lore_base::types::Hash;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
+use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::metadata::repository::UNMERGEABLE;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
@@ -22,8 +25,10 @@ use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::VerifiedToken;
 use lore_server::authnz::repository_registry::RepositoryRegistry;
 use lore_server::grpc::handlers::repository_create as legacy_create;
+use lore_server::grpc::handlers::repository_delete as legacy_delete;
 use lore_server::grpc::handlers::repository_metadata_set as legacy;
 use lore_server::grpc::repository::v1::repository_create as v1_create;
+use lore_server::grpc::repository::v1::repository_delete as v1_delete;
 use lore_server::grpc::repository::v1::repository_metadata_set as v1;
 use lore_server::grpc::repository_metadata::changes_unmergeable;
 use lore_server::hooks::HookDispatcher;
@@ -216,6 +221,35 @@ impl Fixture {
         }
     }
 
+    /// Deletes the repository through the delete handler of `surface`, from a request without a
+    /// token.
+    async fn delete(&self, surface: Surface) -> Result<(), Status> {
+        let id = bytes::Bytes::from(self.repository.data().to_vec());
+        let authorizer = allow_all();
+        match surface {
+            Surface::Legacy => legacy_delete::handler(
+                Request::new(lore_proto::RepositoryDeleteRequest { id }),
+                &RepositoryRegistry::Unregistered,
+                &authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .map(drop),
+            Surface::V1 => v1_delete::handler(
+                Request::new(lore_proto::lore::repository::v1::RepositoryDeleteRequest { id }),
+                &RepositoryRegistry::Unregistered,
+                &authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .map(drop),
+        }
+    }
+
     /// Writes `proposed` through `surface`, expecting it refused with `code`, and checks the
     /// stored metadata is unchanged.
     async fn refused(&self, surface: Surface, caller: Caller, proposed: &Metadata, code: Code) {
@@ -234,8 +268,22 @@ impl Fixture {
     }
 }
 
-/// Runs `test` on a fixture whose repository holds `stored`, written without authentication.
+/// Runs `test` on a fixture whose repository holds `stored`, stored without the checks of a
+/// metadata write.
 async fn with_fixture<F, Fut>(stored: Metadata, test: F)
+where
+    F: FnOnce(Fixture) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    with_bare_fixture(async |fixture| {
+        store_repository_metadata(&fixture.context(), &stored).await;
+        test(fixture).await;
+    })
+    .await;
+}
+
+/// Runs `test` on a fixture whose repository holds no metadata.
+async fn with_bare_fixture<F, Fut>(test: F)
 where
     F: FnOnce(Fixture) -> Fut,
     Fut: Future<Output = ()>,
@@ -247,14 +295,7 @@ where
         mutable_store,
         repository: random::<RepositoryId>(),
     };
-    Box::pin(LORE_CONTEXT.scope(execution, async move {
-        fixture
-            .write(Surface::V1, None, &stored)
-            .await
-            .expect("the stored metadata writes");
-        test(fixture).await;
-    }))
-    .await;
+    Box::pin(LORE_CONTEXT.scope(execution, test(fixture))).await;
 }
 
 /// Metadata holding a name and `description`, and `list` under the unmergeable key where given.
@@ -448,31 +489,28 @@ async fn a_stored_value_that_is_no_text_leaves_the_other_keys_writable() {
     }
 }
 
-/// `metadata` with one more entry under the unmergeable key, holding `list`, after its others: a
-/// blob that holds the key twice, which no setter of [`Metadata`] writes.
-fn with_second_list(mut metadata: Metadata, list: &str) -> Metadata {
-    for field in [
-        UNMERGEABLE.len() as u32,
-        list.len() as u32,
-        MetadataType::String as u32,
-    ] {
-        metadata.buffer.extend_from_slice(&field.to_ne_bytes());
-    }
-    metadata.buffer.extend_from_slice(UNMERGEABLE.as_bytes());
-    metadata.buffer.extend_from_slice(list.as_bytes());
+/// `metadata` with a second entry of `key` holding `value` under the type tag `tag` after its
+/// others.
+fn with_second_entry(mut metadata: Metadata, key: &str, value: &str, tag: u32) -> Metadata {
+    metadata.append_raw_entry(key.as_bytes(), value.as_bytes(), tag);
     metadata
 }
 
-/// A second entry of the unmergeable key is a change of the key, whichever entry a read takes, so
-/// a write-only caller is refused writing one beside the stored list.
+/// A write that leaves the unmergeable key held more than once is refused as an invalid argument,
+/// from a caller who may change the key and from a write-only one, and changes nothing.
 #[tokio::test]
-async fn a_second_entry_of_the_list_takes_repository_administration() {
+async fn the_list_held_twice_is_refused() {
     for surface in SURFACES {
-        for writer in WRITERS {
+        for caller in std::iter::once(None).chain(WRITERS.map(Some)) {
             with_fixture(metadata("a", Some("psd")), async |fixture| {
-                let planted = with_second_list(metadata("a", Some("psd")), "");
+                let twice = with_second_entry(
+                    metadata("a", Some("psd")),
+                    UNMERGEABLE,
+                    "fbx",
+                    MetadataType::String as u32,
+                );
                 fixture
-                    .refused(surface, Some(writer), &planted, Code::PermissionDenied)
+                    .refused(surface, caller, &twice, Code::InvalidArgument)
                     .await;
             })
             .await;
@@ -480,38 +518,58 @@ async fn a_second_entry_of_the_list_takes_repository_administration() {
     }
 }
 
-/// A write that leaves the unmergeable key held more than once is refused as an invalid argument,
-/// even from a caller who may change the key, and changes nothing.
+/// A write that holds any key more than once, under a known type tag or one no build knows, is
+/// refused as an invalid argument and changes nothing, whatever the key's entries hold.
 #[tokio::test]
-async fn the_list_held_twice_is_refused() {
+async fn a_key_held_twice_is_refused() {
     for surface in SURFACES {
-        with_fixture(metadata("a", Some("psd")), async |fixture| {
-            let twice = with_second_list(metadata("a", Some("psd")), "fbx");
-            fixture
-                .refused(surface, None, &twice, Code::InvalidArgument)
+        for key in [repository::NAME, repository::DESCRIPTION, "custom"] {
+            for tag in [MetadataType::String as u32, 99] {
+                with_fixture(metadata("a", Some("psd")), async |fixture| {
+                    let mut proposed = metadata("a", Some("psd"));
+                    proposed
+                        .set_string("custom", "a")
+                        .expect("the custom key sets");
+                    let twice = with_second_entry(proposed, key, "a", tag);
+                    fixture
+                        .refused(surface, None, &twice, Code::InvalidArgument)
+                        .await;
+                })
                 .await;
-        })
-        .await;
+            }
+        }
     }
 }
 
-/// A list held twice, stored without the handlers' checks, is carried over by a write of another
-/// key, which a write-only caller makes: only a write that changes the key is refused for holding
-/// it twice.
+/// Stored metadata that holds a key twice, stored without the handlers' checks, takes a write
+/// that holds the key once with the value of its first entry, from a write-only caller as well,
+/// and refuses one that still holds it twice.
 #[tokio::test]
-async fn a_stored_list_held_twice_leaves_the_other_keys_writable() {
+async fn a_stored_key_held_twice_takes_a_write_that_holds_it_once() {
+    let string = MetadataType::String as u32;
     for surface in SURFACES {
-        for writer in WRITERS {
-            with_fixture(metadata("a", None), async |fixture| {
-                let twice =
-                    |description| with_second_list(metadata(description, Some("psd")), "fbx");
-                store_repository_metadata(&fixture.context(), &twice("a")).await;
-                fixture
-                    .write(surface, Some(writer), &twice("b"))
-                    .await
-                    .unwrap_or_else(|err| panic!("{surface:?} {writer:?}: {err}"));
-            })
-            .await;
+        for key in [UNMERGEABLE, repository::NAME, repository::DESCRIPTION] {
+            for caller in std::iter::once(None).chain(WRITERS.map(Some)) {
+                with_fixture(metadata("a", Some("psd")), async |fixture| {
+                    let twice = |description| {
+                        with_second_entry(
+                            metadata(description, Some("psd")),
+                            key,
+                            "planted",
+                            string,
+                        )
+                    };
+                    store_repository_metadata(&fixture.context(), &twice("a")).await;
+                    fixture
+                        .refused(surface, caller, &twice("b"), Code::InvalidArgument)
+                        .await;
+                    fixture
+                        .write(surface, caller, &metadata("a", Some("psd")))
+                        .await
+                        .unwrap_or_else(|err| panic!("{surface:?} {caller:?} `{key}`: {err}"));
+                })
+                .await;
+            }
         }
     }
 }
@@ -590,6 +648,162 @@ async fn a_create_over_metadata_without_a_description_keeps_it() {
     }
 }
 
+/// A write over no stored metadata, on both services, is refused with `invalid_argument` where
+/// it sets a read-only key, and takes the other keys.
+#[tokio::test]
+async fn a_write_over_no_metadata_sets_no_read_only_key() {
+    for surface in SURFACES {
+        for key in READ_ONLY_KEYS {
+            with_bare_fixture(async |fixture| {
+                let mut proposed = Metadata::new();
+                proposed.set_string(key, "value").expect("the key sets");
+                fixture
+                    .refused(surface, None, &proposed, Code::InvalidArgument)
+                    .await;
+            })
+            .await;
+        }
+        with_bare_fixture(async |fixture| {
+            let mut proposed = Metadata::new();
+            proposed
+                .set_string(repository::DESCRIPTION, "a")
+                .expect("the description sets");
+            fixture
+                .write(surface, None, &proposed)
+                .await
+                .unwrap_or_else(|err| panic!("{surface:?}: {err}"));
+        })
+        .await;
+    }
+}
+
+/// A write over the metadata of a deleted repository, which holds none, is refused where it sets
+/// the name, on both services.
+#[tokio::test]
+async fn a_write_over_a_deleted_repository_sets_no_name() {
+    for surface in SURFACES {
+        with_bare_fixture(async |fixture| {
+            fixture
+                .create(surface, "the-repository")
+                .await
+                .expect("the repository creates");
+            fixture
+                .delete(surface)
+                .await
+                .expect("the repository deletes");
+            assert!(fixture.pointer().await.is_zero(), "{surface:?}");
+            let mut proposed = Metadata::new();
+            proposed
+                .set_string(repository::NAME, "another-name")
+                .expect("the name sets");
+            fixture
+                .refused(surface, None, &proposed, Code::InvalidArgument)
+                .await;
+        })
+        .await;
+    }
+}
+
+/// A write over no stored metadata that holds the name under a type tag that is no
+/// [`MetadataType`] is refused, on both services.
+#[tokio::test]
+async fn a_write_over_no_metadata_sets_no_name_under_an_unknown_type_tag() {
+    for surface in SURFACES {
+        with_bare_fixture(async |fixture| {
+            let mut proposed = Metadata::new();
+            proposed
+                .set_string(repository::DESCRIPTION, "a")
+                .expect("the description sets");
+            proposed.append_raw_entry(repository::NAME.as_bytes(), b"a-name", 99);
+            fixture
+                .refused(surface, None, &proposed, Code::InvalidArgument)
+                .await;
+        })
+        .await;
+    }
+}
+
+/// Metadata holding every read-only key, each as text, and `description`.
+fn created_metadata(description: &str) -> Metadata {
+    let mut metadata = Metadata::new();
+    for key in READ_ONLY_KEYS {
+        metadata.set_string(key, "value").expect("the key sets");
+    }
+    metadata
+        .set_string(repository::DESCRIPTION, description)
+        .expect("the description sets");
+    metadata
+}
+
+/// A write over stored metadata that lacks a read-only key is refused with `invalid_argument`
+/// where it adds that key, for each key, on both services.
+#[tokio::test]
+async fn a_write_adds_no_read_only_key_the_stored_metadata_lacks() {
+    for surface in SURFACES {
+        for key in READ_ONLY_KEYS {
+            let mut stored = created_metadata("a");
+            assert!(stored.remove_key(key));
+            let proposed = created_metadata("a");
+            with_fixture(stored, async |fixture| {
+                fixture
+                    .refused(surface, None, &proposed, Code::InvalidArgument)
+                    .await;
+            })
+            .await;
+        }
+    }
+}
+
+/// After a write without read-only keys over no stored metadata, a write that adds the name is
+/// refused, on both services.
+#[tokio::test]
+async fn a_write_after_one_without_read_only_keys_adds_no_name() {
+    for surface in SURFACES {
+        with_bare_fixture(async |fixture| {
+            let mut first = Metadata::new();
+            first
+                .set_string(repository::DESCRIPTION, "a")
+                .expect("the description sets");
+            fixture
+                .write(surface, None, &first)
+                .await
+                .unwrap_or_else(|err| panic!("{surface:?}: {err}"));
+            let mut named = first;
+            named
+                .set_string(repository::NAME, "a-name")
+                .expect("the name sets");
+            fixture
+                .refused(surface, None, &named, Code::InvalidArgument)
+                .await;
+        })
+        .await;
+    }
+}
+
+/// A write that keeps every read-only key and changes another key is taken, on both services.
+#[tokio::test]
+async fn a_write_beside_unchanged_read_only_keys_changes_the_other_keys() {
+    for surface in SURFACES {
+        with_fixture(created_metadata("a"), async |fixture| {
+            let proposed = created_metadata("b");
+            fixture
+                .write(surface, None, &proposed)
+                .await
+                .unwrap_or_else(|err| panic!("{surface:?}: {err}"));
+            assert_eq!(
+                fixture
+                    .stored()
+                    .await
+                    .get_string(repository::DESCRIPTION)
+                    .ok(),
+                Some("b"),
+                "{surface:?}"
+            );
+        })
+        .await;
+    }
+}
+
 /// Fails every check it is asked, rather than denying, as an authorization service that can't be
 /// reached does, but permits `read` and `write` where `write` holds.
 struct FailsBeyond {
@@ -645,11 +859,11 @@ async fn a_check_that_fails_fails_the_write() {
     }
 }
 
-/// A write changes the unmergeable key where an entry of the key differs, compared in stored
-/// order apart from the other keys, so a write that moves other keys around the list, as
-/// `Metadata::set` moves a key whose value changes length to the end, leaves it unchanged.
+/// A write changes the unmergeable key where its entry differs, apart from the other keys, so a
+/// write that moves other keys around the list, as `Metadata::set` moves a key whose value changes
+/// length to the end, leaves it unchanged.
 #[test]
-fn a_write_changes_the_list_where_its_entries_differ() {
+fn a_write_changes_the_list_where_its_entry_differs() {
     let mut binary = metadata("a", None);
     binary
         .set_typed(UNMERGEABLE, b"psd", MetadataType::Binary)
@@ -688,11 +902,6 @@ fn a_write_changes_the_list_where_its_entries_differ() {
         (metadata("a", Some("psd")), metadata("a", Some("fbx")), true),
         (metadata("a", Some("psd")), metadata("a", None), true),
         (metadata("a", Some("psd")), binary, true),
-        (
-            metadata("a", Some("psd")),
-            with_second_list(metadata("a", Some("psd")), ""),
-            true,
-        ),
         (
             metadata("a", Some("psd")),
             metadata("b", Some("psd")),

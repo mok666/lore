@@ -60,6 +60,7 @@ use crate::aws::error::AwsCallError;
 use crate::aws::error::ErrorPayload;
 use crate::aws::error::S3ErrorCode;
 use crate::aws::item::AttributeValue;
+use crate::aws::item::Item;
 use crate::aws::item::from_item;
 use crate::aws::item::to_item;
 use crate::aws::s3::HeadObjectOutput;
@@ -69,8 +70,10 @@ use crate::dynamodb::ConditionParts;
 use crate::dynamodb::DynamoDb;
 use crate::dynamodb::DynamoDbCondition;
 use crate::dynamodb::DynamoDbQuery;
+use crate::dynamodb::DynamoError;
 use crate::dynamodb::ExprNames;
 use crate::dynamodb::ExprValues;
+use crate::dynamodb::ItemAttributes;
 use crate::s3::S3;
 use crate::s3::S3Error;
 use crate::store::object_metadata::ObjectMetadataError;
@@ -269,6 +272,14 @@ pub struct DynamoDbImmutableStoreSettings {
     pub slow_operation_threshold_millis: u64,
     #[serde(default = "default_aws_timeout_millis")]
     pub timeout_millis: u64,
+    /// How many times an association write throttled by a partition's limit is retried before the
+    /// store reports `SlowDown`. Each retry waits about a second. `0` reports the first throttle.
+    #[serde(default = "default_association_throttle_retries")]
+    pub association_throttle_retries: usize,
+}
+
+fn default_association_throttle_retries() -> usize {
+    DEFAULT_ASSOCIATION_THROTTLE_RETRIES
 }
 
 impl DynamoDbImmutableStoreSettings {
@@ -281,6 +292,7 @@ impl DynamoDbImmutableStoreSettings {
             region: None,
             slow_operation_threshold_millis: u64::MAX,
             timeout_millis: default_aws_timeout_millis(),
+            association_throttle_retries: DEFAULT_ASSOCIATION_THROTTLE_RETRIES,
         }
     }
 
@@ -473,6 +485,22 @@ const METRICS_ASSOCIATION_WITHOUT_STATE_METRIC_NAME: &str = "association_without
 /// Bare, for the reason on [`METRICS_MISSING_PAYLOAD_METRIC_NAME`].
 const METRICS_SHARED_READS_METRIC_NAME: &str = "shared_reads";
 
+/// Counts association writes retried because a partition limit throttled their first attempt. Each
+/// write counts once, when its first retry is sent, regardless of the number of retries or their
+/// outcome. `context` names the operation that made the write.
+///
+/// Bare, for the reason on [`METRICS_MISSING_PAYLOAD_METRIC_NAME`].
+const METRICS_RETRIED_ASSOCIATION_WRITES_METRIC_NAME: &str = "retried_association_writes";
+
+/// Counts shared writes by `role`, with `context` naming the operation that requested them. A
+/// `leader` performs the write, whether or not another caller joins it; a `follower` uses the
+/// result of a write already in progress for the same key. A put's shared write is the upload of
+/// new content with the publish of its state: tombstone revives and forced writes upload on their
+/// own and are not counted.
+///
+/// Bare, for the reason on [`METRICS_MISSING_PAYLOAD_METRIC_NAME`].
+const METRICS_SHARED_WRITES_METRIC_NAME: &str = "shared_writes";
+
 /// Lower bound on the obliteration drain, regardless of how the `DynamoDB` timeout is configured.
 const MIN_OBLITERATION_DRAIN_MILLIS: u64 = 100;
 
@@ -506,6 +534,47 @@ fn oversized_object(hash: Hash, size: usize, max: usize) -> StoreError {
 /// Whether S3 answered that the requested object does not exist, with a code `absent` accepts.
 fn names_no_object(error: &S3Error, absent: fn(&S3ErrorCode) -> bool) -> bool {
     matches!(error, AwsError::Aws(AwsCallError::Service(service)) if absent(&service.code))
+}
+
+/// What a failed association write is reported under.
+const ASSOCIATION_WRITE_FAILED: &str = "DynamoDB fragment association write failed";
+
+/// The wait in milliseconds before retrying an association write throttled by a partition's limit.
+/// `DynamoDB` applies that limit per second.
+const ASSOCIATION_THROTTLE_WAIT_MILLIS: u64 = 1_000;
+
+/// The number of retries for an association write throttled by a partition's limit, unless the
+/// settings give another. After the last retry fails, the store reports `SlowDown`, and the client's
+/// own back-off takes over.
+pub const DEFAULT_ASSOCIATION_THROTTLE_RETRIES: usize = 3;
+
+/// The `retries` waits between retries of an association write. Each wait is
+/// [`ASSOCIATION_THROTTLE_WAIT_MILLIS`], adjusted up or down by up to half that value.
+fn association_throttle_retry(retries: usize) -> lore_base::retry::Retry {
+    lore_base::retry::retry_with_jitter(
+        ASSOCIATION_THROTTLE_WAIT_MILLIS,
+        ASSOCIATION_THROTTLE_WAIT_MILLIS,
+        retries,
+        lore_base::retry::DEFAULT_JITTER,
+    )
+    .with_jitter_clamp(ASSOCIATION_THROTTLE_WAIT_MILLIS)
+}
+
+/// Whether `error` is `DynamoDB` refusing a request at the limit of one partition.
+fn is_key_range_throttle(error: &DynamoError) -> bool {
+    matches!(error, AwsError::Aws(AwsCallError::Service(service)) if service.is_key_range_throttle())
+}
+
+/// The fragments table row recording that `partition` holds `address`.
+fn association_item(partition: Partition, address: Address) -> Result<Item, StoreError> {
+    let entry = FragmentsEntry::new(partition, address);
+    to_item(&entry).map_err(|e| {
+        warn!("Failed to convert fragment entry: {entry:?} to dynamo attribute value map: {e}");
+        StoreError::internal_with_context(
+            e,
+            "Failed to serialize fragment association for DynamoDB",
+        )
+    })
 }
 
 static STORE_ATTRIBUTES: LazyLock<[KeyValue; 1]> =
@@ -554,7 +623,7 @@ impl SharedReads {
     }
 }
 
-/// Reads by the [`Role`] their caller played.
+/// Requests by the [`Role`] their caller played.
 struct RoleCounts {
     leader: AtomicU64,
     follower: AtomicU64,
@@ -584,6 +653,50 @@ impl RoleCounts {
 /// observation replaces a series' value rather than adding to it.
 static SHARED_READS: [SharedReads; 4] = [const { SharedReads::new() }; 4];
 
+/// Every store's shared put writes, process-wide for the reason given on [`SHARED_READS`].
+static SHARED_PUT_WRITES: RoleCounts = RoleCounts::new();
+
+/// Registers an observable counter named `name` that reports each count in `series` under its
+/// labels, leaving out a series whose count is still zero.
+fn report_counts(
+    provider: &AwsImmutableStoreInstrumentProvider,
+    name: &'static str,
+    series: Vec<(&'static AtomicU64, LabelArray)>,
+) {
+    provider
+        .meter()
+        .u64_observable_counter(provider.scope_name(name))
+        .with_callback(move |observer| {
+            for (count, labels) in &series {
+                let count = count.load(Ordering::Relaxed);
+                if count > 0 {
+                    observer.observe(count, labels);
+                }
+            }
+        })
+        .build();
+}
+
+/// Registers the `shared_writes` counter to report [`SHARED_PUT_WRITES`], once per process. A series
+/// is reported from its first write on.
+fn report_shared_writes(provider: &AwsImmutableStoreInstrumentProvider) {
+    static REPORTED: Once = Once::new();
+    REPORTED.call_once(|| {
+        let series: Vec<(&'static AtomicU64, LabelArray)> = [
+            ("leader", &SHARED_PUT_WRITES.leader),
+            ("follower", &SHARED_PUT_WRITES.follower),
+        ]
+        .into_iter()
+        .map(|(role, count)| {
+            let mut labels = provider.get_labels_for_operation_context("put");
+            labels.push(KeyValue::new("role", role));
+            (count, labels)
+        })
+        .collect();
+        report_counts(provider, METRICS_SHARED_WRITES_METRIC_NAME, series);
+    });
+}
+
 /// Registers the `shared_reads` counter to report [`SHARED_READS`], once per process. A series is
 /// reported from its first read on, as a counter instrument's is.
 fn report_shared_reads(provider: &AwsImmutableStoreInstrumentProvider) {
@@ -601,18 +714,7 @@ fn report_shared_reads(provider: &AwsImmutableStoreInstrumentProvider) {
                 }
             }
         }
-        provider
-            .meter()
-            .u64_observable_counter(provider.scope_name(METRICS_SHARED_READS_METRIC_NAME))
-            .with_callback(move |observer| {
-                for (count, labels) in &series {
-                    let count = count.load(Ordering::Relaxed);
-                    if count > 0 {
-                        observer.observe(count, labels);
-                    }
-                }
-            })
-            .build();
+        report_counts(provider, METRICS_SHARED_READS_METRIC_NAME, series);
     });
 }
 
@@ -638,6 +740,7 @@ pub struct AwsImmutableStore {
     /// How long to wait between removing an association and counting what remains, so a put that
     /// had already passed its state probe has time to land its own association and be counted.
     obliteration_drain: Duration,
+    association_throttle_retries: usize,
     latency_histogram: Histogram<f64>,
     labels_get: LabelArray,
     labels_put: LabelArray,
@@ -650,8 +753,14 @@ pub struct AwsImmutableStore {
     /// already says which condition it is, and either can be observed from more than one operation.
     missing_payload_counter: Counter<u64>,
     association_without_state_counter: Counter<u64>,
+    retried_association_writes_counter: Counter<u64>,
     association_reads: SingleFlight<(Partition, Address), Result<bool, StoreError>>,
     state_reads: SingleFlight<Hash, Result<Option<FragmentState>, StoreError>>,
+    /// Uploads of a payload with the publish of its state, shared by puts of the same hash whose
+    /// probe found no state row and that arrive while one is in flight. Every put of a hash carries the same
+    /// content, in one of its valid representations, so one upload serves them all: each takes its
+    /// result, a failure included, and still writes its own association.
+    uploads: SingleFlight<Hash, Result<(), StoreError>>,
 }
 
 impl AwsImmutableStore {
@@ -669,7 +778,10 @@ impl AwsImmutableStore {
         let missing_payload_counter = provider.counter(METRICS_MISSING_PAYLOAD_METRIC_NAME);
         let association_without_state_counter =
             provider.counter(METRICS_ASSOCIATION_WITHOUT_STATE_METRIC_NAME);
+        let retried_association_writes_counter =
+            provider.counter(METRICS_RETRIED_ASSOCIATION_WRITES_METRIC_NAME);
         report_shared_reads(&provider);
+        report_shared_writes(&provider);
         Self {
             s3,
             dynamodb,
@@ -690,6 +802,7 @@ impl AwsImmutableStore {
                     .timeout_millis
                     .max(MIN_OBLITERATION_DRAIN_MILLIS),
             ),
+            association_throttle_retries: settings.dynamodb.association_throttle_retries,
             latency_histogram,
             labels_get,
             labels_put,
@@ -699,8 +812,10 @@ impl AwsImmutableStore {
             labels_query,
             missing_payload_counter,
             association_without_state_counter,
+            retried_association_writes_counter,
             association_reads: SingleFlight::default(),
             state_reads: SingleFlight::default(),
+            uploads: SingleFlight::default(),
         }
     }
 
@@ -748,16 +863,7 @@ impl AwsImmutableStore {
         partition: Partition,
         address: Address,
     ) -> Result<bool, StoreError> {
-        let entry = FragmentsEntry::new(partition, address);
-        let item = to_item(&entry).map_err(|e| {
-            warn!(
-                "Failed to convert fragment entry: {entry:?} to dynamo attribute value map: {e:?}",
-            );
-            StoreError::internal_with_context(
-                e,
-                "Failed to serialize fragment entry for DynamoDB lookup",
-            )
-        })?;
+        let item = association_item(partition, address)?;
 
         self.dynamodb
             .item_exists(
@@ -786,16 +892,12 @@ impl AwsImmutableStore {
 
         let mut items = Vec::with_capacity(distinct.len());
         for address in &distinct {
-            let entry = FragmentsEntry::new(partition, *address);
-            items.push(to_item(&entry).map_err(|e| {
-                warn!("Failed to serialize fragment entry {entry:?} for resolve: {e:?}");
-                StoreError::internal_with_context(e, "Failed to serialize fragment entry")
-            })?);
+            items.push(association_item(partition, *address)?);
         }
 
         let output = self
             .dynamodb
-            .batch_get_item(&self.fragments_table_name, items, true)
+            .batch_get_item(&self.fragments_table_name, items, true, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB fragment association batch read failed"))?;
 
@@ -989,7 +1091,12 @@ impl AwsImmutableStore {
                     return Ok(FragmentState::Stored);
                 };
 
-                Ok(from_item::<FragmentStateEntry>(*item)
+                Ok(item
+                    .decode(ItemAttributes::All)
+                    .map_err(|e| e.to_string())
+                    .and_then(|item| {
+                        from_item::<FragmentStateEntry>(item).map_err(|e| e.to_string())
+                    })
                     .inspect_err(|e| {
                         warn!(%hash, "Failed to parse the fragment state a create lost against: {e}");
                     })
@@ -1201,29 +1308,110 @@ impl AwsImmutableStore {
         }
     }
 
-    async fn associate_fragment(
+    /// Records that `partition` holds `address`, retrying writes rejected by a partition's limit.
+    ///
+    /// The fragments table is keyed by hash, so puts and copies of one hash into many partitions
+    /// all write under one partition key. `DynamoDB` limits writes to each partition regardless of
+    /// the table's capacity. A write throttled by that limit is retried up to the configured
+    /// number of times, about a second apart, while the content is still stored.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn associate_fragment(
         &self,
         partition: Partition,
         address: Address,
+        context: SharedReadContext,
+    ) -> impl Future<Output = Result<(), StoreError>> + '_ {
+        async move {
+            let item = association_item(partition, address)?;
+
+            let written = self
+                .association_reads
+                .write((partition, address), || {
+                    self.dynamodb.put_item(&self.fragments_table_name, item)
+                })
+                .await;
+            // Decided before awaiting the retry, so the first attempt's outcome is not held while
+            // it runs.
+            let retry = match written {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if self.association_throttle_retries > 0 && is_key_range_throttle(&error) =>
+                {
+                    Box::pin(self.retry_association(partition, address, context, error))
+                }
+                Err(error) => return Err(store_failure(error, ASSOCIATION_WRITE_FAILED)),
+            };
+            retry.await
+        }
+    }
+
+    /// Retries an association write throttled by a partition's limit up to the configured number
+    /// of times before reporting `throttled` as `SlowDown`. Each
+    /// retry waits about a second, with jitter to spread out retries of writes throttled together.
+    ///
+    /// Before each retry, a shared read counted under `context` checks the hash's state. The write
+    /// stops unless the content is still stored. An obliteration waits only one `DynamoDB` timeout
+    /// for association writes in flight, so a retry after that timeout must first check whether an
+    /// obliteration has begun.
+    ///
+    /// A cold path, boxed by its caller, so a write that succeeds at once does not hold the retry's
+    /// state.
+    async fn retry_association(
+        &self,
+        partition: Partition,
+        address: Address,
+        context: SharedReadContext,
+        mut throttled: DynamoError,
     ) -> Result<(), StoreError> {
-        let entry = FragmentsEntry::new(partition, address);
+        let mut retry = association_throttle_retry(self.association_throttle_retries);
+        let mut counted = false;
+        loop {
+            if !retry.wait().await || !self.still_stored(address.hash, context).await? {
+                return Err(store_failure(throttled, ASSOCIATION_WRITE_FAILED));
+            }
+            if !counted {
+                self.retried_association_writes_counter
+                    .add(1, self.operation_labels(context));
+                counted = true;
+            }
+            let item = association_item(partition, address)?;
+            match self
+                .association_reads
+                .write((partition, address), || {
+                    self.dynamodb.put_item(&self.fragments_table_name, item)
+                })
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) if is_key_range_throttle(&error) => throttled = error,
+                Err(error) => return Err(store_failure(error, ASSOCIATION_WRITE_FAILED)),
+            }
+        }
+    }
 
-        let item = to_item(&entry).map_err(|e| {
-            warn!("Failed to convert fragment entry: {entry:?} to dynamo attribute value map: {e}");
-            StoreError::internal_with_context(
-                e,
-                "Failed to serialize fragment association for DynamoDB",
-            )
-        })?;
+    /// The labels of the operation named by `context`.
+    fn operation_labels(&self, context: SharedReadContext) -> &[KeyValue] {
+        match context {
+            SharedReadContext::Get => &self.labels_get,
+            SharedReadContext::Put => &self.labels_put,
+            SharedReadContext::Copy => &self.labels_copy,
+            SharedReadContext::GetMetadata => &self.labels_get_metadata,
+        }
+    }
 
-        self.association_reads
-            .write((partition, address), || {
-                self.dynamodb.put_item(&self.fragments_table_name, item)
-            })
-            .await
-            .map_err(|e| store_failure(e, "DynamoDB fragment association write failed"))?;
-
-        Ok(())
+    /// Whether `hash` may still gain an association. Its content must be stored or have no state
+    /// row. Content written before the state table existed has no state row.
+    async fn still_stored(
+        &self,
+        hash: Hash,
+        context: SharedReadContext,
+    ) -> Result<bool, StoreError> {
+        Ok(matches!(
+            self.load_state_shared(hash, context).await?,
+            None | Some(FragmentState::Stored)
+        ))
     }
 
     /// The lifecycle state of each distinct hash among `addresses`, where a row exists.
@@ -1249,7 +1437,7 @@ impl AwsImmutableStore {
 
         let output = self
             .dynamodb
-            .batch_get_item(&self.fragment_state_table_name, items, true)
+            .batch_get_item(&self.fragment_state_table_name, items, true, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB fragment state batch read failed"))?;
 
@@ -1301,7 +1489,7 @@ impl AwsImmutableStore {
 
         let output = self
             .dynamodb
-            .batch_get_item(table_name, items, true /* consistent read */)
+            .batch_get_item(table_name, items, true /* consistent read */, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB legacy fragment metadata batch read failed"))?;
 
@@ -1350,15 +1538,7 @@ impl AwsImmutableStore {
         partition: Partition,
         address: Address,
     ) -> Result<(), StoreError> {
-        let entry = FragmentsEntry::new(partition, address);
-
-        let item = to_item(&entry).map_err(|e| {
-            warn!("Failed to convert fragment entry: {entry:?} to dynamo attribute value map: {e}");
-            StoreError::internal_with_context(
-                e,
-                "Failed to serialize fragment association for DynamoDB delete",
-            )
-        })?;
+        let item = association_item(partition, address)?;
 
         self.association_reads
             .write((partition, address), || {
@@ -2080,18 +2260,30 @@ impl ImmutableStoreTrait for AwsImmutableStore {
                 (Some(FragmentState::Stored), true) => Ok(()),
 
                 (Some(FragmentState::Stored), false) if payload.is_some() => {
-                    self.associate_fragment(partition, address).await
+                    self.associate_fragment(partition, address, SharedReadContext::Put)
+                        .await
                 }
 
                 (Some(FragmentState::Stored), false) => {
                     Err(StoreError::internal("Payload buffer required"))
                 }
 
-                _ => match payload {
+                (state, _) => match payload {
                     Some(payload) => {
-                        self.write_payload_and_state(address.hash, fragment, payload)
+                        let upload =
+                            || self.write_payload_and_state(address.hash, fragment, payload);
+                        // A tombstone revive uploads on its own: an upload in flight for the hash
+                        // may have begun before the obliteration deleted its object. A forced write
+                        // never read the state, so it cannot tell a tombstone from new content.
+                        if state.is_none() && !self.force_write {
+                            let (uploaded, role) = self.uploads.run(address.hash, upload).await;
+                            SHARED_PUT_WRITES.add(role);
+                            uploaded?;
+                        } else {
+                            upload().await?;
+                        }
+                        self.associate_fragment(partition, address, SharedReadContext::Put)
                             .await?;
-                        self.associate_fragment(partition, address).await?;
                         Ok(())
                     }
                     None => Err(StoreError::internal("Payload buffer required")),
@@ -2229,8 +2421,12 @@ impl ImmutableStoreTrait for AwsImmutableStore {
                 return Err(StoreError::from(AddressNotFound::from(source_address)));
             }
 
-            self.associate_fragment(destination_partition, destination_address)
-                .await
+            self.associate_fragment(
+                destination_partition,
+                destination_address,
+                SharedReadContext::Copy,
+            )
+            .await
         })
         .into()
     }
@@ -2298,6 +2494,10 @@ pub mod test_util {
             &self,
         ) -> &SingleFlight<Hash, Result<Option<FragmentState>, StoreError>> {
             &self.state_reads
+        }
+
+        pub fn uploads(&self) -> &SingleFlight<Hash, Result<(), StoreError>> {
+            &self.uploads
         }
     }
 }

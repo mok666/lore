@@ -869,6 +869,51 @@ async fn dirtying_a_directory_of_new_directories_steps_through_each_a_few_times_
     .await;
 }
 
+/// Marking dirty the removal of many subdirectories marked dirty as added in a wide directory
+/// keeps the directory's chain mark valid across each exclusive directory discard, so the
+/// removals step through the directory a few times per child rather than re-listing each time.
+#[tokio::test]
+async fn reverting_added_subdirectories_in_a_wide_directory_steps_a_few_times_each() {
+    with_instance(|instance| async move {
+        const N: usize = 128;
+        committed(&instance, &["wide/seed", "other.txt"]).await;
+        let mut dirs = Vec::with_capacity(N);
+        for index in 0..N {
+            let dir = format!("wide/sub{index:03}");
+            made_directory(&instance, &dir);
+            written(&instance, &[&format!("{dir}/f.txt")]);
+            dirs.push(dir);
+        }
+        dirtied(&instance, "wide").await;
+        for dir in &dirs {
+            std::fs::remove_dir_all(instance.path.join(dir)).expect("the removal on disk");
+        }
+        step_counting::set_chain_step_counting(true);
+        let before = step_counting::thread_walk_steps();
+        let signature = dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(
+                dirs.iter()
+                    .map(|path| LoreString::from(&instance.path.join(path)))
+                    .collect(),
+            ),
+        )
+        .await
+        .expect("the dirty marks");
+        let steps = step_counting::thread_walk_steps() - before;
+        assert!(
+            steps < 8 * N as u64,
+            "the subdirectory removals took {steps} steps through children"
+        );
+        let adds = children_marked(&instance, signature, "wide", |node| {
+            node.is_directory() && node.is_dirty_add()
+        })
+        .await;
+        assert_eq!(adds, 0, "the removed subdirectories leave the staged tree");
+    })
+    .await;
+}
+
 /// Two new names in one directory differing only in case, as a case-sensitive file system holds
 /// them side by side, take one node: the second finds the node added for the first, which the
 /// directory's listing, taken before that add, lacks. A case-insensitive file system holds one of
@@ -1293,13 +1338,15 @@ async fn a_walk_marks_nothing_for_an_excluded_directory_holding_nothing_kept() {
     );
 }
 
-/// A walk marks deleted a directory the working tree lacks that the view keeps, whatever it holds,
-/// and one the view excludes holding a kept file, with each directory below them: one a line
-/// keeps, below a parent the walk removes too or one that stands, nested directories holding only
-/// files extension rules exclude, `a` under `/a/**`, and `foo/bar/something` under `/foo/`,
-/// `!/foo/bar/`, `/foo/bar/something/specific/`, which holds only the excluded `specific`.
+/// A walk marks deleted a directory the working tree lacks that the view names, whatever it holds,
+/// or that holds a kept file, with each directory above it, and nothing for a directory the view
+/// keeps without naming it that holds nothing kept, as no operation created it: `a/b`, which a
+/// line names, below a parent the walk removes too or one that stands, and not nested directories
+/// holding only files extension rules exclude, `a` under `/a/**`, or `foo/bar/something` under
+/// `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/`, which holds only the excluded
+/// `specific`.
 #[tokio::test]
-async fn a_walk_marks_deleted_a_kept_directory_and_one_holding_a_kept_file() {
+async fn a_walk_marks_deleted_a_named_directory_and_those_above_a_kept_file() {
     type Case = (
         &'static [&'static str],
         &'static [&'static str],
@@ -1329,14 +1376,14 @@ async fn a_walk_marks_deleted_a_kept_directory_and_one_holding_a_kept_file() {
             &["*.bat"],
             &["a/b/c/x.bat", "a/b/y.bat", "a/kept.txt"],
             &["a/b"],
-            &["a/b", "a/b/c"],
+            &[],
         ),
-        (&["/a/**"], &["a/x.txt", "c.txt"], &["a"], &["a"]),
+        (&["/a/**"], &["a/x.txt", "c.txt"], &["a"], &[]),
         (
             &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
             &["foo/bar/b.txt", "foo/bar/something/specific/s.txt"],
             &["foo/bar/something"],
-            &["foo/bar/something"],
+            &[],
         ),
     ];
     for (view, files, removed, deleted) in cases {
@@ -2062,6 +2109,7 @@ async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_
                 lore_revision::lore::BranchId::default(),
                 merging,
                 |_| true,
+                None,
             )
             .await
             .expect("the link pinned to the merge");

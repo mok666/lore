@@ -31,6 +31,7 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
+use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
@@ -38,6 +39,8 @@ use lore_revision::repository::clone::*;
 use lore_revision::repository::prefetch::StopWhen;
 use lore_revision::stage::stage_single_node;
 use lore_revision::state::State;
+use lore_revision::test_util::DiscoveryStep;
+use lore_revision::test_util::step_discovery;
 use lore_revision::util::path::RelativePath;
 use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
@@ -405,9 +408,9 @@ fn empty_directory_node() -> Node {
 }
 
 /// A state holding at its root `count` empty directories and as many files whose content no store
-/// holds, named so that directories and files alternate in any order of names. Discovery creates
-/// each empty directory as it reaches it, which keeps it walking the tree while writing the files
-/// fails.
+/// holds, named so that directories and files alternate in any order of names. The walk hands out
+/// each empty directory to create among the files, so it goes on walking and writing while
+/// writing the files fails.
 async fn state_of_unwritable_files(
     repository: &Arc<RepositoryContext>,
     count: usize,
@@ -438,8 +441,8 @@ async fn state_of_unwritable_files(
     state
 }
 
-/// A clone with unavailable content reports the missing address even when discovery spans
-/// many blocks and more files than the work channel can hold.
+/// Cloning with unavailable content reports the missing address even when the walk spans many
+/// blocks and more files than a walker posts at once.
 #[tokio::test]
 async fn a_clone_reports_missing_content_across_many_blocks() {
     LORE_CONTEXT
@@ -472,13 +475,15 @@ async fn a_clone_reports_missing_content_across_many_blocks() {
         .await;
 }
 
-/// A clone whose root file the revision does not hold reports the file as not found.
+/// Cloning with a root file the revision does not hold reports the file as not found, and marks
+/// discovery complete.
 #[tokio::test]
 async fn a_clone_reports_a_missing_root_file_as_not_found() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let temp = TempDir::new("lore-clone-missing-root-file-");
             let repository = working_tree_repository(temp.path()).await;
+            let stats = Arc::<CloneStats>::default();
             let ctx = CloneContext {
                 operation: repository
                     .file_system()
@@ -491,7 +496,7 @@ async fn a_clone_reports_a_missing_root_file_as_not_found() {
                     root_files: vec!["missing.txt".to_string()],
                     ..Default::default()
                 }),
-                stats: Arc::default(),
+                stats: stats.clone(),
                 modified_times: Arc::default(),
             };
 
@@ -500,6 +505,81 @@ async fn a_clone_reports_a_missing_root_file_as_not_found() {
                 .expect_err("the root file is missing");
 
             assert!(error.is_file_not_found(), "{error:?}");
+            assert!(stats.discovery.complete.load(Ordering::Relaxed));
+        })
+        .await;
+}
+
+/// The work channel of cloning with root files stays open until discovery is marked complete:
+/// parked after its walk and before it marks itself complete, discovery still holds the
+/// channel's sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_file_discovery_is_complete_before_its_work_channel_closes() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let temp = TempDir::new("lore-clone-root-files-complete-");
+            let repository = working_tree_repository(temp.path()).await;
+            let state = State::new();
+            stage_single_node(
+                repository.clone(),
+                state.clone(),
+                relative_path("root.txt"),
+                file_node(b"root"),
+                Arc::default(),
+                None,
+                FilterMode::Full,
+            )
+            .await
+            .expect("stage the root file");
+            let ctx = CloneContext {
+                operation: repository
+                    .file_system()
+                    .begin_operation()
+                    .await
+                    .expect("Starting test operation"),
+                repository,
+                state,
+                options: Arc::new(CloneOptions {
+                    root_files: vec!["root.txt".to_string()],
+                    ..Default::default()
+                }),
+                stats: Arc::default(),
+                modified_times: Arc::default(),
+            };
+            let stats = ctx.stats.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<CloneWorkItem>(4);
+            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let discovery =
+                step_discovery(reached_tx, resume.clone(), discover_dependencies(ctx, tx));
+            let check = async {
+                let step = reached.recv().await;
+                let open_while_parked = !rx.is_closed();
+                let complete_while_parked = stats.discovery.complete.load(Ordering::Relaxed);
+                resume.notify_one();
+                let mut received = 0;
+                while rx.recv().await.is_some() {
+                    received += 1;
+                }
+                (step, open_while_parked, complete_while_parked, received)
+            };
+
+            let (walked, (step, open_while_parked, complete_while_parked, received)) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::join!(discovery, check)
+                })
+                .await
+                .expect("discovery finishes");
+
+            walked.expect("discovery succeeds");
+            assert_eq!(step, Some(DiscoveryStep::Walked));
+            assert!(!complete_while_parked);
+            assert!(
+                open_while_parked,
+                "the channel closed before discovery was complete"
+            );
+            assert_eq!(received, 1);
+            assert!(stats.discovery.complete.load(Ordering::Relaxed));
         })
         .await;
 }
@@ -725,50 +805,35 @@ fn tree_on_disk(root: &std::path::Path) -> Vec<String> {
 /// Clones a revision holding `entries` under the view `rules`, answering what the clone holds as
 /// [`tree_on_disk`] lists it. An entry ending in `/` is a directory and any other an empty file,
 /// and every ancestor of an entry is a directory.
-async fn cloned_tree(rules: &[&str], entries: &[&str]) -> Vec<String> {
+pub(crate) async fn cloned_tree(rules: &[&str], entries: &[&str]) -> Vec<String> {
     cloned_tree_and_stats(rules, entries).await.0
 }
 
 /// [`cloned_tree`], with the statistics of the clone.
 async fn cloned_tree_and_stats(rules: &[&str], entries: &[&str]) -> (Vec<String>, Arc<CloneStats>) {
+    clone_of(rules, (entries, &[])).await
+}
+
+/// [`cloned_tree`] of a revision also holding a link node, linking no repository, at each of
+/// `links`.
+pub(crate) async fn cloned_tree_with_links(
+    rules: &[&str],
+    entries: &[&str],
+    links: &[&str],
+) -> Vec<String> {
+    clone_of(rules, (entries, links)).await.0
+}
+
+/// [`cloned_tree_and_stats`] of a revision holding `entries` and the link nodes `links`.
+async fn clone_of(
+    rules: &[&str],
+    (entries, links): (&[&str], &[&str]),
+) -> (Vec<String>, Arc<CloneStats>) {
     let temp = TempDir::new("lore-clone-view-directories-");
     let repository =
         working_tree_repository_filtered(temp.path(), crate::helper::test_filter(&[], rules)).await;
     let stats = Arc::new(CloneStats::default());
-    let state = State::new();
-    let mut staged = Vec::<String>::new();
-    for entry in entries {
-        let mut prefix = String::new();
-        for component in entry.trim_end_matches('/').split('/') {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            if staged.contains(&prefix) {
-                continue;
-            }
-            let node = if prefix.len() < entry.len() {
-                empty_directory_node()
-            } else {
-                Node {
-                    address: Default::default(),
-                    ..file_node(b"")
-                }
-            };
-            stage_single_node(
-                repository.clone(),
-                state.clone(),
-                relative_path(&prefix),
-                node,
-                Arc::default(),
-                None,
-                FilterMode::empty(),
-            )
-            .await
-            .expect("stage the node");
-            staged.push(prefix.clone());
-        }
-    }
+    let state = staged_tree(&repository, entries, links).await;
     let ctx = CloneContext {
         operation: repository
             .file_system()
@@ -789,6 +854,80 @@ async fn cloned_tree_and_stats(rules: &[&str], entries: &[&str]) -> (Vec<String>
     (tree, stats)
 }
 
+/// A State over `repository` holding `entries`, an entry ending in `/` a directory and any other
+/// an empty file, and a link node, linking no repository, at each of `links`. Every ancestor of
+/// one is a directory.
+pub(crate) async fn staged_tree(
+    repository: &Arc<RepositoryContext>,
+    entries: &[&str],
+    links: &[&str],
+) -> Arc<State> {
+    let state = State::new();
+    let mut staged = Vec::<String>::new();
+    let staging = entries.iter().map(|entry| (entry, false));
+    for (entry, link) in staging.chain(links.iter().map(|link| (link, true))) {
+        let mut prefix = String::new();
+        for component in entry.trim_end_matches('/').split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if staged.contains(&prefix) {
+                continue;
+            }
+            let node = if prefix.len() < entry.len() {
+                empty_directory_node()
+            } else if link {
+                Node {
+                    flags: NodeFlags::Link.bits(),
+                    ..empty_directory_node()
+                }
+            } else {
+                Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                }
+            };
+            stage_single_node(
+                repository.clone(),
+                state.clone(),
+                relative_path(&prefix),
+                node,
+                Arc::default(),
+                None,
+                FilterMode::empty(),
+            )
+            .await
+            .expect("stage the node");
+            staged.push(prefix.clone());
+        }
+    }
+    state
+}
+
+/// A view's rules, the entries of a revision, and what an instance cloned at that revision under
+/// that view holds.
+pub(crate) type ClonedCase = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// Every table of cases the tests of [`assert_cloned_trees`] check, but for
+/// [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]'s, whose
+/// entries are built ([`spanning_entries`]).
+pub(crate) const CLONED_TREE_CASES: &[&[ClonedCase]] = &[
+    EXAMPLE_VIEW_CASES,
+    KEPT_DIRECTORY_CASES,
+    NAMED_DIRECTORY_CASES,
+    BELOW_EXCLUDED_SUBTREE_CASES,
+    DIRECTORY_OR_CONTENT_CASES,
+    EXCLUDED_DIRECTORY_CASES,
+    UNNAMED_KEPT_DIRECTORY_CASES,
+    HOLDING_CASES,
+    NO_VIEW_CASES,
+];
+
 /// Asserts that a clone of `entries` under each view in `cases` holds exactly what the case lists.
 async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
     for (rules, entries, expected) in cases {
@@ -800,6 +939,30 @@ async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
     }
 }
 
+/// The cases of [`a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d`].
+pub(crate) const EXAMPLE_VIEW_CASES: &[ClonedCase] = &[(
+    &["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"],
+    &[
+        "a/b/x.txt",
+        "a/c/file.txt",
+        "a/c/other.txt",
+        "a/d/some.thing",
+        "a/e/run.bat",
+        "a/e/f/deep.bat",
+    ],
+    &[
+        "a/",
+        "a/b/",
+        "a/b/x.txt",
+        "a/c/",
+        "a/c/file.txt",
+        "a/e/",
+        "a/e/f/",
+        "a/e/f/deep.bat",
+        "a/e/run.bat",
+    ],
+)];
+
 /// The view `**`, `!/a/**/*.bat`, `!/a/b/`, `!/a/c/file.txt`: `/a/b`, which the view keeps, and
 /// `/a/c` and `/a/e/f`, which hold a file the view keeps, are created with `/a` above them, and
 /// `/a/d`, which the walk enters only because the `.bat` re-inclusion could match below it, is
@@ -808,126 +971,273 @@ async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
 async fn a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[(
-                &["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"],
-                &[
-                    "a/b/x.txt",
-                    "a/c/file.txt",
-                    "a/c/other.txt",
-                    "a/d/some.thing",
-                    "a/e/run.bat",
-                    "a/e/f/deep.bat",
-                ],
-                &[
-                    "a/",
-                    "a/b/",
-                    "a/b/x.txt",
-                    "a/c/",
-                    "a/c/file.txt",
-                    "a/e/",
-                    "a/e/f/",
-                    "a/e/f/deep.bat",
-                    "a/e/run.bat",
-                ],
-            )])
-            .await;
+            assert_cloned_trees(EXAMPLE_VIEW_CASES).await;
         })
         .await;
 }
 
-/// A clone creates each directory the view keeps, whatever it holds: nested directories holding
-/// only files extension rules exclude, `a` under `/a/*` and `/a/**`, which exclude what `a` holds
-/// and not `a`, and under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/` the directory
+/// The cases of [`a_clone_creates_no_directory_holding_nothing_the_view_keeps`].
+pub(crate) const KEPT_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["*.bat", "*.uasset"],
+        &["a/b/c/x.bat", "a/b/y.uasset", "a/z.bat", "d/kept.txt"],
+        &["d/", "d/kept.txt"],
+    ),
+    (
+        &["/drop/**/*.txt"],
+        &["drop/a/x.txt", "drop/b/c/y.txt", "drop/k.bat"],
+        &["drop/", "drop/k.bat"],
+    ),
+    (&["/a/*"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
+    (&["/a/**"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
+    (
+        &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+        &[
+            "foo/top.txt",
+            "foo/other/o.txt",
+            "foo/bar/b.txt",
+            "foo/bar/something/specific/s.txt",
+            "foo/bar/something/specific/deep/d.txt",
+        ],
+        &["foo/", "foo/bar/", "foo/bar/b.txt"],
+    ),
+];
+
+/// A clone creates no directory holding nothing the view keeps, though the view keeps the
+/// directory, where no rule names it: nested directories holding only files extension rules or a
+/// file pattern exclude, `a` under `/a/*` and `/a/**`, which exclude what `a` holds and not `a`,
+/// and under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/` the directory
 /// `foo/bar/something`, which holds only the excluded `specific`.
 #[tokio::test]
-async fn a_clone_creates_each_directory_the_view_keeps_whatever_it_holds() {
+async fn a_clone_creates_no_directory_holding_nothing_the_view_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["*.bat", "*.uasset"],
-                    &["a/b/c/x.bat", "a/b/y.uasset", "a/z.bat", "d/kept.txt"],
-                    &["a/", "a/b/", "a/b/c/", "d/", "d/kept.txt"],
-                ),
-                (
-                    &["/a/*"],
-                    &["a/x.txt", "a/b/y.txt", "c.txt"],
-                    &["a/", "c.txt"],
-                ),
-                (
-                    &["/a/**"],
-                    &["a/x.txt", "a/b/y.txt", "c.txt"],
-                    &["a/", "c.txt"],
-                ),
-                (
-                    &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
-                    &[
-                        "foo/top.txt",
-                        "foo/other/o.txt",
-                        "foo/bar/b.txt",
-                        "foo/bar/something/specific/s.txt",
-                        "foo/bar/something/specific/deep/d.txt",
-                    ],
-                    &["foo/", "foo/bar/", "foo/bar/b.txt", "foo/bar/something/"],
-                ),
-                (
-                    &["/foo/", "!/foo/bar/", "/foo/bar/*"],
-                    &["foo/bar/b.txt", "foo/bar/x/y.txt"],
-                    &["foo/", "foo/bar/"],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(KEPT_DIRECTORY_CASES).await;
         })
         .await;
 }
 
+/// A view leaving out files by pattern creates only the directories holding a kept file, where
+/// the rule of revision 2738, which created every directory the view keeps, created them all: of
+/// the nine directories below, the view keeps every one, and four hold a kept file.
+#[tokio::test]
+async fn a_pattern_view_creates_only_the_directories_holding_a_kept_file() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let rules: &[&str] = &["/Plugins/**/*.uasset"];
+            let entries: &[&str] = &[
+                "Plugins/P0/Content/D0/a.uasset",
+                "Plugins/P0/Content/D0/k.txt",
+                "Plugins/P0/Content/D1/a.uasset",
+                "Plugins/P1/Content/D0/a.uasset",
+                "Plugins/P1/Content/D1/b.uasset",
+            ];
+            let filter = crate::helper::test_filter(&[], rules);
+            let kept = [
+                "Plugins",
+                "Plugins/P0",
+                "Plugins/P0/Content",
+                "Plugins/P0/Content/D0",
+                "Plugins/P0/Content/D1",
+                "Plugins/P1",
+                "Plugins/P1/Content",
+                "Plugins/P1/Content/D0",
+                "Plugins/P1/Content/D1",
+            ]
+            .into_iter()
+            .filter(|directory| {
+                !filter
+                    .exclusion_states(&relative_path(directory))
+                    .excluded(FilterMode::View)
+            })
+            .count();
+            assert_eq!(kept, 9, "the view keeps every directory");
+            assert_eq!(
+                cloned_tree(rules, entries).await,
+                [
+                    "Plugins/",
+                    "Plugins/P0/",
+                    "Plugins/P0/Content/",
+                    "Plugins/P0/Content/D0/",
+                    "Plugins/P0/Content/D0/k.txt",
+                ],
+                "a clone under {rules:?} creates the four directories above k.txt, and none of \
+                 the five others the view keeps"
+            );
+        })
+        .await;
+}
+
+/// The cases of [`a_clone_creates_a_directory_the_view_names_whatever_it_holds`].
+pub(crate) const NAMED_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["**", "!/a/b/", "/a/b/*"],
+        &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
+        &["a/", "a/b/"],
+    ),
+    (&["**", "!/a/b/", "/a/b/*"], &["a/b/"], &["a/", "a/b/"]),
+    (
+        &["!/a/b/", "/a/b/*"],
+        &["a/b/x.txt", "a/b/c/y.txt"],
+        &["a/", "a/b/"],
+    ),
+    (
+        &["/foo/", "!/foo/bar/", "/foo/bar/*"],
+        &["foo/bar/b.txt", "foo/bar/x/y.txt"],
+        &["foo/", "foo/bar/"],
+    ),
+    (
+        &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
+        &[
+            "Engine/Saved/Config/a.ini",
+            "Game/Saved/Config/b.ini",
+            "Game/Saved/Logs/l.txt",
+        ],
+        &[
+            "Engine/",
+            "Engine/Saved/",
+            "Engine/Saved/Config/",
+            "Game/",
+            "Game/Saved/",
+            "Game/Saved/Config/",
+        ],
+    ),
+    (
+        &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+        &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
+        &["Engine/", "Engine/Content/"],
+    ),
+    (
+        &["/*", "!/Engine/Content", "/Engine/Content/*"],
+        &["Engine/Content/a.uasset"],
+        &["Engine/", "Engine/Content/"],
+    ),
+    (
+        &["/Plugins/**/*.uasset", "!/Plugins/*/"],
+        &["Plugins/P0/Content/a.uasset", "Plugins/P1/b.uasset"],
+        &["Plugins/", "Plugins/P0/", "Plugins/P1/"],
+    ),
+];
+
+/// A clone creates a directory the view names, with each ancestor as its parent, whether the
+/// revision holds it empty or the view excludes everything in it: `!/a/b/` under `**`, a line
+/// naming a directory the view already keeps, each directory a directory glob names, a literal
+/// path, and the how-to's view that keeps `Engine/Content`. A directory the view keeps without
+/// naming it is created only for what is placed in it.
+#[tokio::test]
+async fn a_clone_creates_a_directory_the_view_names_whatever_it_holds() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            assert_cloned_trees(NAMED_DIRECTORY_CASES).await;
+        })
+        .await;
+}
+
+/// The entries of [`BELOW_EXCLUDED_SUBTREE_CASES`].
+const BELOW_EXCLUDED_SUBTREE_ENTRIES: &[&str] = &[
+    "Engine/a.txt",
+    "Engine/Secret/Platform/x.txt",
+    "Engine/Secret/Platform/Sub/y.txt",
+    "Engine/Secret/Other/z.txt",
+];
+/// The cases of [`a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_it_places`].
+pub(crate) const BELOW_EXCLUDED_SUBTREE_CASES: &[ClonedCase] = &[
+    (
+        &["/*", "!/Engine/**", "/Engine/Secret/"],
+        BELOW_EXCLUDED_SUBTREE_ENTRIES,
+        &["Engine/", "Engine/a.txt"],
+    ),
+    (
+        &[
+            "/*",
+            "!/Engine/**",
+            "/Engine/Secret/",
+            "!/Engine/Secret/Platform/Sub/y.txt",
+        ],
+        BELOW_EXCLUDED_SUBTREE_ENTRIES,
+        &[
+            "Engine/",
+            "Engine/Secret/",
+            "Engine/Secret/Platform/",
+            "Engine/Secret/Platform/Sub/",
+            "Engine/Secret/Platform/Sub/y.txt",
+            "Engine/a.txt",
+        ],
+    ),
+];
+
+/// A directory below a subtree the view excludes is created only as the parent of what the view
+/// places below it, so the working tree leaves out the names of the folders it holds: under `/*`,
+/// `!/Engine/**`, `/Engine/Secret/`, neither `Engine/Secret` nor a folder in it is created, and a
+/// re-inclusion of one file below them creates the directories above that file alone.
+#[tokio::test]
+async fn a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_it_places() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            assert_cloned_trees(BELOW_EXCLUDED_SUBTREE_CASES).await;
+        })
+        .await;
+}
+
+/// The entries of [`DIRECTORY_OR_CONTENT_CASES`].
+const TELLS_ENTRIES: &[&str] = &["a/f.txt", "a/b/g.txt", "a/b/c/", "a/e/", "z.txt"];
+/// What cloning [`TELLS_ENTRIES`] holds where it keeps everything below `a`.
+const TELLS_BELOW_EVERYTHING: &[&str] = &["a/", "a/b/", "a/b/c/", "a/b/g.txt", "a/e/", "a/f.txt"];
+
+/// The cases of [`a_clone_tells_a_directory_from_what_it_holds`].
+pub(crate) const DIRECTORY_OR_CONTENT_CASES: &[ClonedCase] = &[
+    (&["/a"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/*"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/**"], TELLS_ENTRIES, &["z.txt"]),
+    (&["**", "!/a"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a/"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a/*"], TELLS_ENTRIES, &["a/", "a/e/", "a/f.txt"]),
+    (&["**", "!/a/**"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["/*", "!/a/*"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a"], &["a/"], &["a/"]),
+    (&["**", "!/a/"], &["a/"], &["a/"]),
+    (&["**", "!/a/*"], &["a/"], &[]),
+    (&["**", "!/a/**"], &["a/"], &[]),
+    (
+        &["/a/*", "!/a/b/*"],
+        &["a/b/c/d.txt"],
+        &["a/", "a/b/", "a/b/c/", "a/b/c/d.txt"],
+    ),
+    (&["/a/**", "!/a/b/*"], &["a/b/c/d.txt"], &[]),
+];
+
 /// A clone tells a directory from what it holds. An exclusion of `/a` or `/a/` excludes `a` and
-/// everything in it, and one of `/a/*` or `/a/**` excludes what `a` holds and keeps `a`. Below
-/// `**`, a re-inclusion of `!/a` or `!/a/` keeps `a` and everything in it, `!/a/*` keeps the
-/// entries of `a` and nothing below them, and `!/a/**` keeps everything below `a`: under the last
-/// two `a` is created as the parent of what they keep, and not when it is empty. Below `/*`, which
-/// excludes only the top level, `!/a/*` keeps everything below `a`. Followed by `!/a/b/*`, `/a/*`
-/// lets what lies below `a/b/c` follow it, and `/a/**` still excludes it.
+/// everything in it, and one of `/a/*` or `/a/**` excludes what `a` holds and keeps `a`, which
+/// holding nothing kept isn't created. Below `**`, a re-inclusion of `!/a` or `!/a/` keeps `a` and
+/// everything in it, `!/a/*` keeps the entries of `a` and nothing below them, and `!/a/**` keeps
+/// everything below `a`: under the last two `a` is created as the parent of what they keep, and
+/// not when it is empty. Below `/*`, which excludes only the top level, `!/a/*` keeps everything
+/// below `a`. Followed by `!/a/b/*`, `/a/*` lets what lies below `a/b/c` follow it, and `/a/**`
+/// still excludes it.
 #[tokio::test]
 async fn a_clone_tells_a_directory_from_what_it_holds() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let entries: &[&str] = &["a/f.txt", "a/b/g.txt", "a/b/c/", "a/e/", "z.txt"];
-            let below_everything: &[&str] =
-                &["a/", "a/b/", "a/b/c/", "a/b/g.txt", "a/e/", "a/f.txt"];
-            assert_cloned_trees(&[
-                (&["/a"], entries, &["z.txt"]),
-                (&["/a/"], entries, &["z.txt"]),
-                (&["/a/*"], entries, &["a/", "z.txt"]),
-                (&["/a/**"], entries, &["a/", "z.txt"]),
-                (&["**", "!/a"], entries, below_everything),
-                (&["**", "!/a/"], entries, below_everything),
-                (
-                    &["**", "!/a/*"],
-                    entries,
-                    &["a/", "a/b/", "a/e/", "a/f.txt"],
-                ),
-                (&["**", "!/a/**"], entries, below_everything),
-                (&["/*", "!/a/*"], entries, below_everything),
-                (&["**", "!/a"], &["a/"], &["a/"]),
-                (&["**", "!/a/"], &["a/"], &["a/"]),
-                (&["**", "!/a/*"], &["a/"], &[]),
-                (&["**", "!/a/**"], &["a/"], &[]),
-                (
-                    &["/a/*", "!/a/b/*"],
-                    &["a/b/c/d.txt"],
-                    &["a/", "a/b/", "a/b/c/", "a/b/c/d.txt"],
-                ),
-                (
-                    &["/a/**", "!/a/b/*"],
-                    &["a/b/c/d.txt"],
-                    &["a/", "a/b/", "a/b/c/"],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(DIRECTORY_OR_CONTENT_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps`].
+pub(crate) const EXCLUDED_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["/*", "!*/Saved/Config/"],
+        &["Engine/Build/b.txt", "Engine/Saved/Logs/l.txt"],
+        &[],
+    ),
+    (
+        &["**", "!/a/**/*.bat"],
+        &["a/b/x.txt", "a/c/y.bat"],
+        &["a/", "a/c/", "a/c/y.bat"],
+    ),
+    (&["**", "!/a/b/c/"], &["a/b/x.txt"], &[]),
+];
 
 /// A clone creates a directory the view excludes only as the parent of what it creates below it:
 /// not `Engine` under `/*`, `!*/Saved/Config/` with no `Saved/Config` in the revision, not `a/b`
@@ -937,69 +1247,49 @@ async fn a_clone_tells_a_directory_from_what_it_holds() {
 async fn a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["/*", "!*/Saved/Config/"],
-                    &["Engine/Build/b.txt", "Engine/Saved/Logs/l.txt"],
-                    &[],
-                ),
-                (
-                    &["**", "!/a/**/*.bat"],
-                    &["a/b/x.txt", "a/c/y.bat"],
-                    &["a/", "a/c/", "a/c/y.bat"],
-                ),
-                (&["**", "!/a/b/c/"], &["a/b/x.txt"], &[]),
-            ])
-            .await;
+            assert_cloned_trees(EXCLUDED_DIRECTORY_CASES).await;
         })
         .await;
 }
 
-/// A clone creates a directory the view keeps, though the view excludes everything in it: `!/a/b/`
-/// under `**`, a line keeping a directory the view already keeps, each directory a wildcard
-/// re-inclusion matches, and the how-to's view that keeps `Engine/Content` empty. Each ancestor is
-/// created as its parent.
+/// The cases of [`a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_excludes_only_empty`].
+pub(crate) const UNNAMED_KEPT_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["**", "!/a/*", "/a/*/*"],
+        &["a/b/x.txt", "a/b/c/y.txt"],
+        &[],
+    ),
+    (&["**", "!/a/*", "/a/*/*"], &["a/b/"], &["a/", "a/b/"]),
+    (&["/a/*"], &["a/x.txt"], &[]),
+    (&["/a/*"], &["a/"], &["a/"]),
+];
+
+/// A clone creates a directory the view keeps without naming it, whose entries the view excludes,
+/// only where the revision holds it empty, with each ancestor as its parent: `a/b` under `**`,
+/// `!/a/*`, `/a/*/*`, which a file glob keeps, and `a` under `/a/*`.
 #[tokio::test]
-async fn a_clone_creates_a_kept_directory_whose_entries_the_view_excludes() {
+async fn a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_excludes_only_empty() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["**", "!/a/b/", "/a/b/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
-                    &["a/", "a/b/"],
-                ),
-                (
-                    &["!/a/b/", "/a/b/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt"],
-                    &["a/", "a/b/"],
-                ),
-                (
-                    &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
-                    &[
-                        "Engine/Saved/Config/a.ini",
-                        "Game/Saved/Config/b.ini",
-                        "Game/Saved/Logs/l.txt",
-                    ],
-                    &[
-                        "Engine/",
-                        "Engine/Saved/",
-                        "Engine/Saved/Config/",
-                        "Game/",
-                        "Game/Saved/",
-                        "Game/Saved/Config/",
-                    ],
-                ),
-                (
-                    &["/*", "!/Engine/Content/", "/Engine/Content/*"],
-                    &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
-                    &["Engine/", "Engine/Content/"],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(UNNAMED_KEPT_DIRECTORY_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_each_directory_holding_what_it_keeps`].
+pub(crate) const HOLDING_CASES: &[ClonedCase] = &[
+    (
+        &["*.bat"],
+        &["a/b/c/d/kept.txt", "a/b/x.bat"],
+        &["a/", "a/b/", "a/b/c/", "a/b/c/d/", "a/b/c/d/kept.txt"],
+    ),
+    (
+        &["**", "!/a/c/file.txt"],
+        &["a/c/file.txt", "a/c/other.txt"],
+        &["a/", "a/c/", "a/c/file.txt"],
+    ),
+    (&["*.bat"], &["e/f/", "e/g.bat"], &["e/", "e/f/"]),
+];
 
 /// A clone creates every directory that holds, at any depth, an entry it creates: the chain above
 /// a kept file, the excluded directories above a file a re-inclusion keeps, and a directory the
@@ -1008,20 +1298,7 @@ async fn a_clone_creates_a_kept_directory_whose_entries_the_view_excludes() {
 async fn a_clone_creates_each_directory_holding_what_it_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["*.bat"],
-                    &["a/b/c/d/kept.txt", "a/b/x.bat"],
-                    &["a/", "a/b/", "a/b/c/", "a/b/c/d/", "a/b/c/d/kept.txt"],
-                ),
-                (
-                    &["**", "!/a/c/file.txt"],
-                    &["a/c/file.txt", "a/c/other.txt"],
-                    &["a/", "a/c/", "a/c/file.txt"],
-                ),
-                (&["*.bat"], &["e/f/", "e/g.bat"], &["e/", "e/f/"]),
-            ])
-            .await;
+            assert_cloned_trees(HOLDING_CASES).await;
         })
         .await;
 }
@@ -1055,12 +1332,13 @@ async fn a_clone_creates_the_directories_above_a_file_with_the_file() {
         .await;
 }
 
-/// A clone creates a chain of directories the view keeps and no file is written in with one call
-/// for its deepest directory: under `*.bat`, `a/b/c` holding only a `.bat` file costs one call
-/// for `a`, `a/b` and `a/b/c`. Under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/`, the
-/// file written in `foo/bar` creates it with `foo`, and `foo/bar/something` costs one more call.
+/// A clone creates a chain of directories no file is written in with one call for its deepest
+/// directory, which the revision holds empty: under `*.bat`, the empty `a/b/c` costs one call for
+/// `a`, `a/b` and `a/b/c`, and `a/b/c` holding only a `.bat` file costs none. Under `/foo/`,
+/// `!/foo/bar/`, `/foo/bar/something/specific/`, the file written in `foo/bar` creates it with
+/// `foo`, and `foo/bar/something`, holding only the excluded `specific`, costs none.
 #[tokio::test]
-async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
+async fn a_clone_creates_a_chain_of_directories_with_one_call() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             type Case = (
@@ -1070,12 +1348,13 @@ async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
                 usize,
             );
             let cases: &[Case] = &[
-                (&["*.bat"], &["a/b/c/x.bat"], &["a/", "a/b/", "a/b/c/"], 1),
+                (&["*.bat"], &["a/b/c/"], &["a/", "a/b/", "a/b/c/"], 1),
+                (&["*.bat"], &["a/b/c/x.bat"], &[], 0),
                 (
                     &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
                     &["foo/bar/b.txt", "foo/bar/something/specific/s.txt"],
-                    &["foo/", "foo/bar/", "foo/bar/b.txt", "foo/bar/something/"],
-                    2,
+                    &["foo/", "foo/bar/", "foo/bar/b.txt"],
+                    1,
                 ),
             ];
             for (rules, entries, expected, calls) in cases {
@@ -1091,33 +1370,64 @@ async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
         .await;
 }
 
-/// A clone creates a directory the view keeps, though the view excludes everything in it, when its
-/// entries continue into another node block: the walk carries the directory into the block it
-/// continues in and creates it after the last entry there.
+/// The entries of [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]:
+/// files in `d` enough to continue into another node block.
+pub(crate) fn spanning_entries() -> Vec<String> {
+    (0..SPANNING_ROOT_FILES)
+        .map(|index| format!("d/f{index:04}"))
+        .collect()
+}
+
+/// The views of [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]:
+/// one naming `d` and one keeping it without naming it, each alone and with a re-inclusion of the
+/// last file, which lies in the second block.
+pub(crate) fn spanning_views() -> [Vec<String>; 4] {
+    let reincluded = format!("!/d/f{:04}", SPANNING_ROOT_FILES - 1);
+    let named = || vec!["!/d/".to_owned(), "/d/*".to_owned()];
+    let kept = || vec!["/d/*".to_owned()];
+    let with = |mut view: Vec<String>| {
+        view.push(reincluded.clone());
+        view
+    };
+    [named(), kept(), with(named()), with(kept())]
+}
+
+/// A clone whose directory's excluded entries continue into another node block creates the
+/// directory where the view names it, creates no such directory the view keeps without naming it,
+/// and creates the parent of a file the view keeps in the second block either way.
 #[tokio::test]
-async fn a_clone_creates_a_kept_directory_whose_excluded_entries_span_blocks() {
+async fn a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let entries: Vec<String> = (0..SPANNING_ROOT_FILES)
-                .map(|index| format!("d/f{index:04}"))
-                .collect();
+            let entries = spanning_entries();
             let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-            assert_cloned_trees(&[(&["!/d/", "/d/*"], &entries, &["d/"])]).await;
+            let last = format!("d/f{:04}", SPANNING_ROOT_FILES - 1);
+            let expected: [&[&str]; 4] = [&["d/"], &[], &["d/", &last], &["d/", &last]];
+            for (view, expected) in spanning_views().iter().zip(expected) {
+                let view: Vec<&str> = view.iter().map(String::as_str).collect();
+                assert_eq!(
+                    cloned_tree(&view, &entries).await,
+                    expected,
+                    "a clone of the spanning entries under {view:?}"
+                );
+            }
         })
         .await;
 }
+
+/// The cases of [`a_clone_with_no_view_creates_every_directory`].
+pub(crate) const NO_VIEW_CASES: &[ClonedCase] = &[(
+    &[],
+    &["a/b/x.bat", "c/", "d/e/"],
+    &["a/", "a/b/", "a/b/x.bat", "c/", "d/", "d/e/"],
+)];
 
 /// A clone with no view creates every directory the revision holds, empty or not.
 #[tokio::test]
 async fn a_clone_with_no_view_creates_every_directory() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[(
-                &[],
-                &["a/b/x.bat", "c/", "d/e/"],
-                &["a/", "a/b/", "a/b/x.bat", "c/", "d/", "d/e/"],
-            )])
-            .await;
+            assert_cloned_trees(NO_VIEW_CASES).await;
         })
         .await;
 }
@@ -1224,7 +1534,7 @@ async fn a_clone_skips_a_node_named_for_a_drive() {
                 let (offset, length) = (node.name_offset, node.name_length);
                 node.name_hash = hash_string("C:");
                 let (offset, length) = writer
-                    .node_name_store_unchecked("C:", offset, length)
+                    .node_name_store_unchecked(b"C:", offset, length)
                     .expect("the unchecked store accepts the name");
                 let node = writer.node(Node::index(planted));
                 node.name_offset = offset;
@@ -1577,64 +1887,245 @@ async fn creating_over_an_existing_shared_store_opens_it_once_and_registers_the_
         .await;
 }
 
-/// A creation over a shared store that already exists refuses a path whose Lore directory holds a
-/// mutable store of its own.
-#[tokio::test]
-async fn creating_over_an_existing_shared_store_refuses_a_local_mutable_store() {
-    use lore_revision::lore::RepositoryId;
-    use lore_revision::repository::DOT_LORE;
+/// The remote of the repositories [`create_instance`] creates.
+const CREATE_INSTANCE_REMOTE: &str = "lore://127.0.0.1:1/create-instance";
+
+/// The config of a repository of [`CREATE_INSTANCE_REMOTE`] over the shared store in `base`, or in
+/// the default location where `base` is `None`.
+fn create_instance_config(base: Option<&Path>) -> lore_revision::repository::RepositoryConfig {
     use lore_revision::repository::RepositoryConfig;
-    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::repository::SharedStoreToUseConfig;
+
+    RepositoryConfig {
+        remote_url: Some(CREATE_INSTANCE_REMOTE.to_owned()),
+        shared_store_to_use: Some(SharedStoreToUseConfig {
+            use_shared_store: Some(true),
+            shared_store_path: base.map(|base| base.display().to_string()),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Creates an instance of a new repository with `config` at `path`, with its stores in memory
+/// where `no_tracking`.
+async fn create_instance_with(
+    path: &Path,
+    config: lore_revision::repository::RepositoryConfig,
+    no_tracking: bool,
+) -> Result<Arc<RepositoryContext>, lore_revision::repository::RepositoryError> {
+    use lore_revision::lore::RepositoryId;
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::repository::create_local;
 
-    let global = TempDir::new("lore-create-local-mutable-global-");
-    let shared = TempDir::new("lore-create-local-mutable-store-");
-    let parent = TempDir::new("lore-create-local-mutable-");
+    let token = RepositoryWriteToken::acquire(path).await;
+    create_local(
+        path,
+        &token,
+        RepositoryId::from(uuid::Uuid::now_v7()),
+        BranchId::from(uuid::Uuid::now_v7()),
+        branch::DEFAULT_DEFAULT_NAME.to_string(),
+        config,
+        no_tracking,
+    )
+    .await
+}
+
+/// Creates an instance of a new repository at `path`, over the shared store in `base`, with its
+/// stores in memory where `no_tracking`.
+async fn create_instance(
+    path: &Path,
+    base: &Path,
+    no_tracking: bool,
+) -> Result<Arc<RepositoryContext>, lore_revision::repository::RepositoryError> {
+    create_instance_with(path, create_instance_config(Some(base)), no_tracking).await
+}
+
+/// A creation whose shared store is missing and can't be made, here under a base that is a file,
+/// fails with `Internal`, the error of the store's making, before it writes anything at its path.
+/// The same creation over a base that is a directory succeeds.
+#[tokio::test]
+async fn creating_over_a_shared_store_that_cant_be_made_writes_nothing() {
+    use lore_base::test_util::TempFile;
+
+    let global = TempDir::new("lore-create-unmade-store-global-");
+    let not_a_directory = TempFile::with_contents("lore-create-unmade-store-", b"");
+    let directory = TempDir::new("lore-create-unmade-store-base-");
+    let parent = TempDir::new("lore-create-unmade-store-");
     LORE_CONTEXT
         .scope(crate::helper::execution_in(global.path()), async {
-            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
-            let config = RepositoryConfig {
-                remote_url: Some("lore://127.0.0.1:1/create-local-mutable".to_owned()),
-                shared_store_to_use: Some(SharedStoreToUseConfig {
-                    use_shared_store: Some(true),
-                    shared_store_path: Some(shared.path().display().to_string()),
-                }),
-                ..Default::default()
-            };
-            let create = |path: std::path::PathBuf| {
-                let config = config.clone();
-                async move {
-                    let token = RepositoryWriteToken::acquire(&path).await;
-                    create_local(
-                        &path,
-                        &token,
-                        repository_id,
-                        BranchId::from(uuid::Uuid::now_v7()),
-                        branch::DEFAULT_DEFAULT_NAME.to_string(),
-                        config,
-                        false,
-                    )
-                    .await
-                }
-            };
-            drop(
-                create(parent.path().join("first"))
-                    .await
-                    .expect("create the shared store's first instance"),
-            );
-            let second = parent.path().join("second");
-            std::fs::create_dir_all(second.join(DOT_LORE).join("mutable"))
-                .expect("make a local mutable store");
+            let refused = parent.path().join("refused");
+            let created = parent.path().join("created");
 
-            let refused = create(second).await;
+            let outcome = create_instance(&refused, not_a_directory.path(), false).await;
 
-            match refused {
-                Err(error) => assert!(error.to_string().contains("local mutable store"), "{error}"),
-                Ok(_) => panic!("a local mutable store is refused"),
+            match outcome {
+                Err(error) => assert!(error.is_internal(), "{error:?}"),
+                Ok(_) => panic!("the creation fails"),
             }
+            assert!(!refused.exists(), "nothing is written at the path");
+            create_instance(&created, directory.path(), false)
+                .await
+                .expect("the creation over a directory succeeds");
         })
         .await;
+}
+
+/// A creation with its stores in memory, through `no_tracking` or through the call's
+/// `in_memory`, makes no shared store, even one its config names that does not exist.
+#[tokio::test]
+async fn creating_with_stores_in_memory_makes_no_shared_store() {
+    for no_tracking in [true, false] {
+        let global = TempDir::new("lore-create-in-memory-global-");
+        let parent = TempDir::new("lore-create-in-memory-");
+        let globals = LoreGlobalArgs {
+            in_memory: u8::from(!no_tracking),
+            ..LoreGlobalArgs::default()
+        };
+        LORE_CONTEXT
+            .scope(
+                crate::helper::execution_in_with(global.path(), globals),
+                async {
+                    let base = parent.path().join("store");
+
+                    create_instance(&parent.path().join("instance"), &base, no_tracking)
+                        .await
+                        .expect("create the instance");
+
+                    assert!(
+                        !base.exists(),
+                        "no_tracking {no_tracking}: no shared store is made"
+                    );
+                },
+            )
+            .await;
+    }
+}
+
+/// A creation that makes a missing shared store in its default location, and then fails because a
+/// file is at its path, leaves the store, registered and set as the remote's default store. A later
+/// creation over it opens it rather than making another.
+#[tokio::test]
+async fn a_shared_store_a_failed_creation_made_stays_for_the_next_creation() {
+    use lore_revision::global::GlobalConfig;
+    use lore_revision::repository::store_opens::opens_in;
+    use lore_revision::shared_store::locate_shared_store_for_repo;
+    use lore_revision::shared_store::registry::SharedStoreRegistry;
+    use lore_revision::util::config::SaveableConfig;
+    use lore_revision::util::url::normalize_remote_url;
+
+    let global = TempDir::new("lore-create-store-stays-global-");
+    let parent = TempDir::new("lore-create-store-stays-");
+    LORE_CONTEXT
+        .scope(crate::helper::execution_in(global.path()), async {
+            let config = create_instance_config(None);
+            let file = parent.path().join("file");
+            std::fs::write(&file, b"").expect("put a file at the path");
+
+            let failed = create_instance_with(&file, config.clone(), false).await;
+
+            match failed {
+                Err(error) => assert!(error.is_internal(), "{error:?}"),
+                Ok(_) => panic!("the creation at a file fails"),
+            }
+            let store = locate_shared_store_for_repo(&config)
+                .await
+                .expect("look for the shared store")
+                .expect("the shared store stays");
+            let registered = || async {
+                SharedStoreRegistry::load()
+                    .await
+                    .expect("load the registry")
+                    .entries()
+                    .len()
+            };
+            assert_eq!(registered().await, 1, "the store is registered");
+            let global_config = GlobalConfig::load().await.expect("load the global config");
+            assert!(
+                global_config
+                    .all_default_shared_stores()
+                    .any(|(remote, _)| remote.as_str()
+                        == normalize_remote_url(CREATE_INSTANCE_REMOTE)),
+                "the store is the remote's default"
+            );
+            let before = opens_in(&store);
+
+            create_instance_with(&parent.path().join("instance"), config, false)
+                .await
+                .expect("create over the store");
+
+            let after = opens_in(&store);
+            assert_eq!(
+                (
+                    after.immutable - before.immutable,
+                    after.mutable - before.mutable
+                ),
+                (1, 1),
+                "the creation opens the store"
+            );
+            assert_eq!(registered().await, 1, "no other store is made");
+        })
+        .await;
+}
+
+/// A creation refuses a path whose Lore directory holds a mutable store of its own with `Internal`,
+/// whether its shared store exists or is missing. Either way the store exists afterwards, and the
+/// Lore directory holds the instance's id, instance and records files beside the mutable store.
+#[tokio::test]
+async fn a_local_mutable_store_is_refused_alike_over_an_existing_and_a_missing_shared_store() {
+    use lore_revision::records::RECORDS_DIR;
+    use lore_revision::repository::DOT_LORE;
+    use lore_revision::repository::ID;
+    use lore_revision::repository::INSTANCE;
+    use lore_revision::shared_store::SHARED_STORE_DIR;
+    use lore_revision::shared_store::shared_store_subdir_for_remote;
+
+    for store_exists in [true, false] {
+        let global = TempDir::new("lore-create-refused-mutable-global-");
+        let base = TempDir::new("lore-create-refused-mutable-store-");
+        let parent = TempDir::new("lore-create-refused-mutable-");
+        LORE_CONTEXT
+            .scope(crate::helper::execution_in(global.path()), async {
+                if store_exists {
+                    drop(
+                        create_instance(&parent.path().join("first"), base.path(), false)
+                            .await
+                            .expect("create the shared store's first instance"),
+                    );
+                }
+                let path = parent.path().join("second");
+                std::fs::create_dir_all(path.join(DOT_LORE).join("mutable"))
+                    .expect("make a local mutable store");
+
+                let outcome = create_instance(&path, base.path(), false).await;
+
+                match outcome {
+                    Err(error) => assert!(error.is_internal(), "{store_exists}: {error:?}"),
+                    Ok(_) => panic!("{store_exists}: a local mutable store is refused"),
+                }
+                let store = base
+                    .path()
+                    .join(shared_store_subdir_for_remote(CREATE_INSTANCE_REMOTE))
+                    .join(SHARED_STORE_DIR);
+                assert!(store.is_dir(), "{store_exists}: the shared store exists");
+                let mut left: Vec<String> = std::fs::read_dir(path.join(DOT_LORE))
+                    .expect("list the Lore directory")
+                    .map(|entry| {
+                        entry
+                            .expect("read an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                left.sort();
+                assert_eq!(
+                    left,
+                    [ID, INSTANCE, "mutable", RECORDS_DIR],
+                    "{store_exists}: what the Lore directory holds"
+                );
+            })
+            .await;
+    }
 }
 
 /// A failed flush at the end of a clone fails a clone that holds back its stores' background
@@ -2086,4 +2577,587 @@ async fn a_clone_without_direct_file_write_writes_a_fragment_list_with_no_tempor
             );
         })
         .await;
+}
+
+/// Every path below `root`, its components joined by `/` on every platform, sorted, entering no
+/// `.lore` directory.
+fn every_path(root: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("list") {
+            let entry = entry.expect("an entry");
+            let path = entry.path();
+            let relative = path.strip_prefix(root).expect("below the root");
+            let components: Vec<_> = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect();
+            paths.push(components.join("/"));
+            if entry.file_type().expect("a type").is_dir() && entry.file_name() != ".lore" {
+                pending.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// Names the read path refuses, as the bytes a name table holds: no name, names a filesystem
+/// resolves elsewhere, one holding a NUL, the repository's own directory, and bytes that are not
+/// UTF-8.
+const REFUSED_ON_READ: [&[u8]; 14] = [
+    b"", b"C:", b".", b"..", b"a/b", b"a\\b", b"/", b"a.", b"a ", b"a:", b"a:$DATA", b"a\0b",
+    b".lore", b"\xff",
+];
+
+/// A revision holding `dir/keep.txt` beside a file, or a directory holding a file, under each name
+/// the read path refuses clones the rest: the planted node is skipped, and nothing is written for
+/// it inside the working tree or beside it.
+#[tokio::test]
+async fn a_clone_skips_a_node_under_any_name_the_read_path_refuses() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            for planted_directory in [false, true] {
+                for name in REFUSED_ON_READ {
+                    let scratch = TempDir::new("lore-clone-refused-name-");
+                    let tree = scratch.path().join("wt");
+                    std::fs::create_dir(&tree).expect("make the working tree");
+                    let repository = working_tree_repository(&tree).await;
+                    let empty_file = Node {
+                        address: Default::default(),
+                        ..file_node(b"")
+                    };
+                    let state = State::new();
+                    let mut layout = vec![
+                        ("alpha", empty_file),
+                        ("dir", empty_directory_node()),
+                        ("dir/keep.txt", empty_file),
+                    ];
+                    if planted_directory {
+                        layout.push(("dir/planted", empty_directory_node()));
+                        layout.push(("dir/planted/inside.txt", empty_file));
+                    } else {
+                        layout.push(("dir/planted", empty_file));
+                    }
+                    for (path, node) in layout {
+                        stage_single_node(
+                            repository.clone(),
+                            state.clone(),
+                            relative_path(path),
+                            node,
+                            Arc::default(),
+                            None,
+                            FilterMode::Full,
+                        )
+                        .await
+                        .expect("stage the node");
+                    }
+                    let planted = state
+                        .find_node_link(repository.clone(), "dir/planted")
+                        .await
+                        .expect("the placeholder resolves")
+                        .node;
+                    state
+                        .plant_node_name_for_tests(repository.clone(), planted, name)
+                        .await;
+                    let ctx = CloneContext {
+                        operation: repository
+                            .file_system()
+                            .begin_operation()
+                            .await
+                            .expect("an operation"),
+                        repository,
+                        state,
+                        options: Arc::default(),
+                        stats: Arc::default(),
+                        modified_times: Arc::default(),
+                    };
+                    clone_in_path(ctx)
+                        .await
+                        .unwrap_or_else(|err| panic!("{name:?}: {err}"));
+                    assert_eq!(
+                        every_path(scratch.path()),
+                        ["wt", "wt/alpha", "wt/dir", "wt/dir/keep.txt"],
+                        "{name:?}"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
+/// The syscall pool priorities the file operations of cloning take.
+mod priorities {
+    use lore_io::pool::QueuedJobs;
+    use lore_io::pool::queued_on_this_thread;
+    use lore_io::pool::scope::Priority;
+    use lore_storage::FragmentFlags;
+
+    use super::*;
+    use crate::repository::test_helpers::store_fragment;
+    use crate::repository::test_helpers::stored_as_list;
+    use crate::repository::test_helpers::working_tree_repository;
+
+    /// Clones `state` into the working tree of `repository`, answering the reads and the writes
+    /// this thread queued at each priority meanwhile. The test's runtime runs every task cloning
+    /// spawns on this thread, so the counts take in all of them.
+    async fn clone_counting(repository: Arc<RepositoryContext>, state: Arc<State>) -> QueuedJobs {
+        let ctx = CloneContext {
+            operation: repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("Starting test operation"),
+            repository,
+            state,
+            options: Arc::default(),
+            stats: Arc::default(),
+            modified_times: Arc::default(),
+        };
+        let before = queued_on_this_thread();
+        clone_in_path(ctx).await.expect("cloning");
+        queued_on_this_thread().since(before)
+    }
+
+    /// A state holding `node` at `path`.
+    async fn state_holding(
+        repository: &Arc<RepositoryContext>,
+        path: &str,
+        node: Node,
+    ) -> Arc<State> {
+        let state = State::new();
+        stage_single_node(
+            repository.clone(),
+            state.clone(),
+            relative_path(path),
+            node,
+            Arc::default(),
+            None,
+            FilterMode::empty(),
+        )
+        .await
+        .expect("stage the node");
+        state
+    }
+
+    /// The writes of a file stored as a fragment list, its leaves' writes included, take high
+    /// priority, and a file of one fragment is written at normal priority, a write's.
+    #[tokio::test]
+    async fn a_large_file_is_written_at_high_priority_and_a_small_one_at_normal() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                const LEAF: usize = 64 * 1024;
+                const LEAVES: usize = 6;
+                let large: Vec<u8> = (0..LEAVES * LEAF)
+                    .map(|index| (index % 251) as u8)
+                    .collect();
+                let temp = TempDir::new("lore-clone-large-priority-");
+                let repository = working_tree_repository(temp.path()).await;
+                let node = stored_as_list(&repository, &large, LEAF).await;
+                let state = state_holding(&repository, "large.bin", node).await;
+
+                let writes = clone_counting(repository, state).await.writes;
+
+                assert_eq!(
+                    std::fs::read(temp.path().join("large.bin")).ok(),
+                    Some(large)
+                );
+                assert!(
+                    writes[Priority::High.index()] >= LEAVES as u64,
+                    "{writes:?} writes for a file of {LEAVES} leaves"
+                );
+
+                let small = b"a file of one fragment".to_vec();
+                let temp = TempDir::new("lore-clone-small-priority-");
+                let repository = working_tree_repository(temp.path()).await;
+                let mut node = file_node(&small);
+                node.address = store_fragment(
+                    &repository,
+                    &small,
+                    FragmentFlags::empty(),
+                    small.len() as u64,
+                )
+                .await;
+                let state = state_holding(&repository, "small.txt", node).await;
+
+                let QueuedJobs { reads, writes } = clone_counting(repository, state).await;
+
+                assert_eq!(
+                    std::fs::read(temp.path().join("small.txt")).ok(),
+                    Some(small)
+                );
+                assert_eq!(writes[Priority::High.index()], 0, "{writes:?}");
+                assert!(writes[Priority::Normal.index()] >= 1, "{writes:?}");
+                assert!(reads[Priority::High.index()] >= 1, "{reads:?}");
+                assert_eq!(reads[Priority::Normal.index()], 0, "{reads:?}");
+            })
+            .await;
+    }
+
+    /// A revision of the empty files and the directories `entries` name, stored in an in-memory
+    /// store, with the dependency of each `(file, dependency)` of `dependencies` recorded, and read
+    /// back through a store that records the scope each get it answers runs in. Answers the
+    /// repository, its working tree, the state read back, the scopes recorded since and the
+    /// revision. The files have no content, so every get the state's walks make loads a node
+    /// block, a name table or file metadata.
+    async fn revision_recording_scopes(
+        entries: impl IntoIterator<Item = String>,
+        dependencies: &[(&str, &str)],
+    ) -> (
+        Arc<RepositoryContext>,
+        TempDir,
+        Arc<State>,
+        Arc<parking_lot::Mutex<Vec<Priority>>>,
+        Hash,
+    ) {
+        let immutable = lore_storage::local::immutable_store::create(
+            None::<&str>,
+            lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
+            false,
+            lore_storage::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("in-memory immutable store");
+        let mutable = lore_storage::local::mutable_store::create(
+            None::<&str>,
+            lore_storage::MutableStoreSettings::default(),
+            immutable.clone(),
+        )
+        .await
+        .expect("in-memory mutable store");
+        let temp = TempDir::new("lore-clone-walk-priority-");
+        let written = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable.clone(), mutable.clone())
+                    .with_path(temp.path()),
+            )
+            .with_write_token(
+                lore_revision::repository::RepositoryWriteToken::acquire(temp.path()).await,
+            ),
+        );
+        let staged = State::new();
+        for name in entries {
+            let node = match name.strip_suffix('/') {
+                Some(_) => empty_directory_node(),
+                None => Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                },
+            };
+            stage_single_node(
+                written.clone(),
+                staged.clone(),
+                relative_path(name.trim_end_matches('/')),
+                node,
+                Arc::default(),
+                None,
+                FilterMode::empty(),
+            )
+            .await
+            .expect("stage the node");
+        }
+        for (file, dependency) in dependencies {
+            let mut data = lore_revision::dependency::DependencyData::new();
+            data.add(own_node(&written, &staged, dependency).await, &[]);
+            lore_revision::dependency::store_dependency_data(
+                written.clone(),
+                &staged,
+                own_node(&written, &staged, file).await,
+                lore_revision::dependency::DEPENDENCIES_KEY,
+                &data,
+            )
+            .await
+            .expect("record the dependency");
+        }
+        let token = written
+            .try_write_token()
+            .expect("a test repository carries a write token");
+        let revision = staged
+            .serialize(written.clone(), token)
+            .await
+            .expect("store the revision");
+
+        let scopes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = scopes.clone();
+        let hooked = lore_storage::test_util::HookedImmutableStore::wrap(
+            immutable,
+            move |call, _partition, _address| {
+                if call == lore_storage::test_util::ImmutableCall::Get {
+                    recorded
+                        .lock()
+                        .push(lore_io::pool::scope::current_priority());
+                }
+                Ok(())
+            },
+        );
+        let tree = TempDir::new("lore-clone-walk-priority-tree-");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(hooked, mutable).with_path(tree.path()),
+            )
+            .with_write_token(
+                lore_revision::repository::RepositoryWriteToken::acquire(tree.path()).await,
+            ),
+        );
+        let state = State::deserialize(repository.clone(), revision)
+            .await
+            .expect("read the revision");
+        scopes.lock().clear();
+        (repository, tree, state, scopes, revision)
+    }
+
+    /// `entries` as owned names.
+    fn names(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    /// The node at `path` in the tree of `state`.
+    async fn own_node(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        path: &str,
+    ) -> lore_revision::node::NodeID {
+        state
+            .locate_node(repository.clone(), path)
+            .await
+            .expect("locate the node")
+            .into_own_node()
+            .expect("the node is the tree's own")
+    }
+
+    /// Clones `state` into the working tree of `repository` with `options`.
+    async fn clone_with(
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        options: CloneOptions,
+    ) {
+        let ctx = CloneContext {
+            operation: repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("Starting test operation"),
+            repository,
+            state,
+            options: Arc::new(options),
+            stats: Arc::default(),
+            modified_times: Arc::default(),
+        };
+        clone_in_path(ctx).await.expect("cloning");
+    }
+
+    /// Cloning a revision read from the store loads every block of its walk inside a top-priority
+    /// scope, so every get the walk makes runs at top priority.
+    #[tokio::test]
+    async fn the_walk_loads_its_blocks_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, tree, state, scopes, _) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b", "d/c"]), &[]).await;
+
+                clone_with(repository, state, CloneOptions::default()).await;
+
+                assert!(tree.path().join("d/c").exists());
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded no block");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Cloning a revision whose tree spans several node blocks loads every block the walkers
+    /// reach inside a top-priority scope: those of the root's chain, which leaves its first block,
+    /// those of a directory whose chain fills a block of its own, and those of the directories
+    /// past them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_walkers_load_every_block_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let wide = (0..BLOCK_NODE_COUNT).map(|index| format!("wide/w{index:04}"));
+                let fillers = (0..BLOCK_NODE_COUNT).map(|index| format!("f{index:04}"));
+                let entries = names(&["wide/"])
+                    .into_iter()
+                    .chain(wide)
+                    .chain(fillers)
+                    .chain(names(&["late/", "late/inner/", "late/inner/x"]));
+                let (repository, tree, state, scopes, _) =
+                    revision_recording_scopes(entries, &[]).await;
+
+                clone_with(repository, state.clone(), CloneOptions::default()).await;
+
+                assert!(state.block_count() > 2, "{} blocks", state.block_count());
+
+                assert!(tree.path().join("late/inner/x").exists());
+                assert!(tree.path().join("wide/w0511").exists());
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded no block");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Loading a linked tree for the walkers, its revision's state and the root its link mounts,
+    /// runs every get at top priority, though the caller runs outside every scope.
+    #[tokio::test]
+    async fn a_linked_tree_loads_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, _tree, _state, scopes, revision) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b"]), &[]).await;
+                let (state, root) = lore_revision::repository::clone::walkers::load_linked_tree(
+                    repository, revision, ROOT_NODE,
+                )
+                .await
+                .expect("load the linked tree");
+
+                assert!(root.child().is_some(), "the root holds the tree");
+                assert!(state.block_count() > 0);
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the load made no get");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the load ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Cloning a root file and the files it depends on loads every block, name table and file
+    /// metadata the dependency walk reads at top priority: the walk's block loads, the
+    /// dependency data of each file it follows, and the path of each dependency, whose directory
+    /// is in another node block than the root file's.
+    #[tokio::test]
+    async fn the_dependency_walk_loads_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let fillers = (0..BLOCK_NODE_COUNT).map(|index| format!("f{index:04}"));
+                let entries = names(&["root.txt"])
+                    .into_iter()
+                    .chain(fillers)
+                    .chain(names(&["deps/", "deps/dep.txt"]));
+                let (repository, tree, state, scopes, _) =
+                    revision_recording_scopes(entries, &[("root.txt", "deps/dep.txt")]).await;
+
+                clone_with(
+                    repository,
+                    state,
+                    CloneOptions {
+                        root_files: vec!["root.txt".to_string()],
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+                assert!(tree.path().join("deps/dep.txt").exists(), "the dependency");
+                assert!(!tree.path().join("f0000").exists(), "no other file");
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded nothing");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the dependency walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// A tree warm-up, which runs in the background, loads its blocks at the default priorities,
+    /// never at top.
+    #[tokio::test]
+    async fn a_tree_warm_up_loads_at_the_default_priorities() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, _tree, state, scopes, _) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b", "e/", "e/f"]), &[]).await;
+
+                let warmed = warm_tree(repository, state, u32::MAX, never())
+                    .await
+                    .expect("warm the tree");
+
+                assert!(warmed.blocks > 0, "the warm-up loaded no block");
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the warm-up loaded nothing");
+                assert!(
+                    !scopes.contains(&Priority::Top),
+                    "a get of the warm-up ran at top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+}
+
+/// A refused URL leaves the instance `--force` would replace in place.
+#[tokio::test]
+async fn a_forced_clone_of_a_url_with_a_question_mark_keeps_the_existing_instance() {
+    let dir = TempDir::new("a-forced-clone-of-a-url-with-a-question-mark-");
+    let dot_lore = dir.child(lore_revision::repository::DOT_LORE);
+    std::fs::create_dir(&dot_lore).expect("making the Lore directory");
+    let execution = test_execution_with(LoreGlobalArgs {
+        force: 1,
+        ..Default::default()
+    });
+
+    let result = LORE_CONTEXT
+        .scope(
+            execution,
+            Box::pin(clone(
+                "lores://host/org/qname?draft",
+                "",
+                dir.path(),
+                None,
+                None,
+                None,
+                CloneOptions::default(),
+            )),
+        )
+        .await;
+
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.is_invalid_arguments()),
+        "{result:?}"
+    );
+    assert!(dot_lore.exists(), "the refused clone removed the instance");
+}
+
+/// A refused URL leaves the instance `--force` would replace in place.
+#[tokio::test]
+async fn a_forced_clone_of_a_url_with_a_dot_segment_keeps_the_existing_instance() {
+    let dir = TempDir::new("a-forced-clone-of-a-url-with-a-dot-segment-");
+    let dot_lore = dir.child(lore_revision::repository::DOT_LORE);
+    std::fs::create_dir(&dot_lore).expect("making the Lore directory");
+    let execution = test_execution_with(LoreGlobalArgs {
+        force: 1,
+        ..Default::default()
+    });
+
+    let result = LORE_CONTEXT
+        .scope(
+            execution,
+            Box::pin(clone(
+                "lores://host/other/../org/name",
+                "",
+                dir.path(),
+                None,
+                None,
+                None,
+                CloneOptions::default(),
+            )),
+        )
+        .await;
+
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.is_invalid_arguments()),
+        "{result:?}"
+    );
+    assert!(dot_lore.exists(), "the refused clone removed the instance");
 }

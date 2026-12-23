@@ -673,7 +673,7 @@ pub struct LoreGlobalArgs {
     pub local: u8,
     /// Use only remote data
     pub remote: u8,
-    /// Dry run mode, only report what would have been changed and perform no changes to local file system
+    /// Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
     pub dry_run: u8,
     /// Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
     /// At most 10 are opened
@@ -746,6 +746,10 @@ pub struct LoreGlobalArgs {
     ///
     /// A level above the highest known behaves as the highest known.
     pub stats: u32,
+    /// The token that cancels this call, from `lore_cancel_token_create`. With zero, or a value
+    /// that names no token, only `lore_shutdown` cancels the call.
+    #[bitcode(skip)]
+    pub cancel_token: LoreCancelToken,
     /// How often an operation emits progress events, in milliseconds. Applies
     /// whatever `stats` is set to, statistics being reported once at the end
     /// rather than on an interval. Zero takes [`DEFAULT_EVENT_INTERVAL_MS`].
@@ -775,8 +779,46 @@ pub struct LoreGlobalArgs {
     pub no_block: u8,
 }
 
-// Lock the C ABI size of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize.
-const _: () = assert!(std::mem::size_of::<LoreGlobalArgs>() == 192);
+/// A handle to a cancel token. Zero is never a token.
+pub type LoreCancelToken = u32;
+
+/// Locks the C ABI of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize: its
+/// size, and the offset of every field. `cancel_token` takes padding the structure already had.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<LoreGlobalArgs>() == 192);
+    assert!(offset_of!(LoreGlobalArgs, repository_path) == 0);
+    assert!(offset_of!(LoreGlobalArgs, working_directory) == 16);
+    assert!(offset_of!(LoreGlobalArgs, correlation_id) == 32);
+    assert!(offset_of!(LoreGlobalArgs, identity) == 48);
+    assert!(offset_of!(LoreGlobalArgs, force) == 64);
+    assert!(offset_of!(LoreGlobalArgs, offline) == 65);
+    assert!(offset_of!(LoreGlobalArgs, local) == 66);
+    assert!(offset_of!(LoreGlobalArgs, remote) == 67);
+    assert!(offset_of!(LoreGlobalArgs, dry_run) == 68);
+    assert!(offset_of!(LoreGlobalArgs, max_connections) == 72);
+    assert!(offset_of!(LoreGlobalArgs, search_limit) == 76);
+    assert!(offset_of!(LoreGlobalArgs, search_nearest) == 80);
+    assert!(offset_of!(LoreGlobalArgs, no_gc) == 81);
+    assert!(offset_of!(LoreGlobalArgs, in_memory) == 82);
+    assert!(offset_of!(LoreGlobalArgs, no_background_flush) == 83);
+    assert!(offset_of!(LoreGlobalArgs, file_count_limit) == 88);
+    assert!(offset_of!(LoreGlobalArgs, file_size_limit) == 96);
+    assert!(offset_of!(LoreGlobalArgs, compress_task_limit) == 104);
+    assert!(offset_of!(LoreGlobalArgs, store_keep_alive) == 112);
+    assert!(offset_of!(LoreGlobalArgs, store_keep_alive_seconds) == 120);
+    assert!(offset_of!(LoreGlobalArgs, sync_data) == 128);
+    assert!(offset_of!(LoreGlobalArgs, cache) == 129);
+    assert!(offset_of!(LoreGlobalArgs, identity_token) == 136);
+    assert!(offset_of!(LoreGlobalArgs, access_token) == 152);
+    assert!(offset_of!(LoreGlobalArgs, stats) == 168);
+    assert!(offset_of!(LoreGlobalArgs, event_interval_ms) == 176);
+    assert!(offset_of!(LoreGlobalArgs, auth_mode) == 184);
+    assert!(offset_of!(LoreGlobalArgs, trust_remote) == 188);
+    assert!(offset_of!(LoreGlobalArgs, fast_flush) == 189);
+    assert!(offset_of!(LoreGlobalArgs, no_block) == 190);
+    assert!(offset_of!(LoreGlobalArgs, cancel_token) == 172);
+};
 
 impl LoreGlobalArgs {
     pub fn repository_path(&self) -> &str {
@@ -1044,6 +1086,20 @@ fn execution_initialize() {
                 .environment
                 .as_ref()
         });
+        lore_base::cancellation::find_context_cancellation_with(|context| {
+            context.downcast_ref::<ExecutionContext>()?.cancellation()
+        });
+        lore_base::runtime::find_context_call_tasks_with(|context| {
+            context
+                .downcast_ref::<ExecutionContext>()?
+                .dispatcher
+                .tasks()
+        });
+        lore_base::runtime::detach_context_with(|context| {
+            let execution = context.downcast_ref::<ExecutionContext>()?;
+            execution.dispatcher.tasks()?;
+            Some(execution.detached())
+        });
     });
 }
 
@@ -1081,11 +1137,18 @@ pub struct ExecutionContext {
     /// The environment of the process that relayed this call, read in place of this process's
     /// through [`lore_base::env::var`]. `None` for a call made in this process.
     environment: Option<CallEnvironment>,
-    /// Cancelled once nobody is waiting for this call's result. `None` for a call nothing can
-    /// cancel, such as a client command.
+    /// Cancelled once nobody is waiting for this call's result, or once the caller's cancel token
+    /// or shutdown cancels it. `None` for a call nothing can cancel, such as a client command that
+    /// is not armed.
     cancellation: Option<crate::runtime::Cancellation>,
-    /// The linked repositories that refused this call's caller, which the rest of the call skips.
-    denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
+    /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
+    remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
+    /// Whether each linked repository this call read granted the caller access, so the rest of the
+    /// call neither skips a readable one nor asks a refusing one again.
+    repository_access:
+        parking_lot::Mutex<std::collections::HashMap<crate::lore::RepositoryId, bool>>,
+    /// The context of the work this call starts that may outlive it. See [`Self::detached`].
+    detached: OnceLock<Arc<Self>>,
 }
 
 impl ExecutionContext {
@@ -1170,11 +1233,23 @@ impl ExecutionContext {
         globals: LoreGlobalArgs,
         environment: Option<CallEnvironment>,
     ) -> Self {
-        let mut dispatcher = EventDispatcher::new(None);
+        let user_id = self.user_id.try_lock().map_or_default(|id| id.clone());
+        self.derived(globals, EventDispatcher::uncounted(), user_id, environment)
+    }
+
+    /// A context for work of this call under `globals` and `environment`: the same call, as
+    /// `user_id`, in the same mode and for the same caller, with `dispatcher` carrying this call's
+    /// correlation id, and nothing to cancel it.
+    fn derived(
+        &self,
+        globals: LoreGlobalArgs,
+        mut dispatcher: EventDispatcher,
+        user_id: String,
+        environment: Option<CallEnvironment>,
+    ) -> Self {
         dispatcher
             .correlation_id
             .clone_from(&self.dispatcher.correlation_id);
-        let user_id = self.user_id.try_lock().map_or_default(|id| id.clone());
         Self {
             globals,
             dispatcher,
@@ -1192,21 +1267,37 @@ impl ExecutionContext {
     /// accounting, with nothing to cancel it. Its dispatcher sends nowhere, as a server call's
     /// does, and it has its own push statistics and slots.
     pub async fn outliving(&self) -> Self {
-        let mut dispatcher = EventDispatcher::new(None);
-        dispatcher
-            .correlation_id
-            .clone_from(&self.dispatcher.correlation_id);
+        let user_id = self.user_id().await;
         Self {
-            globals: self.globals.clone(),
-            dispatcher,
-            log_level: self.log_level,
-            user_id: Mutex::new(self.user_id().await),
-            mode: self.mode,
-            caller_state: self.caller_state.clone(),
             fragment_stats: OnceLock::from(self.fragment_stats().clone()),
-            environment: self.environment.clone(),
-            ..Default::default()
+            ..self.derived(
+                self.globals.clone(),
+                EventDispatcher::uncounted(),
+                user_id,
+                self.environment.clone(),
+            )
         }
+    }
+
+    /// The context for work this call starts that may outlive it, made at the first use: the same
+    /// call, globals and environment, the user as the call had it then, adding to the same write
+    /// accounting, with nothing to cancel it, a dispatcher that sends nowhere, and no count of
+    /// tasks for a completion to wait on.
+    fn detached(&self) -> Arc<dyn Any + Send + Sync> {
+        self.detached
+            .get_or_init(|| {
+                let user_id = self.user_id.try_lock().map_or_default(|id| id.clone());
+                Arc::new(Self {
+                    fragment_stats: OnceLock::from(self.fragment_stats().clone()),
+                    ..self.derived(
+                        self.globals.clone(),
+                        EventDispatcher::no_dispatch(),
+                        user_id,
+                        self.environment.clone(),
+                    )
+                })
+            })
+            .clone()
     }
 
     /// The environment of the process that relayed this call, `None` for a call made in this
@@ -1253,12 +1344,32 @@ impl ExecutionContext {
             .get_or_init(crate::branch::push::PushBudget::default)
     }
 
-    pub(crate) fn deny_repository(&self, id: crate::lore::RepositoryId) {
-        self.denied_repositories.lock().insert(id);
+    /// Keeps the remote's answers to this call's branch queries until the returned guard drops.
+    pub(crate) fn keep_remote_branches(self: &Arc<Self>) -> KeptRemoteBranches {
+        self.remote_branches.store(Some(Arc::default()));
+        KeptRemoteBranches(self.clone())
     }
 
-    pub(crate) fn repository_denied(&self, id: crate::lore::RepositoryId) -> bool {
-        self.denied_repositories.lock().contains(&id)
+    /// The remote's answers to this call's branch queries, where the call keeps them.
+    pub(crate) fn remote_branches(&self) -> Option<Arc<crate::branch::RemoteBranches>> {
+        self.remote_branches.load_full()
+    }
+
+    pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
+        self.repository_access.lock().insert(id, granted);
+    }
+
+    pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
+        self.repository_access.lock().get(&id).copied()
+    }
+}
+
+/// Drops the remote's answers [`ExecutionContext::keep_remote_branches`] kept.
+pub(crate) struct KeptRemoteBranches(Arc<ExecutionContext>);
+
+impl Drop for KeptRemoteBranches {
+    fn drop(&mut self) {
+        self.0.remote_branches.store(None);
     }
 }
 
@@ -1276,9 +1387,11 @@ impl Default for ExecutionContext {
             fragment_stats: OnceLock::new(),
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
-            denied_repositories: Default::default(),
+            remote_branches: Default::default(),
+            repository_access: Default::default(),
             environment: None,
             cancellation: None,
+            detached: OnceLock::new(),
         }
     }
 }
@@ -1357,7 +1470,7 @@ pub enum LoreMetadataType {
     Numeric = 5,
     /// Text: UTF-8 bytes, not terminated.
     String = 6,
-    /// Raw bytes, stored exactly as supplied and of any length.
+    /// Raw bytes of any length.
     Binary = 255,
 }
 

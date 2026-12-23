@@ -154,7 +154,7 @@ lore repository instance list
 01a134f3df717142... /home/you/my-project-b feature b4e9f0a2...
 ```
 
-Each line gives the instance ID, its path, its branch, and its revision. A line ending in `(stale)` names an instance whose directory is gone, and one ending in `(no checkout)` an instance whose directory no longer holds it. Pruning removes both.
+Each line gives the instance ID, its path, its branch, and its revision. A virtual instance is listed with its VFS, `swfs` or `fuse`, after its revision. If the Lore service runs the command, the listing also says whether the instance is mounted, `(mounted)` or `(not mounted)`. Otherwise the listing says `(mount unknown)`. It says the same if the service's start failed to set up its record of mounts. An instance whose VFS Lore can't read is still listed, with `(vfs unreadable)` after its revision, and a warning gives the reason. With `--json`, its `vfsType` is `unreadable`. A line ending in `(stale)` names an instance whose directory is gone, one ending in `(superseded)` an instance whose directory now holds another instance, and one ending in `(no checkout)` an instance whose directory no longer holds it. Pruning removes all three.
 
 To list every shared store on the machine, with the instances of every repository over each:
 
@@ -178,31 +178,62 @@ The listing waits 3 seconds in all for the stores other processes hold. A store 
 
 1. **Commit what you want to keep.**
 
-    Revisions you've committed stay in the store, on their branch, after the instance is gone. Changes you haven't committed are deleted with the directory.
+    Revisions you've committed stay in the store, on their branch, after the instance is gone. Changes you haven't committed are deleted with the directory, and the delete doesn't check for them.
 
-2. **Delete the directory.**
+2. **Check what the delete would do.**
 
-    <!-- tabs:start -->
-
-    <!-- tab -->
-    **macOS / Linux**
+    Run from outside the instance, and name it with `--repository`:
 
     ```bash
-    rm -rf ~/my-project-b
+    cd ~
+    lore --repository ~/my-project-b repository instance delete --dry-run
     ```
 
-    <!-- tab -->
-    **Windows**
-
-    ```powershell
-    Remove-Item -Recurse -Force ~/my-project-b
+    ```text
+    Deleting instance 01a134f3df717142... at /home/you/my-project-b (dry run)
+      Deregistering
+      DeletingFiles
+    Instance 01a134f3df717142... can be deleted
     ```
 
-    <!-- tabs:end -->
+    A dry run removes nothing. On Windows the delete is refused when you run it from inside the instance, and the dry run says so. The dry run doesn't see another shell or program whose working directory is in the instance. Close those first, or the delete takes the instance off the list and then can't remove the directory.
 
-3. **Prune the instance list.**
+3. **Delete the instance.**
+
+    ```bash
+    lore --repository ~/my-project-b repository instance delete
+    ```
+
+    ```text
+    Deleting instance 01a134f3df717142... at /home/you/my-project-b
+      Deregistering
+      DeletingFiles
+    Instance 01a134f3df717142... deleted
+    ```
+
+    The delete takes the instance off the list before it removes any file. A FUSE instance is unmounted first. It removes that one instance and judges no other, so an instance in use elsewhere over the store is left alone. If a file can't be removed, as on Windows while a program holds it open, the instance is already off the list, and the message tells you to delete the directory by hand.
+
+### Remove an instance whose directory is already gone
+
+An instance whose directory you deleted by hand, with `rm -rf` or in a file manager, stays on the list, marked `(stale)`. So does one you replaced by cloning again at its path, or with `lore repository create --force`, marked `(superseded)`. `lore repository instance delete` can't remove it, since it has no instance to run on. Prune the list instead.
+
+1. **List what a prune would remove.**
 
     From any other instance of the repository:
+
+    ```bash
+    lore repository instance prune --dry-run
+    ```
+
+    ```text
+      Would prune 01a134f3df717142... /home/you/my-project-b (stale)
+    Would prune 1 stale instance(s)
+    Nothing was removed. Pruning discards the current branch, current revision and staged state of each instance listed, including one in use elsewhere that this machine doesn't see
+    ```
+
+2. **Prune.**
+
+    Check that every instance listed is one you deleted or replaced, then run:
 
     ```bash
     lore repository instance prune
@@ -211,9 +242,16 @@ The listing waits 3 seconds in all for the stores other processes hold. A store 
     ```text
       Pruned 01a134f3df717142... /home/you/my-project-b (stale)
     Pruned 1 stale instance(s)
+    The current branch, current revision and staged state of each instance listed are discarded. One still in use elsewhere no longer opens: delete it and clone it again
     ```
 
-    Cloning over the store also prunes the stale instances of its repository, so the list catches up the next time you clone if you skip this step.
+    Nothing else takes an instance whose directory is gone off the list. Cloning over the store leaves it there, at the same path or another, so the list grows until you prune. Each entry adds a little work to every command that reads the list.
+
+> [!CAUTION]
+> A prune can discard work. It judges each instance by what this machine finds at the instance's path, so it also removes an instance that's in use on another machine or in another container over the same store, and one on a volume that isn't mounted where its mount point is then missing or empty. That instance loses its branch, revision, and staged state. Its files stay, but it then fails with `anchor branch is missing`, and you have to delete it and clone it again, copying across by hand anything you hadn't committed. The revisions it committed stay in the store. Run `lore repository instance prune --dry-run` first.
+
+> [!WARNING]
+> Two instances that use the same path, such as containers that each mount their own volume at `/workspace` over one store, each list the other as `(superseded)`, and a prune run in either one discards the other's branch, revision, and staged state. Apart from deleting an instance itself, nothing else removes either entry. Give each instance over a store its own path.
 
 ## Move an instance
 
@@ -247,7 +285,7 @@ The listing waits 3 seconds in all for the stores other processes hold. A store 
     ```
 
 > [!WARNING]
-> Run `lore repository update-path` before any other instance prunes or clones. Until you do, the instance list records the old path, which no longer exists. A prune, including the one cloning over the store runs, takes the moved instance for a deleted one and discards its branch, revision, and staged state. The instance then fails with `anchor branch is missing`, and you have to delete it and clone it again. The revisions it committed stay in the store.
+> Run `lore repository update-path` before you prune from any other instance. Until you do, the instance list records the old path, which no longer exists. A prune takes the moved instance for a deleted one and discards its branch, revision, and staged state. The instance then fails with `anchor branch is missing`, and you have to delete it and clone it again. The revisions it committed stay in the store.
 
 ## Free disk space
 

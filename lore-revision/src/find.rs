@@ -7,6 +7,7 @@ use std::sync::Arc;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
+use lore_transport::ProtocolError;
 use lore_transport::RevisionListIdentifier;
 use lore_transport::RevisionListStart;
 use serde::Serialize;
@@ -19,6 +20,7 @@ use crate::branch;
 use crate::errors::Cancelled;
 use crate::errors::SlowDown;
 use crate::errors::absent_unless;
+use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::immutable;
 use crate::immutable::ImmutableError;
@@ -56,7 +58,9 @@ pub enum FindMatchResult {
 /// A zero `revision` starts from the branch latest, preferring the remote one so
 /// a search covers revisions the local store has not seen. An offline or
 /// local-only operation takes the local latest alone, since waiting on the
-/// connect is the whole cost such an operation asked to avoid.
+/// connect is the whole cost such an operation asked to avoid. A revision the
+/// local store lacks is loaded with a batch of its history first, whose failure
+/// the walk passes over unless it is a cancel of the call.
 pub async fn find_revision<F>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -71,19 +75,25 @@ where
     let mut revision = revision;
     if revision.is_zero() {
         if !execution_context().globals().offline_or_local()
-            && let Ok(remote) = repository.remote().await
+            && let Some(remote) = absent_unless::<_, _, FindError>(
+                repository.remote_unless_cancelled().await,
+                ProtocolError::is_cancelled,
+                "connecting to the remote",
+            )?
         {
-            // no propagation here: a throttled or unreachable remote is what
-            // the local fallback below exists for, so it stays a zero latest
-            // rather than a failure.
-            revision = branch::load_remote_latest(remote, repository.id, branch)
-                .await
-                .unwrap_or_default();
+            // A throttled or unreachable remote is what the local fallback below exists for, so
+            // it stays a zero latest rather than a failure.
+            revision = absent_unless::<_, _, FindError>(
+                branch::load_remote_latest(remote, repository.id, branch).await,
+                branch::BranchError::is_cancelled,
+                "loading the remote branch latest",
+            )?
+            .unwrap_or_default();
         }
         if revision.is_zero() {
             revision = absent_unless::<_, _, FindError>(
                 branch::load_latest(repository.clone(), branch).await,
-                branch::BranchError::is_slow_down,
+                slowed_or_cancelled,
                 "loading branch latest",
             )?
             .unwrap_or_default();
@@ -106,7 +116,11 @@ where
             // Batch load a chunk of history
             // TODO(mjansson): Hide batch cache latency by issuing requests while iterating
             //                 previous batch of history, trying to stay ahead of the load curve
-            let _ = batch_load_history(repository.clone(), revision).await;
+            absent_unless::<_, _, FindError>(
+                batch_load_history(repository.clone(), revision).await,
+                FindError::is_cancelled,
+                "loading a batch of history",
+            )?;
         }
 
         let state = State::deserialize(repository.clone(), revision)
@@ -512,8 +526,9 @@ pub(crate) fn below(batch: &[(u64, Hash)], start: Hash) -> &[(u64, Hash)] {
 /// [`local_line_step`], then the remote's page from the revision the local walk stops at, whole.
 /// The local walk stops at a revision whose step gives no number and parent: one the store lacks,
 /// a failed read, or a blob that is not a revision state. Where the remote cannot list that page,
-/// only the revisions the local walk read. The number of a listed revision is read from its state,
-/// as [`line_state`] reads it, and the page's states are cached as [`cache_page_states`] describes.
+/// only the revisions the local walk read, and a cancel of the call fails the load. The number of a
+/// listed revision is read from its state, as [`line_state`] reads it, and the page's states are
+/// cached as [`cache_page_states`] describes.
 /// Fails where the page does not continue the line, as [`remote_page`] describes.
 pub async fn batch_load_history(
     repository: Arc<RepositoryContext>,
@@ -1037,7 +1052,7 @@ struct Listed {
 /// line, as [`Listed`] records it, none where it listed none or the remote cannot list it, and
 /// appends each revision it listed to `history`, if any, with its number as its state records it,
 /// read by [`verified_state`]. The line runs from `revision` through the first parent each state
-/// names.
+/// names. A cancel of the call while the remote lists the page fails the read.
 ///
 /// Without a floor the page's states and the metadata of the revisions on the line are cached, as
 /// [`batch_load_history`] describes. The read fails where the page doesn't hold `revision`, lists
@@ -1065,7 +1080,12 @@ async fn remote_page(
         lore_debug!("Query remote for revision state history");
     }
 
-    let Ok(response) = revision_protocol.revision_list(revision.into()).await else {
+    let Some(response) = absent_unless::<_, _, FindError>(
+        revision_protocol.revision_list(revision.into()).await,
+        ProtocolError::is_cancelled,
+        "listing the remote revisions",
+    )?
+    else {
         return Ok(None);
     };
 

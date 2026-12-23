@@ -41,6 +41,7 @@ use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageCaseChange;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
 use crate::helper::test_file_write;
@@ -360,6 +361,19 @@ pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> 
         .expect("Failed to read the node")
 }
 
+/// The ID of the node `revision` holds at `path`.
+pub(super) async fn node_id_at(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+) -> Result<NodeID, StateError> {
+    revision_state(instance, revision)
+        .await
+        .find_node_link(instance.repository.clone(), path)
+        .await
+        .map(|link| link.node)
+}
+
 /// Merges branch `name` into the current one, answering whether the merge committed.
 pub(super) async fn merge_branch(instance: &Instance, name: &str) -> bool {
     let before = current(instance).await;
@@ -442,17 +456,33 @@ pub(super) async fn names_along(instance: &Instance, revision: Hash, path: &str)
 /// Keeps `directory` out of the working tree: names it in the view and removes it from disk, as a
 /// sync to the view does.
 pub(super) fn exclude(instance: &mut Instance, directory: &str) {
+    set_view(instance, &format!("/{directory}\n"));
+    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
+}
+
+/// Gives the instance the view filter `view`, its lines, leaving the working tree as it is.
+pub(super) fn set_view(instance: &mut Instance, view: &str) {
     let dot = instance.path.join(repository::DOT_LORE);
-    std::fs::write(dot.join(repository::VIEW_FILTER), format!("/{directory}\n"))
-        .expect("Failed to write the view");
+    std::fs::write(dot.join(repository::VIEW_FILTER), view).expect("Failed to write the view");
     let filter = repository::load_filter(&instance.path).expect("Failed to load the filter");
     instance.repository = Arc::new(instance.repository.to_filter_context(filter));
-    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
 }
 
 /// Cherry-picks `revision` onto the current branch and commits it with `message`, answering the
 /// revision committed.
 pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &str) -> Hash {
+    try_cherry_pick(instance, revision, message)
+        .await
+        .expect("Failed to cherry-pick")
+}
+
+/// Cherry-picks `revision` onto the current branch and commits it with `message`, answering what
+/// the cherry-pick answers.
+pub(super) async fn try_cherry_pick(
+    instance: &Instance,
+    revision: Hash,
+    message: &str,
+) -> Result<Hash, MergeError> {
     lore_revision::revision::cherry_pick::cherry_pick_boxed(
         instance.repository.clone(),
         &instance.write_token,
@@ -464,5 +494,4 @@ pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &s
         },
     )
     .await
-    .expect("Failed to cherry-pick")
 }

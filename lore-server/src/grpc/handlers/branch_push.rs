@@ -35,6 +35,7 @@ use lore_revision::repository::prefetch::prefetch_changed_node_blocks;
 use lore_revision::state;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::state::introduced_names;
 use lore_revision::util::request_tracker::CollectStep;
 use lore_revision::util::request_tracker::CollectSteps;
 use lore_revision::util::request_tracker::StepState;
@@ -858,6 +859,7 @@ pub async fn handler(
             revision,
             revision_number,
             branch_name,
+            ..
         } = pushed?;
 
         if success {
@@ -978,6 +980,8 @@ pub struct PushResult {
     pub revision_number: u64,
     /// The name the branch metadata held when the push checked it, empty when it holds none.
     pub branch_name: String,
+    /// Whether the push was declined because its fast-forward merge changes a linked repository.
+    pub changes_linked_repository: bool,
 }
 
 struct HeadUpdate {
@@ -986,6 +990,7 @@ struct HeadUpdate {
     /// The latest revision of the branch when the push is answered.
     revision: Hash,
     revision_number: u64,
+    changes_linked_repository: bool,
 }
 
 impl HeadUpdate {
@@ -996,6 +1001,16 @@ impl HeadUpdate {
             fast_forward_merged: false,
             revision: current,
             revision_number: 0,
+            changes_linked_repository: false,
+        }
+    }
+
+    /// [`Self::declined`] for a fast-forward merge that changes a linked repository, which the
+    /// client merges.
+    fn declined_changing_linked_repository(current: Hash) -> Self {
+        Self {
+            changes_linked_repository: true,
+            ..Self::declined(current)
         }
     }
 }
@@ -1204,6 +1219,7 @@ pub(crate) async fn push_loaded(
         revision: update.revision,
         revision_number: update.revision_number,
         branch_name,
+        changes_linked_repository: update.changes_linked_repository,
     })
 }
 
@@ -1360,8 +1376,9 @@ fn decide_head_move(
     Ok(Some(HeadMove::Merge))
 }
 
-/// Decides how the head moves to `latest`, verifying the fragments of the incoming revision
-/// when it moves at all.
+/// Decides whether and how the branch's latest revision moves to the incoming revision `latest`.
+/// When it moves, verifies its fragments, which refuses an incoming revision whose metadata holds
+/// a key more than once.
 async fn prepare_push(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1378,6 +1395,7 @@ async fn prepare_push(
             fast_forward_merged: false,
             revision: loaded.head,
             revision_number: loaded.incoming.revision_number(),
+            changes_linked_repository: false,
         }));
     }
 
@@ -1402,7 +1420,8 @@ async fn prepare_push(
 }
 
 /// Loads the parent states of `state` and verifies that every fragment it introduces against
-/// them exists.
+/// them exists, then that every node name it introduces against its first parent passes the store
+/// rules ([`refuse_introduced_names`]).
 async fn verify_incoming_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1417,19 +1436,50 @@ async fn verify_incoming_fragments(
     let other = load_other_parent_state(repository.clone(), &state).await?;
 
     let verified = verify_fragments(
-        repository,
+        repository.clone(),
         local_tier,
         parent.clone(),
         other.clone(),
-        state,
+        state.clone(),
         report,
     )
     .await;
+    let verified = match verified {
+        Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
+        failed => failed,
+    };
     report.verified_at = Some(Instant::now());
     report.verification_failure = PushFailure::of(&verified);
     verified?;
 
     Ok(VerifiedParents { parent, other })
+}
+
+/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `parent`, its
+/// first parent, a node name the store rules refuse
+/// ([`introduced_names::first_refused_introduced_name`]). Runs once every fragment of `state` is
+/// known to be stored, so a missing fragment is reported as missing.
+async fn refuse_introduced_names(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent: &Arc<State>,
+) -> Result<(), Status> {
+    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
+        .await
+        .filter_cancelled()?
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to check the node names of the incoming revision: {err}"
+            ))
+        })?;
+    match refused {
+        None => Ok(()),
+        Some(refused) => Err(Status::invalid_argument(format!(
+            "Invalid node name at '{}'",
+            refused.path
+        ))),
+    }
 }
 
 /// Stores the verified incoming revision as the latest revision of `branch`, retrying while
@@ -1501,6 +1551,7 @@ async fn store_new_head(
                 fast_forward_merged: false,
                 revision: new_head,
                 revision_number: incoming.revision_number(),
+                changes_linked_repository: false,
             });
         }
 
@@ -1538,8 +1589,8 @@ async fn store_new_head(
 /// - `parent_other` = the incoming merge revision
 ///
 /// Uses a three-way diff between the original merge base, the incoming revision,
-/// and the current head. If conflicts are detected, returns failure so the client
-/// can resolve locally.
+/// and the current head. If conflicts are detected, or the merge changes a linked
+/// repository, returns failure so the client can resolve locally.
 ///
 /// Retries via CAS loop if the branch head moves again during processing.
 #[allow(clippy::too_many_arguments)]
@@ -1608,6 +1659,17 @@ async fn try_fast_forward_merge(
             "diff3 result for fast-forward merge"
         );
 
+        if diff_result
+            .changes
+            .iter()
+            .any(|change| !change.belongs_to(repository.id))
+        {
+            debug!("Fast-forward merge changes a linked repository, rejecting");
+            report.fast_forward_merge_changes = None;
+            return Ok(HeadUpdate::declined_changing_linked_repository(
+                current_head,
+            ));
+        }
         if !diff_result.conflicts.is_empty() {
             debug!(
                 conflicts = diff_result.conflicts.len(),
@@ -1744,6 +1806,7 @@ async fn try_fast_forward_merge(
                 fast_forward_merged: true,
                 revision: new_revision,
                 revision_number,
+                changes_linked_repository: false,
             });
         }
 
@@ -1845,6 +1908,11 @@ async fn collect_new_addresses(
                             "Failed to collect new fragments for verification. Missing address '{converted_error}'"
                         ),
                     );
+                }
+                if err.is_invalid_arguments() {
+                    return Status::invalid_argument(format!(
+                        "Failed to collect new fragments for verification: {err}"
+                    ));
                 }
 
                 Status::internal(format!(

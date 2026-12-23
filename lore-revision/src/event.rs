@@ -120,6 +120,7 @@ use crate::file::reset::LoreFileResetBeginEventData;
 use crate::file::reset::LoreFileResetEndEventData;
 use crate::file::reset::LoreFileResetFileEventData;
 use crate::file::reset::LoreFileResetProgressEventData;
+use crate::file::unmergeable::LoreFileUnmergeableEventData;
 use crate::file::unstage::LoreFileUnstageBeginEventData;
 use crate::file::unstage::LoreFileUnstageEndEventData;
 use crate::file::unstage::LoreFileUnstageFileEventData;
@@ -172,6 +173,7 @@ use crate::metadata::clear::LoreMetadataClearRevisionEventData;
 use crate::notification::LoreNotificationBranchCreatedEventData;
 use crate::notification::LoreNotificationBranchDeletedEventData;
 use crate::notification::LoreNotificationBranchPushedEventData;
+use crate::notification::LoreNotificationRepositoryRenamedEventData;
 use crate::notification::LoreNotificationResourceLockedEventData;
 use crate::notification::LoreNotificationResourceUnlockedEventData;
 use crate::notification::LoreNotificationSubscribedEventData;
@@ -310,9 +312,8 @@ pub enum LoreLinkStagedState {
     Modified = 3,
 }
 
-/// Data for an event describing a single link in a repository. Carries the
-/// branch identifier rather than its name; a consumer that wants the name
-/// resolves it, so listing links costs no branch metadata reads.
+/// Data for an event describing a single link in a repository and the branch it
+/// reads.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
@@ -337,6 +338,8 @@ pub struct LoreLinkEntryEventData {
     pub revision: Hash,
     /// Link flags.
     pub flags: u32,
+    /// Name of `branch` in the linked repository, empty where it cannot be read.
+    pub branch_name: LoreString,
 }
 
 /// Data for an event describing a single link in detail: everything `LinkEntry`
@@ -347,8 +350,9 @@ pub struct LoreLinkEntryEventData {
 pub struct LoreLinkInfoEventData {
     /// The link as `LinkEntry` reports it.
     pub entry: LoreLinkEntryEventData,
-    /// Hash of the remote latest revision of the pinned branch, zero when the
-    /// remote was not consulted.
+    /// Hash of the remote latest revision of the branch the link reads, zero when
+    /// the remote was not consulted. Where the linked repository lacks the branch a
+    /// link follows, that is the nearest branch it came from that the repository holds.
     pub remote_revision: Hash,
     /// Staged change to the link itself.
     pub staged_state: LoreLinkStagedState,
@@ -417,8 +421,8 @@ impl serde::Serialize for LoreBytes {
 /// A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
 /// value says, as does a length no allocation can have.
 ///
-/// The memory must stay valid, and reach nobody else, until the call it is passed to completes: a
-/// synchronous call returns, and an asynchronous one delivers `END`. The buffers supplied by the
+/// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
+/// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
 /// items of one call must not overlap: the items run alongside each other, so two covering the same
 /// byte would write it at once.
 #[repr(C)]
@@ -1400,6 +1404,11 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// A notification that a repository was renamed.
+    NotificationRepositoryRenamed(LoreNotificationRepositoryRenamedEventData),
+    /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+    /// decision, with the state the set leaves.
+    FileUnmergeable(LoreFileUnmergeableEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

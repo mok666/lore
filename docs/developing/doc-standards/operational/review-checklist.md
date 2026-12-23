@@ -2,7 +2,7 @@
 
 Walk only the sections that apply to your change — each section states when it triggers.
 
-**Before you start:** Run all three linters (`bash scripts/docs-lint.sh`) and resolve every finding. The items below cover what the linters can't catch. See [`../tools/README.md`](../tools/README.md) for what each tool covers.
+**Before you start:** Run all three linters and the ADR number check (`bash scripts/docs-lint.sh`) and resolve every finding. The items below cover what the linters can't catch. See [`../tools/README.md`](../tools/README.md) for what each tool covers.
 
 - **Typo or copy edit:** [Always](#always) only.
 - **Adding or revising prose:** [Always](#always) + [Any prose change](#any-prose-change).
@@ -15,7 +15,7 @@ Walk only the sections that apply to your change — each section states when it
 
 The minimum bar for any change.
 
-- [ ] All three linters pass. Run via `bash scripts/docs-lint.sh` (or each tool individually — see [`../tools/README.md`](../tools/README.md)).
+- [ ] All three linters and the ADR number check pass. Run via `bash scripts/docs-lint.sh` (or each tool individually — see [`../tools/README.md`](../tools/README.md)).
 - [ ] Final QC pass done in rendered (preview) view, not source view — everything renders correctly.
 - [ ] If you added or moved a file: it's reachable from the navigation tree (its doc-type folder Landing or a journey manifest entry).
 
@@ -86,7 +86,7 @@ Triggers when the change adds a new ADR or updates the `status` or `date` fields
 *See [`../canon/doc-types.md`](../canon/doc-types.md) § ADR.*
 
 - [ ] New ADR: uses a `status` / `date` header block (not a title/description block).
-- [ ] New ADR: filename follows `NNNNN-<slug>.md` with the next available sequence number; no number is re-used.
+- [ ] New ADR: filename follows `NNNNN-<slug>.md` with the next available sequence number; no number is reused.
 - [ ] Status update on an accepted ADR: only `status` and `date` fields changed — body is untouched.
 - [ ] Change of decision: a new ADR is written (not an edit to the existing body); the prior ADR's `status` is updated to `superseded by ADR-NNNNN` and its body is left unchanged.
 - [ ] Change of decision: the new ADR links to the prior (superseded) ADR in its `More Information` section.

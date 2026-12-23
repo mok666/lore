@@ -393,6 +393,9 @@ pub enum MoveStep {
     /// A move's final switch has failed and let go of the store locks, and its recovery has not
     /// yet begun.
     SwitchFailed,
+    /// Recovery in the background has waited between two attempts and not yet made the next one,
+    /// which it makes however the test answers.
+    Retry,
 }
 
 /// Where a task run under [`step_moves`] reports each step it reaches, with the sender a test
@@ -540,6 +543,29 @@ tokio::task_local! {
     static DRAIN_HOLD: Hold<()>;
     static IN_MEMORY_STORES_HOLD: Hold<()>;
     static IDENTITY_LOOKUP_HOLD: Hold<()>;
+    static CONNECTED_OPENS: ();
+}
+
+/// Runs `future`, each open of an instance it makes waiting for its connect to the remote, and for
+/// the revision service of the connection, before it goes on, so the call's later waits for either
+/// are ready when first polled. Tasks `future` spawns don't wait.
+pub fn open_connected<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    CONNECTED_OPENS.scope((), future)
+}
+
+/// Waits for `remote`, an open's connect, and for its connection's revision service, where the open
+/// runs under [`open_connected`].
+pub(crate) async fn opening_connected(
+    remote: &Result<crate::protocol::RemoteFuture, ProtocolError>,
+) {
+    if CONNECTED_OPENS.try_with(|()| ()).is_err() {
+        return;
+    }
+    if let Ok(connect) = remote
+        && let Ok(connection) = connect.clone().await
+    {
+        let _ = connection.ensure_revision_connected().await;
+    }
 }
 
 /// Runs `future`, stopping each FUSE unmount's drain it runs wherever the drain finds the inode
@@ -597,69 +623,70 @@ pub(crate) async fn looking_up_identity() {
     stop_where_held(&IDENTITY_LOOKUP_HOLD, ()).await;
 }
 
-/// A point of a commit where a commit of a repository held by [`hold_commit_reads`] stops.
+/// A point of a read of a repository's files where a read held by [`hold_reads`] stops.
 #[derive(Clone, Debug)]
-pub enum CommitStep {
-    /// The commit has found the file at this path in the working tree and not yet read it.
-    FileFound(crate::util::path::RelativePath),
+pub enum ReadStep {
+    /// A commit has found the file at this path in the working tree and not yet read it.
+    CommitFileFound(crate::util::path::RelativePath),
+    /// A patch has not yet read the side of its file that stands at this path.
+    PatchSide(crate::util::path::RelativePath),
 }
 
-/// Where a commit held by [`hold_commit_reads`] reports each step it reaches, with the sender a
-/// test answers on to let it go on. A dropped sender lets it go on.
-pub type CommitStepped =
-    tokio::sync::mpsc::UnboundedSender<(CommitStep, tokio::sync::oneshot::Sender<()>)>;
+/// Where a read held by [`hold_reads`] reports each step it reaches, with the sender a test answers
+/// on to let it go on. A dropped sender lets it go on.
+pub type ReadStepped =
+    tokio::sync::mpsc::UnboundedSender<(ReadStep, tokio::sync::oneshot::Sender<()>)>;
 
-/// The holds of commits tests make, each with its key, the repository it holds and where it
-/// reports.
-static COMMIT_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, CommitStepped)>> =
+/// The holds of reads tests make, each with its key, the repository it holds and where it reports.
+static READ_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, ReadStepped)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// How many holds [`COMMIT_HOLDS`] holds, read before the lock is taken.
-static COMMIT_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// How many holds [`READ_HOLDS`] holds, read before the lock is taken.
+static READ_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// The key of the next hold [`hold_commit_reads`] makes.
-static COMMIT_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
+/// The key of the next hold [`hold_reads`] makes.
+static READ_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
 
-/// Stops each commit of `repository` at every [`CommitStep`] it reaches, in any of its tasks, while
-/// the guard it answers lives: the step is sent on `reached` with a sender, on which the test
-/// answers to let the commit go on. Keyed by the repository, so tests with repositories of their
-/// own don't see each other's. Where several holds name one repository, the first one made gets
-/// the steps.
+/// Stops each read of the files of `repository` at every [`ReadStep`] it reaches, in any of its
+/// tasks, while the guard it answers lives: the step is sent on `reached` with a sender, on which
+/// the test answers to let the read go on. Keyed by the repository, so tests with repositories of
+/// their own don't see each other's. Where several holds name one repository, the first one made
+/// gets the steps.
 #[must_use]
-pub fn hold_commit_reads(repository: RepositoryId, reached: CommitStepped) -> CommitHeld {
-    let key = COMMIT_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
-    COMMIT_HOLDS
+pub fn hold_reads(repository: RepositoryId, reached: ReadStepped) -> ReadsHeld {
+    let key = READ_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
+    READ_HOLDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((key, repository, reached));
-    COMMIT_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
-    CommitHeld(key)
+    READ_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
+    ReadsHeld(key)
 }
 
-/// Ends a [`hold_commit_reads`] when dropped.
-pub struct CommitHeld(usize);
+/// Ends a [`hold_reads`] when dropped.
+pub struct ReadsHeld(usize);
 
-impl Drop for CommitHeld {
+impl Drop for ReadsHeld {
     fn drop(&mut self) {
-        let mut holds = COMMIT_HOLDS
+        let mut holds = READ_HOLDS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = holds.len();
         holds.retain(|(key, _, _)| *key != self.0);
         if holds.len() != held {
-            COMMIT_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
+            READ_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
 
-/// Stops this task at the step `step` builds, of a commit of `repository`, where a test holds its
-/// commits with [`hold_commit_reads`], until the test answers. The step is built only for a held
+/// Stops this task at the step `step` builds, of a read of the files of `repository`, where a test
+/// holds its reads with [`hold_reads`], until the test answers. The step is built only for a held
 /// repository.
-pub(crate) async fn commit_step(repository: RepositoryId, step: impl FnOnce() -> CommitStep) {
-    if COMMIT_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
+pub(crate) async fn read_step(repository: RepositoryId, step: impl FnOnce() -> ReadStep) {
+    if READ_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let reached = COMMIT_HOLDS
+    let reached = READ_HOLDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
@@ -671,5 +698,198 @@ pub(crate) async fn commit_step(repository: RepositoryId, step: impl FnOnce() ->
     let (answer, answered) = tokio::sync::oneshot::channel();
     if reached.send((step(), answer)).is_ok() {
         let _ = answered.await;
+    }
+}
+
+/// The arguments of a path-less context on `immutable_store` and `mutable_store`, of a new
+/// repository and instance, without a remote.
+pub fn default_repository_creation_args(
+    immutable_store: Arc<dyn ImmutableStore>,
+    mutable_store: Arc<dyn MutableStore>,
+) -> RepositoryContextCreationArgs {
+    RepositoryContextCreationArgs {
+        paths: None,
+        immutable_store,
+        mutable_store,
+        id: Context::from(uuid::Uuid::now_v7()).into(),
+        instance_id: InstanceId::generate(),
+        remote: Err(ProtocolError::from(NoRemote)),
+        filter: Arc::default(),
+        filesystem_provider: None,
+    }
+}
+
+/// Revisions built in memory and committed through the write token [`in_memory::token`].
+pub mod in_memory {
+    use std::sync::Arc;
+
+    use lore_base::types::Address;
+    use lore_base::types::BranchId;
+    use lore_base::types::Context;
+    use lore_base::types::Hash;
+    use lore_storage::ImmutableStore;
+    use lore_storage::MutableStore;
+    use lore_storage::hash::hash_string;
+
+    use crate::commit::commit_in_memory_revision;
+    use crate::lore::RepositoryId;
+    use crate::metadata::Metadata;
+    use crate::node::Node;
+    use crate::node::NodeFlags;
+    use crate::node::NodeID;
+    use crate::node::ROOT_NODE;
+    use crate::repository::InMemoryContext;
+    use crate::repository::RepositoryContext;
+    use crate::repository::RepositoryContextCreationArgs;
+    use crate::repository::RepositoryWriteToken;
+    use crate::state::Mark;
+    use crate::state::State;
+
+    struct Marker;
+    impl InMemoryContext for Marker {}
+    const MARKER: Marker = Marker;
+
+    /// The write token of the revisions built in memory.
+    pub fn token() -> RepositoryWriteToken {
+        RepositoryWriteToken::in_memory(&MARKER)
+    }
+
+    /// A path-less context on the stores as a new instance of the repository `id`, writing through
+    /// [`token`].
+    pub fn repository_in(
+        immutable: Arc<dyn ImmutableStore>,
+        mutable: Arc<dyn MutableStore>,
+        id: RepositoryId,
+    ) -> Arc<RepositoryContext> {
+        Arc::new(
+            RepositoryContext::new(RepositoryContextCreationArgs {
+                id,
+                ..super::default_repository_creation_args(immutable, mutable)
+            })
+            .with_write_token(token()),
+        )
+    }
+
+    /// A file named `name` of ten bytes, with a file id of its own.
+    pub fn file(name: &str) -> Node {
+        Node {
+            flags: NodeFlags::File.bits(),
+            mode: 0o644,
+            size: 10,
+            address: Address {
+                hash: Hash::from_u64(0x5a),
+                context: Context::from(uuid::Uuid::now_v7()),
+            },
+            name_hash: hash_string(name),
+            ..Default::default()
+        }
+    }
+
+    /// A new branch id.
+    pub fn branch_id() -> BranchId {
+        Context::from(uuid::Uuid::now_v7())
+    }
+
+    /// A link named `name` to the root of the revision `pin` of `link_repository`.
+    pub fn link_node(name: &str, link_repository: RepositoryId, pin: Hash) -> Node {
+        Node {
+            flags: NodeFlags::Link.bits(),
+            mode: 0o755,
+            name_hash: hash_string(name),
+            child: ROOT_NODE,
+            address: Address {
+                hash: pin,
+                context: Context::from(link_repository),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A revision of the repository `link_repository` holding a file at each of `names`.
+    pub async fn linked_revision_holding(
+        repository: &Arc<RepositoryContext>,
+        link_repository: RepositoryId,
+        names: &[&str],
+    ) -> Hash {
+        let linked = repository.to_link_context(link_repository).await;
+        let state = State::new();
+        for name in names {
+            add(&state, linked.clone(), ROOT_NODE, file(name), name).await;
+        }
+        commit(&linked, &state, Hash::default(), branch_id()).await
+    }
+
+    /// Adds `node` as `name` under `parent`, staged as an add. Every write verb marks its staged
+    /// action and dirties the ancestors, which is what the freeze walks; `node_add` alone leaves
+    /// neither.
+    pub async fn add(
+        state: &State,
+        repository: Arc<RepositoryContext>,
+        parent: NodeID,
+        node: Node,
+        name: &str,
+    ) -> NodeID {
+        add_staged(state, repository, parent, node, name, NodeFlags::StagedAdd).await
+    }
+
+    /// Adds `node` as `name` under `parent`, staged with `staged`, such as an add a merge takes
+    /// from its other side.
+    pub async fn add_staged(
+        state: &State,
+        repository: Arc<RepositoryContext>,
+        parent: NodeID,
+        node: Node,
+        name: &str,
+        staged: NodeFlags,
+    ) -> NodeID {
+        let node_id = state
+            .node_add(repository.clone(), parent, node, name)
+            .await
+            .expect("adding the node must succeed");
+        state
+            .node_mark(
+                &repository,
+                node_id,
+                Mark::staged_and_dirty(staged, NodeFlags::DirtyAdd),
+            )
+            .await
+            .expect("marking the addition must succeed");
+        node_id
+    }
+
+    /// Revision metadata naming `branch`.
+    pub fn metadata_on(branch: BranchId) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata
+            .set_branch(branch)
+            .expect("setting the branch must succeed");
+        metadata
+    }
+
+    /// Commits `state` on top of `current` on `branch`.
+    pub async fn commit(
+        repository: &Arc<RepositoryContext>,
+        state: &Arc<State>,
+        current: Hash,
+        branch: BranchId,
+    ) -> Hash {
+        commit_in_memory_revision(
+            repository.clone(),
+            &token(),
+            state.clone(),
+            metadata_on(branch),
+            current,
+            Hash::default(),
+            branch,
+        )
+        .await
+        .expect("committing the revision must succeed")
+    }
+
+    /// The state of `revision`.
+    pub async fn revision_state(repository: &Arc<RepositoryContext>, revision: Hash) -> Arc<State> {
+        State::deserialize(repository.clone(), revision)
+            .await
+            .expect("deserializing the revision must succeed")
     }
 }

@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use clap::Args;
 use clap::Subcommand;
-use lore::auth::LoreAuthUserInfoArgs;
 use lore::call_delegation::run_command;
 use lore::interface::Context;
 use lore::interface::FRAGMENT_SIZE_THRESHOLD;
@@ -43,18 +42,24 @@ use lore::interface::LoreRevisionSyncArgs;
 use lore::interface::LoreRevisionSyncFileEventData;
 use lore::interface::LoreRevisionSyncRevisionEventData;
 use lore::interface::LoreString;
+use lore::interface::Partition;
 use lore::interface::metadata;
 use lore::remote::command::LoreCommand;
 use lore::revision;
 use lore::revision::LoreRevisionFindArgs;
+use lore_base::types::parse_repository_id;
 use parking_lot::Mutex;
 
+use super::file::FileDiffPatchArgs;
+use super::file::print_file_diff;
 use super::file::print_metadata;
 use super::file::user_ids_from_metadata;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::commands::auth;
 use crate::config::config;
+use crate::eprintln;
 use crate::pager::Pager;
 use crate::print;
 use crate::println;
@@ -160,6 +165,10 @@ pub struct RevisionInfoArgs {
     /// Show file metadata information
     #[clap(long, action)]
     metadata: bool,
+    /// Read the revision in the repository with this ID, through this instance. In another
+    /// repository, a revision that names no branch, or no revision, is taken on its default branch
+    #[clap(long, value_name = "id", value_parser = parse_repository_id)]
+    repository_id: Option<Partition>,
 }
 
 #[derive(Args)]
@@ -252,9 +261,13 @@ pub struct RevisionDiffArgs {
     #[clap(long)]
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Subcommand)]
@@ -369,7 +382,8 @@ pub struct RevisionCherryPickTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -442,7 +456,8 @@ pub struct RevisionRevertTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     pub paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     pub targets: Option<String>,
 }
@@ -678,6 +693,7 @@ pub fn handle_revision_info(globals: LoreGlobalArgs, args: &RevisionInfoArgs) ->
         revision: LoreString::from(&args.revision),
         delta: args.delta.into(),
         metadata: args.metadata.into(),
+        repository: args.repository_id.unwrap_or_default(),
     };
 
     enum SearchHighlight {
@@ -727,7 +743,13 @@ pub fn handle_revision_info(globals: LoreGlobalArgs, args: &RevisionInfoArgs) ->
         return info_result;
     }
 
-    let display_path = util::cwd_relativizer(&globals);
+    // The CLI doesn't know the instance's own ID, so any `--repository-id` prints paths relative to
+    // the root of the repository read: another repository's paths are not in the working tree.
+    let display_path: Box<dyn Fn(&str) -> String> = if args.repository_id.is_some() {
+        Box::new(str::to_string)
+    } else {
+        Box::new(util::cwd_relativizer(&globals))
+    };
 
     let auth_data = resolve_revision_user_ids(globals, info_entry_data.clone());
 
@@ -1137,7 +1159,7 @@ fn resolve_layer_messages(
         let valid_paths = configured_layers.lock().clone();
         for path in layer_paths.iter() {
             if !valid_paths.iter().any(|p| p == path.as_str()) {
-                println!(
+                eprintln!(
                     "{}Error: --layer-message path '{}' does not match any configured layer{}",
                     CommonStyles::FAILURE,
                     path.as_str(),
@@ -1182,7 +1204,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
     let progress_bar = ProgressBar::new(0);
 
     let commit_entry_data_clone = commit_entry_data.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::RevisionCommitBegin(_data) => {
                 if dry_run {
@@ -1274,7 +1298,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
 
     // If the revision commit returned an error then don't bother resolving usernames
     if commit_result != 0 {
-        println!("{}Commit failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        if !formatted {
+            println!("{}Commit failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        }
         return commit_result;
     }
 
@@ -1300,6 +1326,7 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
 }
 
 pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let histogram = Arc::new(Mutex::new(ChunkSizeHistogram::default()));
 
     let amend_args = LoreRevisionAmendArgs {
@@ -1310,7 +1337,9 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
         Arc::new(Mutex::new(Vec::default()));
 
     let amended_entry_data_clone = amended_entry_data.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::RevisionCommitRevision(data) => {
                 store_commit_data(data, amended_entry_data_clone.clone());
@@ -1331,11 +1360,17 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
             .with_defaults(),
     ));
 
+    if dry_run && !formatted {
+        println!("Previewing amend of the current revision");
+    }
+
     let amend_result = run_command(globals.clone(), amend_args.into(), callback) as u8;
 
     // If the revision amend returned an error then don't bother resolving usernames
     if amend_result != 0 {
-        println!("{}Amend failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        if !formatted {
+            println!("{}Amend failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        }
         return amend_result;
     }
 
@@ -1344,7 +1379,16 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
     let describe_entry_data = amended_entry_data.lock();
     for entry in describe_entry_data.iter() {
         entry.print_description(Some(&auth_data));
-        println!("{}Amend succeeded{}", CommonStyles::SUCCESS, anstyle::Reset);
+        println!(
+            "{}{}{}",
+            CommonStyles::SUCCESS,
+            if dry_run {
+                "Dry-run amend succeeded"
+            } else {
+                "Amend succeeded"
+            },
+            anstyle::Reset
+        );
         println!();
     }
 
@@ -1555,6 +1599,10 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
         revision_source: LoreString::from(&args.source),
         revision_target: LoreString::from(&args.target),
         paths,
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
 
     let _pager = Pager::new();
@@ -1583,6 +1631,12 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
                     );
                 }
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -2339,7 +2393,7 @@ pub fn handle_revision_metadata_set(globals: LoreGlobalArgs, args: &RevisionMeta
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;
@@ -2549,39 +2603,7 @@ fn resolve_revision_user_ids(
     }
 
     let user_ids: Vec<LoreString> = user_ids.iter().map(LoreString::from).collect();
-
-    let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids),
-    };
-
-    let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
-
-    let auth_data_clone = auth_data.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::AuthUserInfo(data) => {
-                auth_data_clone
-                    .lock()
-                    .insert(data.id.to_string(), data.name.to_string());
-            }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
-
-    let result = run_command(globals, auth_args.into(), callback) as u8;
-
-    // If there was an error resolving names, don't bother doing anything else
-    if result != 0 {
-        return HashMap::default();
-    }
-
-    match Arc::try_unwrap(auth_data) {
-        Ok(auth_data) => auth_data.into_inner(),
-        Err(_) => HashMap::default(),
-    }
+    auth::resolve_user_ids(globals, user_ids)
 }
 
 /// Resolve a revision hash to the name of the branch the revision was
@@ -2628,6 +2650,7 @@ fn fetch_branch_id_for_revision(globals: LoreGlobalArgs, revision: Hash) -> Opti
         revision: LoreString::from(revision.to_string()),
         delta: 0,
         metadata: 0,
+        repository: Partition::default(),
     };
 
     let captured: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));

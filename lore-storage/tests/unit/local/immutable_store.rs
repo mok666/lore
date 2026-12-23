@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::Address;
 use lore_storage::Context;
 use lore_storage::Fragment;
@@ -62,6 +63,131 @@ fn write_bucket_file(path: &Path, version: u32) {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(entry.as_bytes());
     std::fs::write(path, bytes).unwrap();
+}
+
+/// A store reopened from disk under `dir`, holding one payload written before it was flushed and
+/// closed, with that payload's address.
+async fn a_reopened_store_holding(
+    dir: &Path,
+    partition: Partition,
+    payload: &[u8],
+) -> (Arc<LocalImmutableStore>, Address) {
+    let settings = || ImmutableStoreSettings {
+        flush_delay_seconds: 3600,
+        ..client_settings()
+    };
+    let address = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+            .await
+            .expect("store opens");
+        let address = put_payload(&store, partition, Context::default(), payload, false).await;
+        let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
+        dyn_store
+            .flush(FlushOptions::default())
+            .await
+            .expect("the flush");
+        address
+    };
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+        .await
+        .expect("store reopens");
+    (store, address)
+}
+
+/// A read from a store reopened from disk loads the payload's bucket, an index load, at top
+/// priority on the syscall pool, both under no scope and inside a high-priority one, as a large
+/// file's write is. The payload's own read takes a read's high priority.
+#[tokio::test]
+async fn a_bucket_load_queues_at_top_priority_under_any_scope() {
+    use lore_io::pool::scope::Priority;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    for scoped in [false, true] {
+        let dir = lore_base::test_util::TempDir::new("is_index_priority_");
+        let partition = Partition::from([9u8; 16]);
+        let payload = b"a payload read back through its bucket".to_vec();
+        let (store, address) = a_reopened_store_holding(dir.path(), partition, &payload).await;
+        let before = lore_io::pool::queued_on_this_thread();
+
+        let read = store.clone().get(partition, address);
+        let read = if scoped {
+            lore_io::high_priority(read).await
+        } else {
+            read.await
+        };
+
+        let (_fragment, read) = read
+            .and_then(lore_storage::store_types::StoreGetData::into_payload)
+            .expect("the payload reads back");
+        assert_eq!(read.as_ref(), payload.as_slice());
+        let reads = lore_io::pool::queued_on_this_thread().since(before).reads;
+        assert!(
+            reads[Priority::Top.index()] >= 1,
+            "scoped {scoped}: the bucket load queued no read at top"
+        );
+        assert!(
+            reads[Priority::High.index()] >= 1,
+            "scoped {scoped}: the payload read queued no read at high"
+        );
+        assert_eq!(
+            reads[Priority::Normal.index()],
+            0,
+            "scoped {scoped}: a read at normal"
+        );
+    }
+}
+
+/// A payload fetched from the remote and stored locally inside a top-priority scope, as a block
+/// load stores the block it fetched, is written at top priority.
+#[tokio::test]
+async fn a_fetch_stored_inside_a_top_priority_scope_writes_at_top() {
+    use lore_io::pool::scope::Priority;
+
+    let dir = lore_base::test_util::TempDir::new("is_fetch_store_priority_");
+    let store: Arc<dyn lore_storage::immutable_store::ImmutableStore> =
+        LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
+            .await
+            .expect("store opens");
+    let partition = Partition::from([7u8; 16]);
+    let content = Bytes::from_static(b"a revision state block the remote serves");
+    let fragment = Fragment {
+        flags: FragmentFlags::PayloadRevisionState.bits(),
+        size_payload: content.len() as u32,
+        size_content: content.len() as u64,
+    };
+    let address = Address {
+        hash: hash::hash_slice(&content),
+        context: Context::default(),
+    };
+    lore_storage::test_util::serve_remote(address, fragment, content.clone());
+    let session = crate::store_fixture::stand_in_session();
+    let before = lore_io::pool::queued_on_this_thread();
+
+    let (_fragment, read) = lore_io::top_priority(lore_storage::read::load_fragment(
+        store.clone(),
+        partition,
+        address,
+        lore_storage::options::ReadOptions::default(),
+        session,
+    ))
+    .await
+    .expect("the fetch");
+
+    assert_eq!(read, content);
+    assert!(
+        store
+            .clone()
+            .get(partition, address)
+            .await
+            .is_ok_and(|found| found.into_payload().is_ok()),
+        "the fetch was stored"
+    );
+    let writes = lore_io::pool::queued_on_this_thread().since(before).writes;
+    assert!(
+        writes[Priority::Top.index()] >= 1,
+        "the store's write queued no write at top"
+    );
+    assert_eq!(writes[Priority::Normal.index()], 0, "a write at normal");
 }
 
 /// A bucket larger than [`BUCKET_HEAD_READ`] does not fit the head the composite open
@@ -5150,6 +5276,67 @@ async fn invalidating_a_group_takes_the_surveyed_levels_and_clears_its_flags() {
     assert_eq!(group.bucket_count.load(atomic::Ordering::Relaxed), 64);
     assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
     assert_eq!(group.serialize_version.load(atomic::Ordering::Relaxed), 7);
+}
+
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_open_");
+    let directory = dir.to_path_buf().join("immutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (opened, sites) = cancelled_at_its_first_wait(LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        quiet_settings(),
+    ))
+    .await;
+    assert!(matches!(
+        opened,
+        Err(LocalImmutableStoreError::Cancelled(_))
+    ));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+            .await
+            .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_span_");
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+        .await
+        .unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("immutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
 }
 
 /// **A write inside a span keeps the flock past the span until it is flushed.** The

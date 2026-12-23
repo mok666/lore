@@ -10,6 +10,7 @@ use super::NodeNotFound;
 use super::State;
 use super::StateError;
 use crate::link::LinkedState;
+use crate::node::NodeIDExt;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 
@@ -22,6 +23,9 @@ use crate::util::path::RelativePath;
 pub struct FoundNode {
     link: NodeLink,
     held: Option<LinkedState>,
+    /// The length of the searched path below the mount of the link `held` comes from, with the
+    /// separator before it.
+    below_mount: u32,
 }
 
 impl Default for FoundNode {
@@ -29,6 +33,7 @@ impl Default for FoundNode {
         Self {
             link: NodeLink::invalid(),
             held: None,
+            below_mount: 0,
         }
     }
 }
@@ -43,14 +48,20 @@ impl FoundNode {
                 revision: state.revision(),
             },
             held: None,
+            below_mount: 0,
         }
     }
 
-    /// This node, held by `linked` unless a link further in holds it.
-    pub(super) fn or_held(self, linked: LinkedState) -> Self {
+    /// This node, found at `rest` below the mount of a link whose tree is `linked`. A node a link
+    /// further in holds keeps that link.
+    pub(super) fn or_held(self, linked: LinkedState, rest: &str) -> Self {
+        if self.held.is_some() {
+            return self;
+        }
         Self {
             link: self.link,
-            held: self.held.or(Some(linked)),
+            held: Some(linked),
+            below_mount: rest.len() as u32 + 1,
         }
     }
 
@@ -67,6 +78,13 @@ impl FoundNode {
     /// Whether the lookup crossed a link to reach the node.
     pub fn crossed_link(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// The mount of the innermost link the lookup crossed, as a prefix of `path`, the path it
+    /// searched. `None` where it crossed none.
+    pub fn mount<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let mount_len = path.len().checked_sub(self.below_mount as usize)?;
+        self.held.as_ref().and(path.get(..mount_len))
     }
 
     /// The node in the tree searched, `None` where the lookup found none or crossed a link to
@@ -154,5 +172,23 @@ impl State {
             Some((repository, state)) => state.node(repository.clone(), found.link.node).await,
             None => self.node(repository, found.link.node).await,
         }
+    }
+
+    /// The node this state of `repository` holds at `path`, with its id, `None` where it holds
+    /// none there or reaches one only through a link.
+    pub(crate) async fn own_node_at(
+        &self,
+        repository: Arc<RepositoryContext>,
+        path: &str,
+    ) -> Result<Option<(NodeID, Node)>, StateError> {
+        let found = match self.locate_node(repository.clone(), path).await {
+            Ok(found) => found,
+            Err(err) if err.is_node_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(id) = found.own_node().filter(NodeIDExt::is_valid_node_id) else {
+            return Ok(None);
+        };
+        Ok(Some((id, self.node(repository, id).await?)))
     }
 }

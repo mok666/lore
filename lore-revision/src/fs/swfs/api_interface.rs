@@ -21,6 +21,7 @@ pub use reads::answer_each;
 use swfs_api::SWFSHandle;
 
 use crate::event::LoreErrorDetail;
+use crate::fs::prefetch::PrefetchTasks;
 use crate::fs::swfs::file::SwfsFileArray;
 use crate::fs::swfs::frozen_files::FrozenFile;
 use crate::fs::swfs::handle_gate::HandleGate;
@@ -30,6 +31,7 @@ use crate::fs::swfs::mount_resources::SwfsExecutionToken;
 use crate::fs::swfs::operation_lock::OperationGuard;
 use crate::fs::swfs::operation_lock::OperationLock;
 use crate::fs::swfs::paths::RelativePathKey;
+use crate::global::SwfsSettings;
 use crate::service_state::ServiceStateImpl;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -66,6 +68,9 @@ pub struct SwfsInterface {
     failed_thaw: parking_lot::Mutex<Option<SwfsFileArray>>,
     #[allow(unused)]
     resources: MountResources,
+    /// The background warm-ups running on the mount, which closing it cancels. Here and not in
+    /// the resources, which the futures that mount an instance hold by value.
+    prefetch: PrefetchTasks,
 }
 
 /// The SWFS handle, for one use of it. [`SwfsInterface::close`] waits for the guard to be
@@ -104,6 +109,11 @@ impl SwfsInterface {
         self.operation_lock.acquire().await
     }
 
+    /// The background warm-ups running on the mount.
+    pub fn prefetch_tasks(&self) -> &PrefetchTasks {
+        &self.prefetch
+    }
+
     /// The handle as a key for finding this interface from an SWFS callback. It is never passed
     /// to SWFS, so it stays valid after the mount closes, to remove the entry it keys.
     pub fn lookup_key(&self) -> WrappedHandle {
@@ -135,6 +145,7 @@ impl SwfsInterface {
             handle: WrappedHandle::new(std::ptr::null_mut()),
             gate,
             resources,
+            prefetch: PrefetchTasks::default(),
             operation_lock: OperationLock::default(),
             failed_thaw: parking_lot::Mutex::new(None),
         })
@@ -238,7 +249,10 @@ impl SwfsInterface {
     ) -> Result<OperationGuard, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
-    pub fn mount(_resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+    pub fn mount(
+        _resources: MountResources,
+        _settings: &SwfsSettings,
+    ) -> Result<Arc<Self>, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
     pub fn frozen_files(&self) -> Result<Vec<FrozenFile>, SwfsInterfaceError> {
@@ -263,6 +277,7 @@ impl SwfsInterface {
 
     /// Close the mount. Does nothing if it is already closed.
     pub fn close(&self) {
+        self.prefetch.stop();
         self.gate.close(|| {});
     }
 
@@ -577,23 +592,6 @@ mod swfs_impl {
             written_paths: &DashSet<RelativePathKey>,
             removals: &ThawRemovals,
         ) -> Result<DescribedThaw, SwfsWorkError> {
-            let file_time: u64;
-            #[cfg(target_os = "windows")]
-            {
-                let mut windows_file_time = windows_sys::Win32::Foundation::FILETIME::default();
-                unsafe {
-                    windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(
-                        std::ptr::from_mut(&mut windows_file_time),
-                    );
-                }
-                file_time = ((windows_file_time.dwHighDateTime as u64) << 32)
-                    + windows_file_time.dwLowDateTime as u64;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                file_time = 0;
-            }
-
             self.resources.modified().begin_thaw();
             self.resources.update_state(token).await?;
             let served = self.resources.served_tree();
@@ -648,7 +646,6 @@ mod swfs_impl {
                     removals,
                     &self.resources.take_removed_below_mounts(),
                     written_paths,
-                    file_time,
                 )
                 .await?;
                 named = described;
@@ -674,11 +671,34 @@ mod swfs_impl {
             )
         }
 
-        /// Threads SWFS makes its `read_file`, `read_files` and `fill_dir_begin` callbacks on, and
-        /// directories whose files it fetches at once. 64 is the most SWFS takes of either.
-        const SWFS_CALLBACK_THREADS: c_int = 64;
+        /// What a mount asks of SWFS as `settings` say, in an `SWFSInit` whose other fields are
+        /// zero, which leaves each of them off.
+        #[lore_macro::test_pub]
+        fn init_of(settings: &SwfsSettings) -> SWFSInit {
+            SWFSInit {
+                num_write_threads: settings.num_write_threads,
+                num_callback_threads: settings.num_callback_threads,
+                read_files: if settings.read_files {
+                    Some(swfs_c_read_files)
+                } else {
+                    None
+                },
+                prefetch_mode: settings.prefetch_mode,
+                prefetch_max_jobs: settings.prefetch_max_jobs,
+                prefetch_spread: c_int::from(settings.prefetch_spread),
+                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
+                // mount's record of the listings SWFS holds, which says what a thaw describes,
+                // doesn't match what SWFS keeps: a sync that shrinks a file nobody has listed
+                // leaves the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
+                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+            }
+        }
 
-        pub fn mount(resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+        /// Mounts `resources` through SWFS, asking of it what `settings` say.
+        pub fn mount(
+            resources: MountResources,
+            settings: &SwfsSettings,
+        ) -> Result<Arc<Self>, SwfsInterfaceError> {
             let mut init = SWFSInit {
                 name: resources.name_nul_terminated.as_ptr(),
                 write_dir: resources.write_path_nul_terminated.as_ptr(),
@@ -693,25 +713,7 @@ mod swfs_impl {
                     notify_move: Some(swfs_c_notify_move),
                     notify_delete: Some(swfs_c_notify_delete),
                 },
-                // SWFS takes anything below 1 as 1, writing synchronously; 2 was its default before
-                // it said so.
-                num_write_threads: 2,
-                // For a remote that is slow to answer (`swfs.h`). Callbacks run on threads of
-                // their own, so one that waits on the remote holds up neither SWFS's work thread
-                // nor its data writes. SWFS asks for a directory's small files when the first of
-                // them is read (`prefetch_mode`), with those of the directories beside it once a
-                // second directory is read from (`prefetch_spread`).
-                //
-                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
-                // mount's record of the listings SWFS holds, which says what a thaw describes, no
-                // longer matched what SWFS kept: a sync that shrank a file nobody had listed left
-                // the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
-                num_callback_threads: Self::SWFS_CALLBACK_THREADS,
-                read_files: Some(swfs_c_read_files),
-                prefetch_mode: 1,
-                prefetch_max_jobs: Self::SWFS_CALLBACK_THREADS,
-                prefetch_spread: 1,
-                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+                ..Self::init_of(settings)
             };
 
             unsafe {
@@ -735,6 +737,7 @@ mod swfs_impl {
                 operation_lock: OperationLock::default(),
                 failed_thaw: parking_lot::Mutex::new(None),
                 resources,
+                prefetch: PrefetchTasks::default(),
             });
             Ok(this)
         }
@@ -812,6 +815,8 @@ mod swfs_impl {
         /// end, however long they take, and every caller returns only after it is closed. Must
         /// not be called while holding a [`SwfsHandleGuard`].
         pub fn close(&self) {
+            // A warm-up fetches for a mount that is going away, and holds the interface.
+            self.prefetch.stop();
             self.gate.close(|| {
                 // Paired with the lines around `swfsInit` in `mount`.
                 let handle = self.handle.handle();

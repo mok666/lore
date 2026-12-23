@@ -27,6 +27,7 @@ use lore_proto::lore::repository::v1::ScopeGetResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
+use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -39,6 +40,7 @@ use super::repository_get;
 use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
+use super::repository_rename;
 use super::scope_archive;
 use super::scope_create;
 use super::scope_get;
@@ -49,6 +51,7 @@ use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
+use crate::lock::causal::CausalStore;
 
 type RepositoryListStream =
     Pin<Box<dyn Stream<Item = Result<RepositoryListResponse, Status>> + Send + 'static>>;
@@ -73,12 +76,19 @@ pub struct LoreRepositoryV1Service {
     registry: RepositoryRegistry,
     authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    notification_sender: Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: Arc<HookDispatcher>,
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
     instrument_provider: RepositoryServiceInstrumentProvider,
+    /// The causal lock store, where the server's lock-store mode builds one.
+    #[expect(
+        dead_code,
+        reason = "held for the scope handlers that read the causal lock store"
+    )]
+    causal_lock_store: Option<CausalStore>,
 }
 
 impl LoreRepositoryV1Service {
@@ -87,22 +97,26 @@ impl LoreRepositoryV1Service {
         registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        notification_sender: Arc<dyn NotificationSender>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         hook_dispatcher: Arc<HookDispatcher>,
         forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
         rpc_timeout: Duration,
+        causal_lock_store: Option<CausalStore>,
     ) -> Self {
         Self {
             registry,
             authorizer,
             repository_catalog,
+            notification_sender,
             immutable_store,
             mutable_store,
             hook_dispatcher,
             forwarded_requests,
             rpc_timeout,
             instrument_provider: RepositoryServiceInstrumentProvider,
+            causal_lock_store,
         }
     }
 }
@@ -148,11 +162,21 @@ impl RepositoryService for LoreRepositoryV1Service {
 
     async fn repository_rename(
         &self,
-        _request: Request<RepositoryRenameRequest>,
+        request: Request<RepositoryRenameRequest>,
     ) -> Result<Response<RepositoryRenameResponse>, Status> {
-        Err(Status::unimplemented(
-            "lore.repository.v1.RepositoryService.RepositoryRename not yet implemented",
-        ))
+        timeout_grpc(
+            self.rpc_timeout,
+            repository_rename::handler(
+                request,
+                &self.registry,
+                &self.authorizer,
+                &self.notification_sender,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
     }
 
     async fn repository_get(

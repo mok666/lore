@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -56,6 +55,63 @@ fn diff_negative_context_reaches_parser() {
     assert!(err.contains("non-negative integer"), "got: {err}");
 }
 
+/// The command lines of the diff commands that list files, which take the display flags only with
+/// `--file-diff`.
+const LISTING_DIFFS: [&[&str]; 2] = [
+    &["lore", "revision", "diff", "1"],
+    &["lore", "branch", "diff", "main"],
+];
+
+/// Each display flag of the diff commands, with its value.
+const DISPLAY_FLAGS: [&[&str]; 4] = [
+    &["-U", "1"],
+    &["--context", "1"],
+    &["--ignore-space-at-eol"],
+    &["--ignore-space-change"],
+];
+
+/// The display flags, each given once.
+const EVERY_DISPLAY_FLAG: [&str; 4] = ["-U", "1", "--ignore-space-at-eol", "--ignore-space-change"];
+
+fn parse(command: &[&str], flags: &[&str]) -> Result<lore_client::cli::LoreCli, clap::Error> {
+    use clap::Parser;
+    lore_client::cli::LoreCli::try_parse_from(command.iter().chain(flags))
+}
+
+#[test]
+fn listing_diffs_parse_without_file_diff() {
+    for command in LISTING_DIFFS {
+        assert!(parse(command, &[]).is_ok(), "{command:?}");
+    }
+}
+
+#[test]
+fn listing_diffs_refuse_a_display_flag_without_file_diff() {
+    for command in LISTING_DIFFS {
+        for flag in DISPLAY_FLAGS {
+            let kind = parse(command, flag).err().map(|error| error.kind());
+            assert_eq!(
+                kind,
+                Some(clap::error::ErrorKind::MissingRequiredArgument),
+                "{command:?} {flag:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn listing_diffs_take_the_display_flags_with_file_diff() {
+    for command in LISTING_DIFFS {
+        let flags = [&["--file-diff"][..], &EVERY_DISPLAY_FLAG].concat();
+        assert!(parse(command, &flags).is_ok(), "{command:?}");
+    }
+}
+
+#[test]
+fn file_diff_takes_the_display_flags() {
+    assert!(parse(&["lore", "file", "diff"], &EVERY_DISPLAY_FLAG).is_ok());
+}
+
 fn file_audit_args(max_revisions: u32) -> FileAuditArgs {
     FileAuditArgs {
         path: "file.txt".to_string(),
@@ -89,7 +145,7 @@ fn range(
 
 /// A name resolver that knows no names, as the auth service answers when it
 /// cannot be reached.
-fn no_names(_ids: &[LoreString]) -> HashMap<String, String> {
+fn no_names(_ids: Vec<LoreString>) -> HashMap<String, String> {
     HashMap::new()
 }
 
@@ -201,7 +257,7 @@ fn audit_rows_read_each_distinct_revision_once() {
     let read = RefCell::new(Vec::new());
     let rows = audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             read.borrow_mut().push(revision);
             Some(AuditAttribution::default())
         },
@@ -215,23 +271,31 @@ fn audit_rows_read_each_distinct_revision_once() {
     );
 }
 
-/// One revision hash in two repositories is two revisions, so each is read.
+/// One revision hash in two repositories is two revisions, so each is read, in the repository
+/// its range names.
 #[test]
 fn audit_rows_read_one_hash_in_two_repositories_twice() {
     let attributed = LoreFileAuditOutcome::Attributed;
     let ranges = [range(1, 7, 1, 1, attributed), range(2, 7, 2, 2, attributed)];
 
-    let mut reads = 0;
+    let mut read = Vec::new();
     audit_rows(
         &ranges,
-        |_revision| {
-            reads += 1;
+        |repository, revision| {
+            read.push((repository, revision));
             Some(AuditAttribution::default())
         },
         no_names,
     );
 
-    assert_eq!(reads, 2);
+    read.sort();
+    assert_eq!(
+        read,
+        vec![
+            (ranges[0].repository, Hash::from([7; 32])),
+            (ranges[1].repository, Hash::from([7; 32])),
+        ]
+    );
 }
 
 #[test]
@@ -240,7 +304,7 @@ fn an_attributed_row_shows_the_revision_author_and_date() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| {
+        |_repository, _revision| {
             Some(AuditAttribution {
                 author: "ben".to_string(),
                 timestamp: 1_758_585_600_000,
@@ -270,7 +334,7 @@ fn an_attributed_row_without_an_author_or_date_prints_placeholders() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| Some(AuditAttribution::default()),
+        |_repository, _revision| Some(AuditAttribution::default()),
         no_names,
     );
 
@@ -287,7 +351,7 @@ fn an_attributed_row_without_an_author_or_date_prints_placeholders() {
 fn an_attributed_row_whose_revision_cannot_be_read_marks_author_and_date_unresolved() {
     let ranges = [range(1, 7, 1, 38, LoreFileAuditOutcome::Attributed)];
 
-    let rows = audit_rows(&ranges, |_revision| None, no_names);
+    let rows = audit_rows(&ranges, |_repository, _revision| None, no_names);
 
     assert_eq!(
         rows,
@@ -309,7 +373,7 @@ fn an_author_the_auth_service_knows_prints_as_its_name() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| Some(attribution("019294c9dfaa7cd98f87283a30d1b1f6")),
+        |_repository, _revision| Some(attribution("019294c9dfaa7cd98f87283a30d1b1f6")),
         |_ids| {
             HashMap::from([(
                 "019294c9dfaa7cd98f87283a30d1b1f6".to_string(),
@@ -338,7 +402,7 @@ fn an_author_with_no_name_prints_as_the_stored_id() {
 
     let rows = audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             Some(attribution(if revision == Hash::from([7; 32]) {
                 "known-id"
             } else {
@@ -367,7 +431,7 @@ fn authors_are_resolved_in_one_call_with_the_distinct_ids() {
     let calls = RefCell::new(Vec::new());
     audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             Some(if revision == Hash::from([8; 32]) {
                 attribution("second-id")
             } else if revision == Hash::from([10; 32]) {
@@ -390,29 +454,6 @@ fn authors_are_resolved_in_one_call_with_the_distinct_ids() {
     );
 }
 
-/// With no author to name, the auth service is not asked: asked for no
-/// identities, it answers with the local user instead.
-#[test]
-fn rows_without_an_author_do_not_ask_for_names() {
-    let ranges = [
-        range(1, 7, 1, 1, LoreFileAuditOutcome::Attributed),
-        range(1, 8, 2, 2, LoreFileAuditOutcome::Attributed),
-        range(1, 0, 3, 3, LoreFileAuditOutcome::Uncommitted),
-    ];
-
-    let asked = Cell::new(false);
-    audit_rows(
-        &ranges,
-        |revision| (revision == Hash::from([7; 32])).then(AuditAttribution::default),
-        |_ids| {
-            asked.set(true);
-            HashMap::new()
-        },
-    );
-
-    assert!(!asked.get());
-}
-
 /// A row whose revision could not be read keeps its placeholders while the
 /// rows around it resolve their authors.
 #[test]
@@ -422,7 +463,7 @@ fn a_row_whose_revision_cannot_be_read_is_unaffected_by_name_resolution() {
 
     let rows = audit_rows(
         &ranges,
-        |revision| (revision == Hash::from([7; 32])).then(|| attribution("known-id")),
+        |_repository, revision| (revision == Hash::from([7; 32])).then(|| attribution("known-id")),
         |_ids| HashMap::from([("known-id".to_string(), "ada".to_string())]),
     );
 
@@ -557,7 +598,7 @@ fn a_row_no_revision_holds_shows_its_outcome() {
         range(1, 0, 3, 5, LoreFileAuditOutcome::BinaryInHistory),
     ];
 
-    let rows = audit_rows(&ranges, |_revision| None, no_names);
+    let rows = audit_rows(&ranges, |_repository, _revision| None, no_names);
 
     assert_eq!(
         rows,

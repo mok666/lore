@@ -3,6 +3,7 @@
 use std::sync::Weak;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_credential::UserInfo;
 use lore_credential::domain_from_url_or_url;
 use lore_credential::insecure_decode_token;
@@ -19,6 +20,7 @@ use lore_transport::ProtocolError;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::auth::authentication;
 use lore_transport::auth::authentication::Selected;
+use lore_transport::auth::exchange::forget_refusals;
 use tokio::time::Instant;
 use tokio::time::sleep;
 use tokio::time::timeout_at;
@@ -46,6 +48,7 @@ use crate::lore_info;
 
 #[error_set]
 pub enum LoginError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -61,6 +64,7 @@ pub enum LoginError {
 
 #[error_set]
 pub enum InteractiveLoginError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -157,6 +161,7 @@ async fn store_authentication(
         )
         .await
         .forward::<LoginError>("storing user token")?;
+        forget_refusals(&user_info.id).await;
     }
 
     Ok(user_info)
@@ -236,6 +241,7 @@ pub(crate) async fn with_token(
                 )
                 .await
                 .forward::<LoginError>("storing user token")?;
+                forget_refusals(&user_info.id).await;
             }
 
             user_info
@@ -421,6 +427,7 @@ pub async fn interactive(
         )
         .await
         .forward::<InteractiveLoginError>("storing user token")?;
+        forget_refusals(&authn.user_id).await;
     }
 
     let Some(mut user_info) = lore_credential::user_info(

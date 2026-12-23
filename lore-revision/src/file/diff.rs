@@ -3,12 +3,16 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use lore_base::lore_spawn;
+use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_error_set::prelude::*;
 use serde::Serialize;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::branch;
 use crate::change;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
@@ -17,6 +21,7 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
+use crate::infer::DIFFABLE_HEAD;
 use crate::infer::infer_is_diffable_by_slice;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
@@ -29,6 +34,7 @@ use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::revision;
 use crate::state;
+use crate::state::NodeMapping;
 use crate::state::State;
 use crate::util::collect_stream::collect_stream_with_summary;
 use crate::util::encoding::decode_text_for_display;
@@ -120,11 +126,27 @@ pub struct DiffOptions {
 /// Only the target of a diff against the working tree reads from the tree, so an operation is
 /// opened for the output of such a diff alone and not around the whole of it: calculating the
 /// changes against the filesystem opens one of its own, and a filesystem holds one at a time.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy)]
-enum DiffSide<'a> {
+pub(crate) enum DiffSide<'a> {
     Revision(&'a Arc<State>),
     Working(&'a Arc<InstanceOperationImpl>),
 }
+
+/// The names the labels of a three-way diff's conflicts give its two sides.
+#[derive(Clone, Copy)]
+pub(crate) struct Diff3SideNames {
+    /// The name of the side read from the source state.
+    pub(crate) source: &'static str,
+    /// The name of the side read from the target.
+    pub(crate) target: &'static str,
+}
+
+/// The names the labels of a three-way file diff's conflicts give its sides.
+const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
+    source: "source",
+    target: "target",
+};
 
 impl<'a> DiffSide<'a> {
     /// The revision the side reads from, and `None` for the working tree, which names none.
@@ -407,7 +429,7 @@ async fn file_diff3(
         source_branch,
         revision_source,
         None,
-        true, // include_same: surface auto-resolved files in changes
+        false,
         false,
     ))
     .await
@@ -436,6 +458,7 @@ async fn file_diff3(
             &state_base,
             &diff_result.conflicts,
             &paths,
+            &SIDE_NAMES,
             options,
         )
         .await
@@ -454,9 +477,15 @@ async fn file_diff3(
 
 /// Emit diffs for non-conflicting changes in diff3 mode.
 ///
-/// If only the target branch modified a file, emits a base-to-target diff.
-/// If both branches modified it without conflict, merges and diffs source to merge result.
-async fn emit_diff3_changes(
+/// `changes` come from a three-way diff whose target revision `state_source` is and whose source
+/// `target` reads, and each side is read from the node its change holds, through the operation by
+/// its path where `target` is the working tree. A side marked as one in the target revision is
+/// read from its node and labelled with `state_source`. A change of the side `target` reads gets the patch from its `from`
+/// side, the base or the target revision's node where it stands on one, to its `to` side. A change
+/// of the target revision's own, which merging leaves as it is, gets no patch, and nor does a
+/// change whose `to` side stands on the target revision's node, but for a move.
+#[lore_macro::test_pub]
+pub(crate) async fn emit_diff3_changes(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
@@ -466,28 +495,44 @@ async fn emit_diff3_changes(
     options: DiffOptions,
 ) -> Result<(), DiffError> {
     for change in changes {
+        let from_target = change.flags.contains(change::Flags::FromTarget);
+        let to_target = change.flags.contains(change::Flags::ToTarget);
+        let from_side = DiffSide::Revision(if from_target {
+            state_source
+        } else {
+            state_base
+        });
+        let to_side = if to_target {
+            DiffSide::Revision(state_source)
+        } else {
+            target
+        };
         if change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
         {
-            if !move_matches_paths(paths, change.path(), from_path) {
+            if (to_target && !from_target) || !move_matches_paths(paths, change.path(), from_path) {
                 continue;
             }
-            emit_move_diff(
+            match emit_move_diff(
                 repository.clone(),
-                DiffSide::Revision(state_base),
-                target,
+                change,
                 from_path,
-                change.path(),
+                from_side,
+                to_side,
                 options,
             )
-            .await?;
+            .await
+            {
+                Err(err) if err.is_file_not_found() => {}
+                result => result?,
+            }
             continue;
         }
 
         let is_from_file = change.from.flags.contains(NodeFlags::File);
         let is_to_file = change.to.flags.contains(NodeFlags::File);
 
-        if !is_from_file && !is_to_file {
+        if to_target || (!is_from_file && !is_to_file) {
             continue;
         }
 
@@ -495,124 +540,143 @@ async fn emit_diff3_changes(
             continue;
         }
 
-        let base_content = if is_from_file {
-            diff_read_file(
-                repository.clone(),
-                DiffSide::Revision(state_base),
-                change.path(),
-            )
-            .await?
-        } else {
-            DiffContent::empty()
-        };
-        let target_content = if is_to_file {
-            diff_read_file(repository.clone(), target, change.path()).await?
-        } else {
-            DiffContent::empty()
-        };
-        // Baseline content: try-read since NodeChange flags don't cover the baseline state
-        let source_content = match diff_read_file(
-            repository.clone(),
-            DiffSide::Revision(state_source),
-            change.path(),
-        )
+        let [from_content, to_content] = match read_sides([
+            is_from_file.then(|| SideSource::of(&repository, from_side, &change.from)),
+            is_to_file.then(|| SideSource::of(&repository, to_side, &change.to)),
+        ])
         .await
         {
-            Ok(content) => content,
-            Err(ref e) if e.is_file_not_found() => DiffContent::empty(),
-            Err(e) => return Err(e),
+            Ok(contents) => contents,
+            Err(err) if err.is_file_not_found() => continue,
+            Err(err) => return Err(err),
         };
 
-        let action = if is_from_file {
-            if is_to_file {
-                LoreFileAction::Keep
-            } else {
-                LoreFileAction::Delete
-            }
-        } else {
-            LoreFileAction::Add
-        };
-
-        // Binary content: emit a marker instead of rendering bytes as text.
-        if base_content.is_binary() || source_content.is_binary() || target_content.is_binary() {
+        let action = file_action(is_from_file, is_to_file);
+        if from_content.is_binary() || to_content.is_binary() {
             emit_binary_diff(change.path(), action);
             continue;
         }
 
-        let target_label = diff_label(change.path(), target);
-
-        if base_content.text() == source_content.text() {
-            // Only the target branch modified this file
-            let from_label = if is_from_file {
-                diff_label(change.path(), DiffSide::Revision(state_base))
+        let label = |is_file: bool, side: DiffSide<'_>| {
+            if is_file {
+                diff_label(change.path(), side)
             } else {
                 "/dev/null".to_string()
-            };
-            let to_label = if is_to_file {
-                target_label.clone()
-            } else {
-                "/dev/null".to_string()
-            };
-            emit_diff_event(
-                base_content.text(),
-                target_content.text(),
-                &from_label,
-                &to_label,
-                change.path(),
-                action,
-                options,
-            );
-        } else {
-            // Both branches modified; merge to isolate the target branch's contribution
-            let merge_result = match merge3_text(
-                base_content.text(),
-                source_content.text(),
-                target_content.text(),
-                None,
-                None,
-                None,
-            ) {
-                Ok(text) => text,
-                Err(text) => {
-                    lore_warn!(
-                        "Unexpected merge conflict for auto-resolved file {}: skipping",
-                        change.path().as_str()
-                    );
-                    lore_debug!("Conflict output: {text}");
-                    continue;
-                }
-            };
-
-            emit_diff_event(
-                source_content.text(),
-                &merge_result,
-                &format!(
-                    "{}@{}",
-                    change.path().as_str(),
-                    state_source.revision_number()
-                ),
-                &format!("{target_label} (merged)"),
-                change.path(),
-                action,
-                options,
-            );
-        }
+            }
+        };
+        emit_diff_event(
+            from_content.text(),
+            to_content.text(),
+            &label(is_from_file, from_side),
+            &label(is_to_file, to_side),
+            change.path(),
+            action,
+            options,
+        );
     }
 
     Ok(())
 }
 
+/// Emit the patch of a conflict the branch diff's auto-resolve resolved, `source_change` the
+/// change of the side `target` reads and `resolved` the change of the target revision
+/// `state_source` it resolves to, as [`emit_diff3_conflicts`] reads the sides of a conflict: the
+/// patch from the target revision's content to the clean merge of the two sides, each labelled
+/// with the path and the revision it is read from, `state_base` naming the base's.
+pub(crate) async fn emit_diff3_resolved(
+    repository: Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    target: DiffSide<'_>,
+    state_base: &Arc<State>,
+    source_change: &NodeChange,
+    resolved: &NodeChange,
+    options: DiffOptions,
+) -> Result<(), DiffError> {
+    let is_from_file = resolved.from.flags.contains(NodeFlags::File);
+    let is_to_file = resolved.to.flags.contains(NodeFlags::File);
+    if !is_from_file && !is_to_file {
+        return Ok(());
+    }
+    let path = resolved.path();
+    let sides =
+        read_conflict_sides(&repository, state_source, target, source_change, resolved).await?;
+    let labels = || {
+        [
+            diff_label(path, DiffSide::Revision(state_base)),
+            diff_label(path, DiffSide::Revision(state_source)),
+            diff_label(path, target),
+        ]
+    };
+    if let Some(text) = emit_merge_patch(
+        path,
+        &sides,
+        file_action(is_from_file, is_to_file),
+        labels,
+        options,
+    ) {
+        lore_warn!(
+            "Unexpected merge conflict for auto-resolved file {}: skipping",
+            path.as_str()
+        );
+        lore_debug!("Conflict output: {text}");
+    }
+    Ok(())
+}
+
+/// The contents of the three sides of a conflict between `source_change`, the change of the side
+/// `target` reads, and `target_change`, the change of the target revision `state_source`: the
+/// base, from the `from` side of `source_change`, or of `target_change` where the former stands
+/// on the target revision's node; the target revision's, from the `to` side of `target_change`;
+/// and the side `target` reads, from the `to` side of `source_change`, read from the target
+/// revision's node where it stands on one. Each side is read from its node, through the operation
+/// by its path where `target` is the working tree, and empty where it holds no file.
+async fn read_conflict_sides(
+    repository: &Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    target: DiffSide<'_>,
+    source_change: &NodeChange,
+    target_change: &NodeChange,
+) -> Result<[DiffContent; 3], DiffError> {
+    let in_target = DiffSide::Revision(state_source);
+    let base = if source_change.flags.contains(change::Flags::FromTarget) {
+        &target_change.from
+    } else {
+        &source_change.from
+    };
+    let source_side = if source_change.flags.contains(change::Flags::ToTarget) {
+        in_target
+    } else {
+        target
+    };
+    let read = |reader: DiffSide<'_>, side: &NodeChangeState| {
+        side.flags
+            .contains(NodeFlags::File)
+            .then(|| SideSource::of(repository, reader, side))
+    };
+    read_sides([
+        read(in_target, base),
+        read(in_target, &target_change.to),
+        read(source_side, &source_change.to),
+    ])
+    .await
+}
+
 /// Emit three-way merge output for conflicting changes in diff3 mode.
 ///
-/// Conflict pairs use `branch::diff3`'s internal convention (swapped from CLI):
-/// `source_change` corresponds to CLI `--target`, `target_change` to CLI `--source`.
-async fn emit_diff3_conflicts(
+/// Each pair holds the change of the side `target` reads, then the change of the side
+/// `state_source` reads, the target revision of the three-way diff, and each side is read as
+/// [`read_conflict_sides`] reads it. The merge takes `state_source`'s content as its first side
+/// and `target`'s as its second, and `names` names the two sides in the labels of each conflict's
+/// patch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_diff3_conflicts(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
     state_base: &Arc<State>,
     conflicts: &[(NodeChange, NodeChange)],
     paths: &[RelativePath],
+    names: &Diff3SideNames,
     options: DiffOptions,
 ) -> Result<(), DiffError> {
     for (source_change, target_change) in conflicts {
@@ -629,85 +693,94 @@ async fn emit_diff3_conflicts(
             continue;
         }
 
-        let base_has_file = source_change.from.flags.contains(NodeFlags::File);
-        let target_has_file = source_change.to.flags.contains(NodeFlags::File);
-        let source_has_file = target_change.to.flags.contains(NodeFlags::File);
-
-        let base = if base_has_file {
-            diff_read_file(
-                repository.clone(),
-                DiffSide::Revision(state_base),
-                source_change.path(),
-            )
-            .await?
-        } else {
-            DiffContent::empty()
+        let sides = read_conflict_sides(
+            &repository,
+            state_source,
+            target,
+            source_change,
+            target_change,
+        )
+        .await?;
+        let labels = || {
+            [
+                format!("base@{}", state_base.revision_number()),
+                format!("{}@{}", names.source, state_source.revision_number()),
+                match target.revision() {
+                    Some(state_target) => {
+                        format!("{}@{}", names.target, state_target.revision_number())
+                    }
+                    None => names.target.to_string(),
+                },
+            ]
         };
-        let source = if source_has_file {
-            diff_read_file(
-                repository.clone(),
-                DiffSide::Revision(state_source),
-                source_change.path(),
-            )
-            .await?
-        } else {
-            DiffContent::empty()
-        };
-        let target_content = if target_has_file {
-            diff_read_file(repository.clone(), target, source_change.path()).await?
-        } else {
-            DiffContent::empty()
-        };
-
-        // Binary content: emit a marker instead of three-way merging bytes.
-        if base.is_binary() || source.is_binary() || target_content.is_binary() {
-            emit_binary_diff(source_change.path(), LoreFileAction::Keep);
-            continue;
-        }
-
-        let source_label = format!("source@{}", state_source.revision_number());
-        let target_label = match target.revision() {
-            Some(state_target) => format!("target@{}", state_target.revision_number()),
-            None => "target".to_string(),
-        };
-
-        // mine = CLI --source, theirs = CLI --target
-        match merge3_text(
-            base.text(),
-            source.text(),
-            target_content.text(),
-            Some(&format!("base@{}", state_base.revision_number())),
-            Some(&source_label),
-            Some(&target_label),
+        if let Some(conflict_text) = emit_merge_patch(
+            source_change.path(),
+            &sides,
+            LoreFileAction::Keep,
+            labels,
+            options,
         ) {
-            Ok(merge_result) => {
-                // Clean merge — both modified but no overlapping hunks.
-                // Diff baseline to merge result to show the target branch's contribution.
-                emit_diff_event(
-                    source.text(),
-                    &merge_result,
-                    &source_label,
-                    &format!("{target_label} (merged)"),
-                    source_change.path(),
-                    LoreFileAction::Keep,
-                    options,
-                );
-            }
-            Err(conflict_text) => {
-                event::LoreEvent::FileDiff(LoreFileDiffEventData {
-                    path: source_change.path().clone().into(),
-                    patch: conflict_text.into(),
-                    action: LoreFileAction::Keep,
-                })
-                .send();
-            }
+            event::LoreEvent::FileDiff(LoreFileDiffEventData {
+                path: source_change.path().clone().into(),
+                patch: conflict_text.into(),
+                action: LoreFileAction::Keep,
+            })
+            .send();
         }
     }
 
     Ok(())
 }
 
-async fn emit_unified_diffs(
+/// Emit, at `path` with `action`, the patch of the merge of `sides`, the contents of a conflict's
+/// base, target revision and other side: the `Binary files differ` marker where one of them is
+/// binary, and else, where the two sides merge cleanly, the patch from the target revision's
+/// content to the merge. `labels` gives the labels of the base, the target revision and the other
+/// side, the patch labelling its sides with the latter two and ` (merged)` after the last. Answers
+/// the conflict text of a merge that is not clean, its sides marked with `labels`.
+fn emit_merge_patch(
+    path: &RelativePath,
+    sides: &[DiffContent; 3],
+    action: LoreFileAction,
+    labels: impl FnOnce() -> [String; 3],
+    options: DiffOptions,
+) -> Option<String> {
+    let [base, source, target] = sides;
+    if base.is_binary() || source.is_binary() || target.is_binary() {
+        emit_binary_diff(path, action);
+        return None;
+    }
+    let [base_label, source_label, target_label] = labels();
+    match merge3_text(
+        base.text(),
+        source.text(),
+        target.text(),
+        Some(&base_label),
+        Some(&source_label),
+        Some(&target_label),
+    ) {
+        Ok(merged) => {
+            emit_diff_event(
+                source.text(),
+                &merged,
+                &source_label,
+                &format!("{target_label} (merged)"),
+                path,
+                action,
+                options,
+            );
+            None
+        }
+        Err(conflict_text) => Some(conflict_text),
+    }
+}
+
+/// Emit a `FileDiff` event for each file of `changes` that `paths` names, or of every change
+/// where `paths` is empty, that has a patch from its content in `state_source` to its content in
+/// `target`. Each side is read from the node its change holds, and through the operation by its
+/// path where `target` is the working tree.
+#[lore_macro::test_pub]
+pub(crate) async fn emit_unified_diffs(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
@@ -715,6 +788,7 @@ async fn emit_unified_diffs(
     paths: &[RelativePath],
     options: DiffOptions,
 ) -> Result<(), DiffError> {
+    let source = DiffSide::Revision(state_source);
     for change in changes {
         if change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
@@ -724,10 +798,10 @@ async fn emit_unified_diffs(
             }
             emit_move_diff(
                 repository.clone(),
-                DiffSide::Revision(state_source),
-                target,
+                change,
                 from_path,
-                change.path(),
+                source,
+                target,
                 options,
             )
             .await?;
@@ -735,9 +809,10 @@ async fn emit_unified_diffs(
         }
 
         let is_from_file = change.from.flags.contains(NodeFlags::File);
-        let is_to_file = match target {
-            DiffSide::Revision(_) => change.to.flags.contains(NodeFlags::File),
-            DiffSide::Working(operation) => operation
+        let is_to_file = match (target, &change.to.observed) {
+            (DiffSide::Revision(_), _) => change.to.flags.contains(NodeFlags::File),
+            (DiffSide::Working(_), Some(observed)) => observed.is_file(),
+            (DiffSide::Working(operation), None) => operation
                 .file_info(change.path())
                 .await
                 .forward::<DiffError>("Failed to query the working file")?
@@ -752,78 +827,47 @@ async fn emit_unified_diffs(
             continue;
         }
 
-        let action = if is_from_file {
-            if is_to_file {
-                LoreFileAction::Keep
-            } else {
-                LoreFileAction::Delete
-            }
-        } else if is_to_file {
-            LoreFileAction::Add
-        } else {
-            continue;
-        };
+        let [source_content, target_content] = read_sides([
+            is_from_file.then(|| SideSource::of(&repository, source, &change.from)),
+            is_to_file.then(|| SideSource::of(&repository, target, &change.to)),
+        ])
+        .await?;
 
-        if action == LoreFileAction::Keep {
-            let source = diff_read_file(
-                repository.clone(),
-                DiffSide::Revision(state_source),
-                change.path(),
-            )
-            .await?;
-            let target_content = diff_read_file(repository.clone(), target, change.path()).await?;
-            if source.is_binary() || target_content.is_binary() {
-                emit_binary_diff(change.path(), action);
-                continue;
-            }
-            emit_diff_event(
-                source.text(),
-                target_content.text(),
-                &diff_label(change.path(), DiffSide::Revision(state_source)),
-                &diff_label(change.path(), target),
-                change.path(),
-                action,
-                options,
-            );
-        } else if action == LoreFileAction::Delete {
-            let source = diff_read_file(
-                repository.clone(),
-                DiffSide::Revision(state_source),
-                change.path(),
-            )
-            .await?;
-            if source.is_binary() {
-                emit_binary_diff(change.path(), action);
-                continue;
-            }
-            emit_diff_event(
-                source.text(),
-                "",
-                &diff_label(change.path(), DiffSide::Revision(state_source)),
-                "/dev/null",
-                change.path(),
-                action,
-                options,
-            );
-        } else if action == LoreFileAction::Add {
-            let target_content = diff_read_file(repository.clone(), target, change.path()).await?;
-            if target_content.is_binary() {
-                emit_binary_diff(change.path(), action);
-                continue;
-            }
-            emit_diff_event(
-                "",
-                target_content.text(),
-                "/dev/null",
-                change.path().as_str(),
-                change.path(),
-                action,
-                options,
-            );
+        let action = file_action(is_from_file, is_to_file);
+        if source_content.is_binary() || target_content.is_binary() {
+            emit_binary_diff(change.path(), action);
+            continue;
         }
+        let (from_label, to_label) = match action {
+            LoreFileAction::Delete => (diff_label(change.path(), source), "/dev/null".to_string()),
+            LoreFileAction::Add => ("/dev/null".to_string(), change.path().to_string()),
+            _ => (
+                diff_label(change.path(), source),
+                diff_label(change.path(), target),
+            ),
+        };
+        emit_diff_event(
+            source_content.text(),
+            target_content.text(),
+            &from_label,
+            &to_label,
+            change.path(),
+            action,
+            options,
+        );
     }
 
     Ok(())
+}
+
+/// The action of a patch from a side holding a file where `from_file` says to a side holding a
+/// file where `to_file` says, where one of the two holds one.
+fn file_action(from_file: bool, to_file: bool) -> LoreFileAction {
+    match (from_file, to_file) {
+        (true, true) => LoreFileAction::Keep,
+        (true, false) => LoreFileAction::Delete,
+        (false, _) => LoreFileAction::Add,
+    }
 }
 
 fn diff_label(path: &RelativePath, side: DiffSide<'_>) -> String {
@@ -922,16 +966,25 @@ fn build_unified_patch(
     Some(patch)
 }
 
+/// Emit the patch of `change`, a move from `from_path`, its `from` side read and named as `source`
+/// says and its `to` side as `target` says. A move of a directory gets none.
 async fn emit_move_diff(
     repository: Arc<RepositoryContext>,
+    change: &NodeChange,
+    from_path: &RelativePath,
     source: DiffSide<'_>,
     target: DiffSide<'_>,
-    from_path: &RelativePath,
-    to_path: &RelativePath,
     options: DiffOptions,
 ) -> Result<(), DiffError> {
-    let source_content = diff_read_file(repository.clone(), source, from_path).await?;
-    let target_content = diff_read_file(repository.clone(), target, to_path).await?;
+    if !change.from.flags.contains(NodeFlags::File) && !change.to.flags.contains(NodeFlags::File) {
+        return Ok(());
+    }
+    let to_path = change.path();
+    let [source_content, target_content] = read_sides([
+        Some(SideSource::of(&repository, source, &change.from)),
+        Some(SideSource::of(&repository, target, &change.to)),
+    ])
+    .await?;
 
     let header = format!(
         "move from {}\nmove to {}\n",
@@ -1196,63 +1249,149 @@ impl DiffContent {
     }
 }
 
-/// Build display content from raw bytes.
+/// Whether `bytes`, a file's content or its first [`DIFFABLE_HEAD`] bytes, show as text in a diff.
 ///
-/// An empty buffer (an absent side) is text, not binary. UTF-16 BOM input is
-/// exempt from the binary check: `decode_text_for_display` renders it as
-/// readable text, and the diff path intentionally shows UTF-16 as text — unlike
-/// the merge path, where `infer_is_diffable_by_slice` treats UTF-16 as binary
-/// to preserve bytes. Everything else (null bytes, non-text MIME, Unreal
-/// packages, invalid UTF-8) is classified as binary, and its bytes are never
-/// decoded.
+/// An empty buffer (an absent side) is text, and so is UTF-16 with a byte order mark, which
+/// `decode_text_for_display` renders as text. Everything else `infer_is_diffable_by_slice` rejects
+/// (non-text MIME, Unreal packages, invalid UTF-8) is binary.
+fn shows_as_text(bytes: &[u8]) -> bool {
+    bytes.is_empty() || is_utf16_bom(bytes) || infer_is_diffable_by_slice(bytes)
+}
+
+/// Build display content from raw bytes, binary where they don't show as text, whose bytes are
+/// never decoded.
 #[lore_macro::test_pub]
 fn make_diff_content(bytes: &[u8]) -> DiffContent {
-    if !bytes.is_empty() && !is_utf16_bom(bytes) && !infer_is_diffable_by_slice(bytes) {
-        DiffContent::Binary
-    } else {
+    if shows_as_text(bytes) {
         DiffContent::Text(decode_text_for_display(bytes).into_owned())
+    } else {
+        DiffContent::Binary
     }
 }
 
-async fn diff_read_file(
-    repository: Arc<RepositoryContext>,
-    side: DiffSide<'_>,
+/// Where one side of a patch is read from.
+enum SideSource {
+    /// The node a side of a change holds, in the repository and the revision its mapping names.
+    Node(NodeMapping),
+    /// The file at a path of the working tree, through the operation, with the repository that
+    /// reads its content.
+    Working(
+        Arc<RepositoryContext>,
+        Arc<InstanceOperationImpl>,
+        RelativePath,
+    ),
+}
+
+impl SideSource {
+    /// Where `reader` reads `side` from: the node it holds for a revision, and the file at its
+    /// path for the working tree, whose content `repository` reads.
+    fn of(
+        repository: &Arc<RepositoryContext>,
+        reader: DiffSide<'_>,
+        side: &NodeChangeState,
+    ) -> Self {
+        match reader {
+            DiffSide::Revision(_) => SideSource::Node(side.mapping.clone()),
+            DiffSide::Working(operation) => SideSource::Working(
+                repository.clone(),
+                operation.clone(),
+                side.mapping.path.clone(),
+            ),
+        }
+    }
+
+    /// Reads and classifies the content of the side in a task of its own, as large as the read
+    /// of its kind of side.
+    fn spawn(self) -> AbortOnDropHandle<Result<DiffContent, DiffError>> {
+        AbortOnDropHandle::new(match self {
+            SideSource::Node(mapping) => lore_spawn!(async move {
+                #[cfg(feature = "test-util")]
+                patch_side_step(mapping.repository.id, &mapping.path).await;
+                read_node_content(
+                    mapping.repository,
+                    &mapping.state,
+                    mapping.node,
+                    &mapping.path,
+                )
+                .await
+            }),
+            SideSource::Working(repository, operation, path) => lore_spawn!(async move {
+                #[cfg(feature = "test-util")]
+                patch_side_step(repository.id, &path).await;
+                read_working_file(&repository, &operation, &path).await
+            }),
+        })
+    }
+}
+
+/// Stops the read of the side of a patch at `path` where a test holds the reads of `repository`.
+#[cfg(feature = "test-util")]
+async fn patch_side_step(repository: crate::lore::RepositoryId, path: &RelativePath) {
+    crate::test_util::read_step(repository, || {
+        crate::test_util::ReadStep::PatchSide(path.clone())
+    })
+    .await;
+}
+
+/// The content of each of `sides`, empty text for each `None`, each read in a task of its own.
+/// Answers once every read has ended, with the error of the first side in order whose read
+/// failed.
+///
+/// Not an `async fn`, which would hold the sides beside the tasks reading them.
+#[allow(clippy::manual_async_fn)]
+fn read_sides<const N: usize>(
+    sides: [Option<SideSource>; N],
+) -> impl Future<Output = Result<[DiffContent; N], DiffError>> {
+    let mut tasks = sides.map(|side| side.map(SideSource::spawn));
+    async move {
+        let mut contents: [DiffContent; N] = std::array::from_fn(|_| DiffContent::empty());
+        let mut failed = None;
+        for (index, task) in tasks.iter_mut().enumerate() {
+            let Some(task) = task else {
+                continue;
+            };
+            let read = match task.await.internal("reading a side of a patch") {
+                Ok(read) => read,
+                Err(err) => Err(err.into()),
+            };
+            match read {
+                Ok(content) => contents[index] = content,
+                Err(err) => failed = failed.or(Some(err)),
+            }
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(contents),
+        }
+    }
+}
+
+/// Read and classify the content of the file at `relative_path` in the working tree, through
+/// `operation`. [`read_working_content`] reads the file in place rather than through this, which
+/// would make its future larger.
+async fn read_working_file(
+    repository: &Arc<RepositoryContext>,
+    operation: &Arc<InstanceOperationImpl>,
     relative_path: &RelativePath,
 ) -> Result<DiffContent, DiffError> {
-    let state = match side {
-        DiffSide::Revision(state) => state,
-        DiffSide::Working(operation) => {
-            let source = operation
-                .content_source(relative_path)
-                .await
-                .forward::<DiffError>("naming the content of the file to diff")?;
-            let content = immutable::read_source(&repository, &source)
-                .await
-                .forward_any::<DiffError>("Failed reading file for diff")?;
-            return Ok(make_diff_content(&content));
-        }
-    };
-
-    let (node, (repository, state)) = state
-        .locate_node(repository.clone(), relative_path.as_str())
+    let source = operation
+        .content_source(relative_path)
         .await
-        .map_err(|err| {
-            forward_refusal_or(err, "finding the file to diff", |_err| {
-                DiffError::from(FileNotFound {
-                    resource: relative_path.to_string(),
-                })
-            })
-        })?
-        .held((repository, state.clone()))
-        .into_parts();
-
-    read_node_content(repository, &state, node, relative_path).await
+        .forward::<DiffError>("naming the content of the working tree file")?;
+    let content = immutable::read_source(repository, &source)
+        .await
+        .forward_any::<DiffError>("Failed reading file from the working tree")?;
+    Ok(make_diff_content(&content))
 }
 
 /// Read and classify the content of one file node in a revision.
 ///
-/// The read falls through to the remote, so a sparse instance holding no local
-/// payload still answers. `relative_path` names the file in the errors alone.
+/// The read falls through to the remote, so a sparse instance holding no local payload still
+/// answers. A file larger than [`FRAGMENT_SIZE_THRESHOLD`], which the store holds as several
+/// fragments, has its first [`DIFFABLE_HEAD`] bytes read first, and one they show as binary is
+/// read no further. A smaller file is read whole once: the store may hold it as one fragment,
+/// which a read of part of it decodes whole. `relative_path` names the file in the errors alone.
+#[lore_macro::test_pub]
 pub(crate) async fn read_node_content(
     repository: Arc<RepositoryContext>,
     state: &Arc<State>,
@@ -1268,6 +1407,21 @@ pub(crate) async fn read_node_content(
         return Err(DiffError::internal(format!(
             "The given path is not a file: {relative_path}"
         )));
+    }
+
+    if node.size > FRAGMENT_SIZE_THRESHOLD as u64
+        && !shows_as_text(
+            &immutable::read(
+                repository.clone(),
+                node.address,
+                Some(0..DIFFABLE_HEAD),
+                read_options_from_repository(&repository).with_decompress(),
+            )
+            .await
+            .forward::<DiffError>("Failed reading data for diff")?,
+        )
+    {
+        return Ok(DiffContent::Binary);
     }
 
     let content = immutable::read(

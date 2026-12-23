@@ -23,6 +23,8 @@ use lore::interface::LoreRepositoryGcArgs;
 use lore::interface::LoreRepositoryInfoArgs;
 use lore::interface::LoreRepositoryInstanceCloneMethod;
 use lore::interface::LoreRepositoryInstanceClonePhase;
+use lore::interface::LoreRepositoryInstanceMountState;
+use lore::interface::LoreRepositoryInstanceVfs;
 use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
@@ -34,12 +36,14 @@ use lore::interface::LoreRepositoryVerifyStateArgs;
 use lore::interface::LoreSharedStoreMode;
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryDeleteArgs;
+use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreVfsType;
 use parking_lot::Mutex;
 
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::eprintln;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::styling::BranchStyles;
@@ -106,7 +110,8 @@ pub struct RepositoryStatusArgs {
     /// Optional paths in repository
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -120,8 +125,8 @@ pub enum VfsType {
     /// Use whichever VFS system is preferred based on the user's system.
     Default,
     /// Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its
-    /// content in the shared store made for its remote, so it needs a reachable remote: it cannot
-    /// be created offline, or for a repository with no remote.
+    /// content in the shared store of its remote. Creating the instance makes that store if it
+    /// doesn't exist.
     Swfs,
     /// A writable virtual instance: a Linux FUSE mount served by the Lore service.
     Fuse,
@@ -213,7 +218,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "key")]
     layer_metadata: Option<String>,
 
-    /// Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+    /// Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
     #[clap(long, value_name = "file")]
     prefetch: Option<String>,
 
@@ -259,6 +264,18 @@ pub struct RepositoryDeleteArgs {
     /// URL of repository, or a bare name or ID resolved against this repository's remote
     #[clap(value_name = "url")]
     url: String,
+}
+
+#[lore_macro::test_pub]
+#[derive(Args)]
+pub struct RepositoryRenameArgs {
+    /// The new name of the repository
+    #[clap(long, value_name = "new-name")]
+    name: String,
+
+    /// URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the repository of the current instance
+    #[clap(value_name = "url", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    url: Option<String>,
 }
 
 #[derive(Args)]
@@ -394,6 +411,22 @@ pub enum RepositoryCommands {
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
 
+    /// Rename a repository
+    ///
+    /// The repository keeps its ID, so instances, links and layers that refer to it keep working
+    /// without a new clone. The old name is free once the rename completes: a clone or lookup by
+    /// the old name finds no repository, and another repository can take it unless the remote's
+    /// registry keeps it. Renaming takes the permission that deleting the repository takes:
+    /// `owner` or `admin`, or `write` for the repository's creator.
+    ///
+    /// A rename the remote may have stopped after its checks passed fails as incomplete, with
+    /// exit code 54, naming the repository by a URL that carries its ID. Running the same rename
+    /// again on that URL is safe and completes it; if another repository has taken the new name
+    /// meanwhile, rename the repository back to its old name.
+    /// A rename that fails as disconnected can also be incomplete. A rename to the name the
+    /// repository already holds succeeds.
+    Rename(RepositoryRenameArgs),
+
     /// Verify repository state consistency
     Verify(RepositoryVerifyArgs),
 
@@ -429,13 +462,22 @@ pub struct RepositoryInstanceArgs {
 
 #[derive(Subcommand)]
 pub enum RepositoryInstanceCommands {
-    /// List the registered instances of this repository that the local store can read
+    /// List the registered instances of this repository that the local store can read. A virtual
+    /// instance is listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command,
+    /// the listing also says whether the instance is mounted. Otherwise the mount state is
+    /// unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+    /// warning gives the reason
     List,
     /// Remove stale instance registrations: paths that no longer exist, paths that hold no
     /// revision, paths that now hold a different instance, and registrations whose data is missing
     /// from the local store or malformed. An SWFS instance is kept while its `.lore` remains in the
     /// external root, even when it's not mounted, and so is an instance whose external directory
-    /// can't be checked, as while the external root is unavailable.
+    /// can't be checked, as while the external root is unavailable. Paths are judged as this
+    /// machine sees them, so this can discard work: an instance in use on another machine or in
+    /// another container is removed too, and loses its current
+    /// branch, current revision and staged state. Its files stay, but it no longer opens and has
+    /// to be cloned again. Run with --dry-run first to list what would be removed and remove
+    /// nothing
     Prune,
     /// Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete associated directories
     Delete,
@@ -1081,6 +1123,40 @@ pub fn handle_repository_delete(globals: LoreGlobalArgs, args: &RepositoryDelete
     return run_command(globals, args.into(), callback) as u8;
 }
 
+pub fn handle_repository_rename(globals: LoreGlobalArgs, args: &RepositoryRenameArgs) -> u8 {
+    let name = args.name.clone();
+    let args = LoreRepositoryRenameArgs {
+        repository_url: LoreString::from(&args.url),
+        name: LoreString::from_str(&name),
+    };
+
+    let dry_run = globals.dry_run();
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::Complete(data) if data.status == 0 => {
+                println!(
+                    "{}Repository {} {name}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "would be renamed to"
+                    } else {
+                        "renamed to"
+                    },
+                    anstyle::Reset
+                );
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, args.into(), callback) as u8;
+}
+
 fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
     if retain > 0 || replace > 0 {
         format!(" ({retain} retained, {replace} replaced)")
@@ -1093,7 +1169,7 @@ fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
 pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneArgs) -> u8 {
     // Cloning fetches from a server, so the URL has to carry the host.
     if !args.url.contains('/') {
-        println!("Repository URL must include a host name");
+        eprintln!("Repository URL must include a host name");
         return 1;
     }
     let repository_url = LoreString::from(args.url.clone());
@@ -1104,7 +1180,7 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
     } else if let Some((_, name)) = repository_url.as_str().rsplit_once('/') {
         globals.repository_path = LoreString::from(name);
     } else {
-        println!("No path given and unable to parse repository URL");
+        eprintln!("No path given and unable to parse repository URL");
         return 1;
     };
 
@@ -1236,6 +1312,7 @@ pub fn handle_repository_verify_state(
     };
 
     let _spinner = ProgressBar::new_spinner("Verifying repository state...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1243,8 +1320,9 @@ pub fn handle_repository_verify_state(
             LoreEvent::RepositoryVerifyStateEnd(data) => {
                 if data.healed_staged_state.is_zero() {
                     println!(
-                        "{}Verified repository state integrity{}",
+                        "{}Verified repository state integrity{}{}",
                         CommonStyles::SUCCESS,
+                        if dry_run { " (dry-run)" } else { "" },
                         anstyle::Reset
                     );
                 } else {
@@ -1707,7 +1785,7 @@ pub fn handle_repository_metadata_set(
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;
@@ -1792,6 +1870,7 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::List(args) => handle_repository_list(globals, args),
         RepositoryCommands::Create(args) => handle_repository_create(globals, args),
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
+        RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(
@@ -1839,6 +1918,38 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
+/// Suffix for the `vfs_type` value of a `RepositoryInstance` event: the VFS of a virtual
+/// instance, and a mark on an instance whose VFS can't be read. An ordinary instance gets none,
+/// and neither does an instance whose VFS is unknown.
+fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+    match vfs {
+        LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
+        LoreRepositoryInstanceVfs::Swfs => " swfs",
+        LoreRepositoryInstanceVfs::Fuse => " fuse",
+        LoreRepositoryInstanceVfs::Unreadable => " (vfs unreadable)",
+    }
+}
+
+/// Suffix for the `mount_state` value of a `RepositoryInstance` event whose `vfs_type` is `vfs`.
+/// Only a virtual instance gets one: an ordinary instance has no mount, and an instance whose
+/// VFS is unknown or can't be read may be ordinary.
+fn instance_mount_suffix(
+    vfs: LoreRepositoryInstanceVfs,
+    mount_state: LoreRepositoryInstanceMountState,
+) -> &'static str {
+    match (vfs, mount_state) {
+        (
+            LoreRepositoryInstanceVfs::None
+            | LoreRepositoryInstanceVfs::Unknown
+            | LoreRepositoryInstanceVfs::Unreadable,
+            _,
+        ) => "",
+        (_, LoreRepositoryInstanceMountState::Mounted) => " (mounted)",
+        (_, LoreRepositoryInstanceMountState::NotMounted) => " (not mounted)",
+        (_, LoreRepositoryInstanceMountState::Unknown) => " (mount unknown)",
+    }
+}
+
 fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstanceListArgs {};
 
@@ -1847,11 +1958,13 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
             LoreEvent::Complete(_) => {}
             LoreEvent::RepositoryInstance(data) => {
                 println!(
-                    "{} {} {} {}{}",
+                    "{} {} {} {}{}{}{}",
                     data.instance_id,
                     data.path,
                     data.branch_name,
                     data.revision,
+                    instance_vfs_suffix(data.vfs_type),
+                    instance_mount_suffix(data.vfs_type, data.mount_state),
                     instance_stale_suffix(data.stale)
                 );
             }
@@ -1868,29 +1981,48 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
 
 fn handle_repository_instance_prune(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstancePruneArgs {};
+    let dry_run = globals.dry_run();
+    let pruned = if dry_run { "Would prune" } else { "Pruned" };
 
     let pruned_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let pruned_count_clone = pruned_count.clone();
+    // The instances removed, which a registration whose data is lost is not.
+    let instance_count = std::sync::atomic::AtomicU32::new(0);
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(_) => {
                 let count = pruned_count_clone.load(std::sync::atomic::Ordering::Relaxed);
                 if count > 0 {
-                    println!("Pruned {count} stale instance(s)");
+                    println!("{pruned} {count} stale instance(s)");
                 } else {
                     println!("No stale instances found");
+                }
+                let instances = instance_count.load(std::sync::atomic::Ordering::Relaxed);
+                if instances > 0 && dry_run {
+                    println!(
+                        "Nothing was removed. Pruning discards the current branch, current \
+                         revision and staged state of each instance listed, including one in \
+                         use elsewhere that this machine doesn't see"
+                    );
+                } else if instances > 0 {
+                    println!(
+                        "The current branch, current revision and staged state of each \
+                         instance listed are discarded. One still in use elsewhere no longer \
+                         opens: delete it and clone it again"
+                    );
                 }
             }
             LoreEvent::RepositoryInstance(data) => {
                 pruned_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if data.stale == 4 {
                     println!(
-                        "  Pruned a registration whose data is missing from the local store or \
-                         malformed"
+                        "  {pruned} a registration whose data is missing from the local store \
+                         or malformed"
                     );
                 } else {
+                    instance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     println!(
-                        "  Pruned {} {}{}",
+                        "  {pruned} {} {}{}",
                         data.instance_id,
                         data.path,
                         instance_stale_suffix(data.stale)

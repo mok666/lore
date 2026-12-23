@@ -115,11 +115,11 @@ pub const MERGED_BY: &str = "merged-by";
 pub const BRANCH: &str = "branch";
 /// Associated P4 changelist ([`MetadataType::String`])
 pub const P4_CHANGELIST: &str = "p4-changelist";
-/// Originating restored revision ([`MetadataType::String`])
+/// Originating restored revision ([`MetadataType::Hash`])
 pub const RESTORED_FROM: &str = "restored-from";
-/// Originating cherry-picked revision ([`MetadataType::String`])
+/// Originating cherry-picked revision ([`MetadataType::Hash`])
 pub const CHERRY_PICKED_FROM: &str = "cherry-picked-from";
-/// Originating reverted revision ([`MetadataType::String`])
+/// Originating reverted revision ([`MetadataType::Hash`])
 pub const REVERTED_FROM: &str = "reverted-from";
 /// Change request ID of the revision ([`MetadataType::String`])
 pub const CHANGE_REQUEST: &str = "change-request";
@@ -144,6 +144,48 @@ pub const RESERVED_ERASE: [&str; 4] = [
     RESTORED_FROM,
     FAST_FORWARD_MERGE,
 ];
+
+/// Uploads to the remote through `storage` the root of the metadata blob `metadata_hash`, which
+/// holds `metadata`, where the remote lacks it, and every fragment of that blob and of the binary
+/// values `metadata` holds, the fragments their lists name included, that the local store holds no
+/// durable copy of and the remote lacks. The remote is asked in batches of at most
+/// `max_query_batch` addresses, and the fragments are uploaded as a push uploads them
+/// ([`crate::branch::push::push_fragments`]).
+#[lore_macro::test_pub]
+pub(crate) async fn upload_metadata_fragments<E: ErrorSet>(
+    repository: &Arc<RepositoryContext>,
+    storage: Arc<lore_transport::StorageSession>,
+    max_query_batch: Option<usize>,
+    metadata: &Metadata,
+    metadata_hash: Hash,
+) -> Result<(), E> {
+    let root = Address {
+        hash: metadata_hash,
+        context: Context::default(),
+    };
+    let mut contents = metadata.address_values();
+    contents.push(root);
+    let mut fragments = crate::state::collect_new_content_fragments(repository.clone(), &contents)
+        .await
+        .forward_any::<E>("collecting the fragments of metadata")?;
+    fragments.push(root);
+    fragments.sort_unstable();
+    fragments.dedup();
+
+    let stats = crate::lore::execution_context().push_stats().clone();
+    let missing =
+        crate::branch::push::push_query(storage.clone(), fragments, max_query_batch, &stats)
+            .await
+            .forward_any::<E>("asking the remote for the fragments of metadata")?;
+    crate::branch::push::push_fragments(
+        repository.clone(),
+        storage,
+        missing,
+        Arc::new(crate::branch::push::PushProgress::new(stats)),
+    )
+    .await
+    .forward_any::<E>("uploading the fragments of metadata")
+}
 
 /// The address the file a user named as a binary metadata value was stored at.
 ///
@@ -301,6 +343,7 @@ impl MetadataInherit {
 
 #[error_set]
 pub enum MetadataError {
+    Cancelled,
     InvalidArguments,
     FileNotFound,
     Oversized,
@@ -423,6 +466,9 @@ impl Metadata {
     /// Size of the [`MetadataItem`] header preceding each entry's bytes.
     #[lore_macro::test_pub]
     const ITEM_SIZE: usize = std::mem::size_of::<u32>() * 3;
+    /// The bytes of a key held more than once that the refusal of [`Self::check_unique_keys`]
+    /// names.
+    const KEY_SHOWN: usize = 64;
 
     pub fn new() -> Self {
         Self {
@@ -1266,6 +1312,63 @@ impl Metadata {
         Ok(())
     }
 
+    /// Refuse metadata that holds a key more than once with [`InvalidArguments`], whatever the
+    /// entries' type tags, and metadata over [`METADATA_MAX_SIZE`] with [`Oversized`].
+    ///
+    /// Takes each entry's key with its hash ([`lore_storage::hash_string_bytes`]) in one walk of
+    /// the entries, into one allocation sized to the most entries the buffer can hold, sorts them
+    /// by hash, comparing the keys' bytes only where two hashes are equal, and compares
+    /// neighbours. A key held twice has equal hashes, so its entries are neighbours.
+    /// [`METADATA_MAX_SIZE`] bounds the entry count: an entry takes [`Self::ITEM_SIZE`] bytes and
+    /// its key, so metadata holds at most 87,380 entries, and at most 74,307 of distinct keys,
+    /// since only 257 keys are shorter than two bytes and 65,536 are two bytes long.
+    pub fn check_unique_keys(&self) -> Result<(), MetadataError> {
+        self.check_size()?;
+        let buffer = self.buffer.as_ref();
+        let mut keys = Vec::with_capacity(buffer.len() / Self::ITEM_SIZE);
+        keys.extend(self.entries().map(|(key, _, _)| {
+            (
+                lore_storage::hash_string_bytes(key),
+                Self::key_span(buffer, key),
+            )
+        }));
+        let key_of = |&(start, end): &(u32, u32)| &buffer[start as usize..end as usize];
+        keys.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| key_of(&left.1).cmp(key_of(&right.1)))
+        });
+        match keys
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0 && key_of(&pair[0].1) == key_of(&pair[1].1))
+        {
+            Some(pair) => Err(Self::doubled_key(key_of(&pair[0].1))),
+            None => Ok(()),
+        }
+    }
+
+    /// Where `key`, a slice of `buffer`, starts and ends in it. Both fit in a `u32` for a buffer of
+    /// at most [`METADATA_MAX_SIZE`] bytes.
+    fn key_span(buffer: &[u8], key: &[u8]) -> (u32, u32) {
+        let start = key.as_ptr() as usize - buffer.as_ptr() as usize;
+        (start as u32, (start + key.len()) as u32)
+    }
+
+    /// The refusal of a buffer that holds `key` more than once, naming at most the first
+    /// [`Self::KEY_SHOWN`] bytes of the key, so that a key of up to [`METADATA_MAX_SIZE`] bytes
+    /// doesn't size the message.
+    fn doubled_key(key: &[u8]) -> MetadataError {
+        let shown = &key[..key.len().min(Self::KEY_SHOWN)];
+        let cut = if shown.len() < key.len() { "..." } else { "" };
+        InvalidArguments {
+            reason: format!(
+                "metadata holds the key `{}{cut}` more than once",
+                String::from_utf8_lossy(shown)
+            ),
+        }
+        .into()
+    }
+
     /// Visit every entry this build can read, in stored order.
     ///
     /// An entry stored under a kind this build does not know is passed over
@@ -1343,3 +1446,21 @@ impl Metadata {
 }
 
 unsafe impl Send for Metadata {}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::Metadata;
+
+    impl Metadata {
+        /// Append an entry of `key` and `value` under the type tag `tag` after the entries of
+        /// this metadata, which must hold one so that its header is written. No setter writes a
+        /// tag [`super::MetadataType`] doesn't define, or a second entry of a key.
+        pub fn append_raw_entry(&mut self, key: &[u8], value: &[u8], tag: u32) {
+            for field in [key.len() as u32, value.len() as u32, tag] {
+                self.buffer.extend_from_slice(&field.to_ne_bytes());
+            }
+            self.buffer.extend_from_slice(key);
+            self.buffer.extend_from_slice(value);
+        }
+    }
+}

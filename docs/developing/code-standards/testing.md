@@ -7,7 +7,7 @@ This document defines the standard patterns for testing across the Lore codebase
 | Type | Location | Framework | Purpose |
 | --- | --- | --- | --- |
 | **Unit tests** | `tests/unit/` in each crate | Rust/tokio | Module-level testing |
-| **Integration tests** | `lore-revision/tests/` | Rust/tokio | Cross-module testing |
+| **Standalone tests** | `tests/<name>.rs` in each crate | Rust/tokio | Tests that need a process of their own |
 | **Smoke tests** | `scripts/test/` | Python/pytest | CLI and server testing |
 | **Load tests** | Internal infrastructure | Internal harness | Performance testing |
 
@@ -83,6 +83,17 @@ The scenarios cover the interleavings written for them. A change to the node ope
 # A chaos campaign of the State node operations, after building the stress harness
 python3 scripts/state-stress/stress.py build
 python3 scripts/state-stress/stress.py chaos --minutes 30
+```
+
+### Branch and scope race tests
+
+The unit tests cover specific interleavings of branch and scope operations (`create`, `rename`, `archive`, `restore`, `protect`) using `test_util::BranchStep` checkpoints. Exhaustive interleaving searches (full or preemption-bounded) live in `lore-revision/tests/race_orders/` and share models and fixtures with the unit tests in `lore-revision/tests/support/`. Because they run hundreds of thousands of orders, they are gated behind the `race-orders` feature and skipped by plain `cargo test`.
+
+When changing branch or scope record writes (`lore-revision/src/branch.rs`, `lore-revision/src/branch/record.rs`, `lore-revision/src/scope.rs`) or the race tests themselves, run and lint this target:
+
+```bash
+cargo test --release -p lore-revision --features race-orders --test race_orders
+cargo clippy -p lore-revision --features race-orders --all-targets -- -D warnings --no-deps
 ```
 
 ---
@@ -255,7 +266,7 @@ async fn test_with_isolated_state() {
 **Key files:**
 
 - `lore-revision/tests/helper.rs` — `test_store_create()`, `setup_test_execution()`.
-- `lore-revision/tests/` — Cross-module integration tests.
+- `lore-revision/tests/<name>.rs` — Tests that need a process of their own, each its own binary.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
 ### Scratch space on disk

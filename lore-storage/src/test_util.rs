@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use tokio::sync::Notify;
 
@@ -61,6 +62,7 @@ thread_local! {
     static GATE: RefCell<Option<Arc<Notify>>> = const { RefCell::new(None) };
     static FOLLOWERS: Cell<usize> = const { Cell::new(0) };
     static MIDPOINT: RefCell<Option<Midpoint>> = const { RefCell::new(None) };
+    static UPLOAD_MIDPOINT: RefCell<Option<UploadMidpoint>> = const { RefCell::new(None) };
     static PAUSES: RefCell<Vec<(PausePoint, Arc<Pause>)>> = const { RefCell::new(Vec::new()) };
     static FAILED_WRITES: Cell<usize> = const { Cell::new(0) };
     static FAILED_SYNCS: Cell<usize> = const { Cell::new(0) };
@@ -80,7 +82,8 @@ tokio::task_local! {
     static TEMPORARY_FILES_MOVED: ();
 }
 
-/// A point where [`pause_at`] holds a store, a read, a list, a flush or a compaction.
+/// A point where [`pause_at`] holds a store, a store lock acquisition, a read, a list, a flush or a
+/// compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PausePoint {
     /// A packfile write has reserved its range and not yet written it.
@@ -102,6 +105,8 @@ pub enum PausePoint {
     Committing,
     /// A size eviction is about to check for a stop or a fan-out and evict from its next bucket.
     Evicting,
+    /// An acquisition has recreated a deleted store directory and not yet taken its flock.
+    Recreated,
     /// An epoch advance has written the epoch and not yet recorded it as the directory's current
     /// one.
     Advanced,
@@ -502,6 +507,8 @@ pub(crate) fn hold_interrupted() {
 
 type Midpoint = Box<dyn Fn(Address, bool)>;
 
+type UploadMidpoint = Box<dyn Fn(bool)>;
+
 /// Records one payload decode on this thread.
 pub fn count_decode() {
     DECODES.with(|count| count.set(count.get() + 1));
@@ -581,6 +588,22 @@ pub fn followers() -> usize {
     FOLLOWERS.with(Cell::get)
 }
 
+/// How many writes waited in `stored_in_flight` for a store write of an address in flight, by
+/// address, in the whole process.
+static WRITE_FOLLOWERS: parking_lot::Mutex<std::collections::BTreeMap<Address, usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records one write of `address` waiting in `stored_in_flight` for a store write of it in flight.
+pub(crate) fn count_write_follower(address: Address) {
+    *WRITE_FOLLOWERS.lock().entry(address).or_default() += 1;
+}
+
+/// The writes of `address` that waited in `stored_in_flight` for a store write of it in flight,
+/// counted as they start waiting, in the whole process.
+pub fn write_followers(address: Address) -> usize {
+    WRITE_FOLLOWERS.lock().get(&address).copied().unwrap_or(0)
+}
+
 /// Runs `hook` inside every store in-flight guard this thread drops, between its landed count and
 /// the removal of its entry, with the guard's address and whether its entry is still in flight,
 /// until [`clear_guard_midpoint`].
@@ -599,6 +622,28 @@ pub(crate) fn guard_midpoint(address: Address, in_flight: impl FnOnce() -> bool)
     MIDPOINT.with(|midpoint| {
         if let Some(hook) = midpoint.borrow().as_ref() {
             hook(address, in_flight());
+        }
+    });
+}
+
+/// Runs `hook` inside every upload guard this thread drops, between the removal of its entry and
+/// its outcome going out, with whether its entry is still in flight, until
+/// [`clear_upload_midpoint`].
+pub fn set_upload_midpoint(hook: impl Fn(bool) + 'static) {
+    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Stops running the hook [`set_upload_midpoint`] set on this thread.
+pub fn clear_upload_midpoint() {
+    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = None);
+}
+
+/// Runs the hook [`set_upload_midpoint`] set on this thread, telling it whether the upload's entry
+/// is still in flight as `in_flight` answers.
+pub(crate) fn upload_midpoint(in_flight: impl FnOnce() -> bool) {
+    UPLOAD_MIDPOINT.with(|midpoint| {
+        if let Some(hook) = midpoint.borrow().as_ref() {
+            hook(in_flight());
         }
     });
 }
@@ -632,34 +677,58 @@ pub enum HeldAnswer {
     Placed,
 }
 
-/// Delegating store holding the memory of every `get_into` of one address, as an I/O operation
-/// holds a read's memory past the read's future: the memory goes to the receiver
-/// [`HoldingStore::wrap`] returns, and the read is answered as its [`HeldAnswer`] says.
+/// Delegating store that holds the memory of every `get_into` of one address past the read's
+/// future, as an I/O operation does, and holds every `put` of that address open. The memory and
+/// the puts go to the [`Holds`] [`HoldingStore::wrap`] returns, and the read is answered as its
+/// [`HeldAnswer`] says.
 pub struct HoldingStore {
     inner: Arc<dyn crate::immutable_store::ImmutableStore>,
     address: Address,
     answer: HeldAnswer,
     held: tokio::sync::mpsc::UnboundedSender<crate::CallerBuffer>,
+    puts: tokio::sync::mpsc::UnboundedSender<HeldPut>,
+}
+
+/// What a [`HoldingStore`] holds: the memory of its reads, and its puts.
+pub struct Holds {
+    /// The memory of each `get_into` of the address.
+    pub buffers: tokio::sync::mpsc::UnboundedReceiver<crate::CallerBuffer>,
+    /// Each `put` of the address.
+    pub puts: tokio::sync::mpsc::UnboundedReceiver<HeldPut>,
+}
+
+/// A `put` a [`HoldingStore`] holds open, with its payload. The put goes on to the store the holder
+/// wraps once this is dropped. A put whose [`Holds::puts`] is dropped goes on at once.
+pub struct HeldPut {
+    /// The payload the put was given.
+    pub payload: Option<Bytes>,
+    _release: tokio::sync::oneshot::Sender<()>,
 }
 
 impl HoldingStore {
-    /// `inner`, holding the memory of every `get_into` of `address`, and where that memory goes.
+    /// `inner`, holding the memory of every `get_into` of `address` and every `put` of it, and
+    /// where they go.
     pub fn wrap(
         inner: Arc<dyn crate::immutable_store::ImmutableStore>,
         address: Address,
         answer: HeldAnswer,
-    ) -> (
-        Arc<dyn crate::immutable_store::ImmutableStore>,
-        tokio::sync::mpsc::UnboundedReceiver<crate::CallerBuffer>,
-    ) {
-        let (held, receiver) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (Arc<dyn crate::immutable_store::ImmutableStore>, Holds) {
+        let (held, buffers) = tokio::sync::mpsc::unbounded_channel();
+        let (puts, held_puts) = tokio::sync::mpsc::unbounded_channel();
         let store = Arc::new(HoldingStore {
             inner,
             address,
             answer,
             held,
+            puts,
         });
-        (store, receiver)
+        (
+            store,
+            Holds {
+                buffers,
+                puts: held_puts,
+            },
+        )
     }
 }
 
@@ -748,6 +817,14 @@ impl crate::immutable_store::ImmutableStore for HoldingStore {
         payload: Option<Bytes>,
         force: bool,
     ) -> Result<(), crate::immutable_store::StoreError> {
+        if address == self.address {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let _ = self.puts.send(HeldPut {
+                payload: payload.clone(),
+                _release: release,
+            });
+            let _ = released.await;
+        }
         self.inner
             .clone()
             .put(partition, address, fragment, payload, force)
@@ -838,10 +915,14 @@ pub enum StoreCall {
     Store,
     CompareAndSwap,
     List,
+    /// The end of a listing, once every pair the wrapped store listed has been forwarded.
+    ListEnd,
 }
 
 /// Runs before a [`HookedStore`] forwards a call, with the key and key type the call names, and a
-/// zero key for a list. An error fails the call, which then reaches no store.
+/// zero key for a list. An error fails the call, which then reaches no store. Runs again with
+/// [`StoreCall::ListEnd`] at the end of a listing that ended without an error, where an error ends
+/// the listing with it, after the pairs it listed.
 type Hook = Box<dyn Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync>;
 
 /// Awaited after a [`HookedStore`] forwards a load, store or compare-and-swap that the store
@@ -863,22 +944,26 @@ pub type Answered = Box<
 type Flushed = Box<dyn Fn() + Send + Sync>;
 
 /// A mutable store that forwards every call to `inner`, after its hook sees each load, store,
-/// compare-and-swap and list, and before its `answered` hook, if any, sees each load, store and
-/// compare-and-swap the store answers without an error, and its `flushed` hook, if any, each
-/// flush. One that keeps zero keys answers a load of a key `inner` holds no value for with zero,
-/// where `inner` answers `AddressNotFound`, as a store that keeps a key set to zero answers.
+/// compare-and-swap and list, and the end of each listing, and before its `answered` hook, if
+/// any, sees each load, store and compare-and-swap the store answers without an error, and its
+/// `flushed` hook, if any, each flush. One that keeps zero keys answers a load of a key `inner`
+/// holds no value for with zero, where `inner` answers `AddressNotFound`, as a store that keeps a
+/// key set to zero answers. One that gives up listings ends each listing of its key type with
+/// [`SlowDown`](lore_base::error::SlowDown) after its count of pairs.
 pub struct HookedStore {
     inner: Arc<dyn MutableStore>,
     hook: Hook,
     answered: Option<Answered>,
     flushed: Option<Flushed>,
     keeps_zero_keys: bool,
+    /// The key type whose listings give up, and after how many pairs.
+    gives_up: Option<(KeyType, usize)>,
 }
 
 impl HookedStore {
-    /// `inner`, with `hook` run before each load, store, compare-and-swap and list it forwards, and
-    /// `answered`, if any, after each load, store and compare-and-swap the store answers without an
-    /// error.
+    /// `inner`, with `hook` run before each load, store, compare-and-swap and list it forwards and
+    /// at the end of each listing, and `answered`, if any, after each load, store and
+    /// compare-and-swap the store answers without an error.
     pub fn wrap(
         inner: Arc<dyn MutableStore>,
         hook: impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static,
@@ -910,6 +995,7 @@ impl HookedStore {
             answered,
             flushed,
             keeps_zero_keys: false,
+            gives_up: None,
         })
     }
 
@@ -921,6 +1007,31 @@ impl HookedStore {
             answered: None,
             flushed: None,
             keeps_zero_keys: true,
+            gives_up: None,
+        })
+    }
+
+    /// `inner`, giving up each listing of `key_type`: the listing ends with
+    /// [`SlowDown`](lore_base::error::SlowDown) after every pair `inner` lists.
+    pub fn giving_up_listing(inner: Arc<dyn MutableStore>, key_type: KeyType) -> Arc<Self> {
+        Self::giving_up_listing_after(inner, key_type, usize::MAX)
+    }
+
+    /// `inner`, giving up each listing of `key_type` after its first `pairs` pairs, or after every
+    /// pair `inner` lists where it lists fewer: the listing ends there with
+    /// [`SlowDown`](lore_base::error::SlowDown).
+    pub fn giving_up_listing_after(
+        inner: Arc<dyn MutableStore>,
+        key_type: KeyType,
+        pairs: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hook: Box::new(|_, _, _| Ok(())),
+            answered: None,
+            flushed: None,
+            keeps_zero_keys: false,
+            gives_up: Some((key_type, pairs)),
         })
     }
 
@@ -1033,10 +1144,34 @@ impl MutableStore for HookedStore {
         consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         (self.hook)(StoreCall::List, Hash::default(), key_type)?;
-        self.inner
+        let mut listed = self
+            .inner
             .clone()
             .list(partition, key_type, consistency)
-            .await
+            .await?;
+        let gives_up_after = match self.gives_up {
+            Some((listed_type, pairs)) if listed_type == key_type => Some(pairs),
+            _ => None,
+        };
+        Ok(KeyValueStream::spawn(move |sender| async move {
+            let mut sent = 0;
+            loop {
+                if gives_up_after == Some(sent) {
+                    return Err(StoreError::from(lore_base::error::SlowDown));
+                }
+                let Some(pair) = listed.next().await else {
+                    break;
+                };
+                if sender.send(pair?).is_err() {
+                    return Ok(());
+                }
+                sent += 1;
+            }
+            if gives_up_after.is_some() {
+                return Err(StoreError::from(lore_base::error::SlowDown));
+            }
+            (self.hook)(StoreCall::ListEnd, Hash::default(), key_type)
+        }))
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
@@ -1073,6 +1208,7 @@ type ImmutableHook =
 pub struct HookedImmutableStore {
     inner: Arc<dyn ImmutableStore>,
     hook: ImmutableHook,
+    max_query_batch: Option<usize>,
 }
 
 impl HookedImmutableStore {
@@ -1084,9 +1220,23 @@ impl HookedImmutableStore {
         + Sync
         + 'static,
     ) -> Arc<Self> {
+        Self::wrap_with_query_batch(inner, None, hook)
+    }
+
+    /// [`Self::wrap`], reporting `max_query_batch` as its largest query and refusing a larger one
+    /// with `Oversized`, where it is set.
+    pub fn wrap_with_query_batch(
+        inner: Arc<dyn ImmutableStore>,
+        max_query_batch: Option<usize>,
+        hook: impl Fn(ImmutableCall, Partition, Address) -> Result<(), StoreError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             hook: Box::new(hook),
+            max_query_batch,
         })
     }
 }
@@ -1158,6 +1308,13 @@ impl ImmutableStore for HookedImmutableStore {
         addresses: &[Address],
         results: &mut [StoreMatchResult],
     ) -> Result<(), StoreError> {
+        if let Some(max) = self.max_query_batch
+            && addresses.len() > max
+        {
+            return Err(StoreError::from(crate::errors::Oversized {
+                context: format!("a query of {} addresses, over {max}", addresses.len()),
+            }));
+        }
         for address in addresses {
             (self.hook)(ImmutableCall::Query, partition, *address)?;
         }
@@ -1242,7 +1399,8 @@ impl ImmutableStore for HookedImmutableStore {
     }
 
     fn max_query_batch(&self) -> Option<usize> {
-        self.inner.max_query_batch()
+        self.max_query_batch
+            .or_else(|| self.inner.max_query_batch())
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
@@ -1290,4 +1448,80 @@ impl ImmutableStore for HookedImmutableStore {
             )
             .await
     }
+}
+
+/// The size of a leaf [`put_leaf`] stores.
+pub const LEAF_SIZE: u64 = 100;
+
+/// Stores `payload` in `partition` of `store` as a fragment with `flags` declaring `size_content`
+/// bytes, at the address of its hash, and returns the address.
+pub async fn put_fragment(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    payload: Vec<u8>,
+    flags: u32,
+    size_content: u64,
+) -> Address {
+    let address = Address::zero_context_hash(crate::hash::hash_slice(&payload));
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            Fragment {
+                flags,
+                size_payload: payload.len() as u32,
+                size_content,
+            },
+            Some(Bytes::from(payload)),
+            false,
+        )
+        .await
+        .expect("store a fragment");
+    address
+}
+
+/// The hash of a leaf of [`LEAF_SIZE`] bytes that `seed` makes distinct, stored in `partition` of
+/// `store` where `stored` is set.
+pub async fn put_leaf(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    seed: u64,
+    stored: bool,
+) -> Hash {
+    let mut payload = vec![0u8; LEAF_SIZE as usize];
+    payload[..8].copy_from_slice(&seed.to_le_bytes());
+    if !stored {
+        return crate::hash::hash_slice(&payload);
+    }
+    put_fragment(store, partition, payload, 0, LEAF_SIZE)
+        .await
+        .hash
+}
+
+/// Stores in `partition` of `store` a fragment list of `entries`, each a hash and its offset,
+/// declaring `size_content` bytes, and returns its address.
+pub async fn put_list(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    entries: &[(Hash, u64)],
+    size_content: u64,
+) -> Address {
+    use zerocopy::IntoBytes;
+
+    let references: Vec<crate::types::FragmentReference> = entries
+        .iter()
+        .map(|&(hash, offset_content)| crate::types::FragmentReference {
+            hash,
+            offset_content,
+        })
+        .collect();
+    put_fragment(
+        store,
+        partition,
+        references.as_bytes().to_vec(),
+        crate::fragment_flags::FragmentFlags::PayloadFragmented.bits(),
+        size_content,
+    )
+    .await
 }

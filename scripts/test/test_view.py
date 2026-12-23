@@ -2,10 +2,17 @@
 # SPDX-License-Identifier: MIT
 import logging
 import os
+import shutil
 
 import pytest
 from lore_parsers import parse_status_json
-from test_utils import commit_and_push_files, to_posix, working_tree_files
+from test_utils import (
+    commit_and_push_files,
+    registered_links,
+    to_posix,
+    view_file,
+    working_tree_files,
+)
 
 from lore import Lore
 
@@ -148,17 +155,18 @@ def test_view(new_lore_repo, scratch_dir):
 
 
 @pytest.mark.smoke
-def test_view_clone_creates_a_directory_whose_children_the_view_excludes(
+def test_view_clone_creates_a_directory_whose_children_the_view_excludes_only_named(
     new_lore_repo, scratch_dir
 ):
     """A clone under a view that excludes every child of a directory, but not the
-    directory itself, creates the directory empty.
+    directory itself, creates the directory empty only where the view names it.
 
     The committed tree holds `data` with two files and a nested subdirectory, and
-    an unrelated top-level file. Under `data/**`, and under `!/data/` and
-    `/data/**`, the view keeps `data` and excludes what it holds, and the clone
-    creates it empty. Either way the clone holds `keep.txt`, and a scan reports no
-    changes.
+    an unrelated top-level file. Under `data/**` the view keeps `data` without
+    naming it and excludes what it holds, and the clone leaves it out, as nothing
+    is placed in it. Under `!/data/` and `/data/**` the view names `data`, and the
+    clone creates it empty. Either way the clone holds `keep.txt`, and a scan
+    reports no changes.
     """
     repo: Lore = new_lore_repo()
 
@@ -181,7 +189,7 @@ def test_view_clone_creates_a_directory_whose_children_the_view_excludes(
 
     view_dir = scratch_dir("view", create=True)
     for name, rules, created in [
-        ("below", ["data/**"], [emptied_dir, keep]),
+        ("below", ["data/**"], [keep]),
         ("re-included", ["!/data/", "/data/**"], [emptied_dir, keep]),
     ]:
         view_path = os.path.join(view_dir, f"{name}.txt")
@@ -341,6 +349,137 @@ def test_forced_stage_scan_commits_files_the_view_excludes_below_a_link_and_a_la
         source.sync()
         with source.open_file(source_path) as committed:
             assert committed.read() == content, path
+
+
+def nested_link_repositories(
+    new_lore_repo, nested_source: str = "/"
+) -> tuple[Lore, Lore, Lore]:
+    """A pushed repository holding `top.txt` at its first revision, a pushed repository holding
+    `outer.txt` and a link `Nested` to `nested_source` of a third, and the third, which holds
+    `inner.txt`, and `nested_source` as an empty directory where it isn't the root."""
+    repo: Lore = new_lore_repo()
+    outer: Lore = new_lore_repo(repo.name + "_outer")
+    inner: Lore = new_lore_repo(repo.name + "_inner")
+    commit_and_push_files(repo, ["top.txt"])
+    commit_and_push_files(outer, ["outer.txt"])
+    empty = (nested_source.strip("/"),) if nested_source != "/" else ()
+    commit_and_push_files(inner, ["inner.txt"], directories=empty)
+    outer.link_add("Nested", inner.get_id(), nested_source)
+    outer.commit("Add nested link")
+    outer.push()
+    return repo, outer, inner
+
+
+def mount_files(repo: Lore) -> list[str]:
+    """The working tree entries of `repo` at and below `Lib`."""
+    return [
+        path
+        for path in working_tree_files(repo, directories=True)
+        if path == "Lib" or path.startswith("Lib/")
+    ]
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "rules",
+    [
+        ["/*", "!/Lib/", "/Lib/*", "!/Lib/Nested/"],
+        ["/*", "!/Lib/Nested/inner.txt"],
+    ],
+    ids=["directory-rule", "file-rule"],
+)
+def test_a_link_a_rule_re_includes_follows_the_view(new_lore_repo, scratch_dir, rules):
+    """A link that a rule for any path excludes is in view where a rule re-includes its mount as a
+    directory, or a file below it. `link add`, a sync, a clone and a reset of the removed mount
+    write what the view keeps below it, through a nested link. A scan finds an edit there, a sync
+    brings a repin of both links and takes the link's removal, and a reset to a revision without
+    the link takes its mount."""
+    repo, outer, inner = nested_link_repositories(new_lore_repo)
+    view = view_file(scratch_dir, "view", rules)
+    expected = ["Lib", "Lib/Nested", "Lib/Nested/inner.txt"]
+    synced: Lore = repo.clone(view=view)
+    instance: Lore = repo.clone(view=view)
+
+    instance.link_add("Lib", outer.get_id(), "/")
+    instance.commit("Add link")
+    instance.push()
+    assert working_tree_files(instance, directories=True) == expected, "link add"
+    synced.sync()
+    assert working_tree_files(synced, directories=True) == expected, "sync"
+    clone: Lore = repo.clone(view=view)
+    assert working_tree_files(clone, directories=True) == expected, "clone"
+    shutil.rmtree(os.path.join(clone.path, "Lib"))
+    clone.reset("Lib")
+    assert working_tree_files(clone, directories=True) == expected, "reset"
+    clone.reset("Lib", revision="@1")
+    assert working_tree_files(clone, directories=True) == [], "reset to before the link"
+
+    synced.write_files({"Lib/Nested/inner.txt": "edited\n"})
+    scanned = parse_status_json(synced.status(scan=True, json=True))
+    assert [to_posix(entry["path"]) for entry in scanned] == ["Lib/Nested/inner.txt"], (
+        "scan of an edit"
+    )
+    synced.reset("Lib/Nested/inner.txt")
+
+    inner.write_commit_push("Change", {"inner.txt": "changed\n"})
+    outer.link_update("Nested")
+    outer.commit("Repin the nested link")
+    outer.push()
+    instance.link_update("Lib")
+    instance.commit("Repin the link")
+    instance.push()
+    synced.sync()
+    assert synced.read_files()["Lib/Nested/inner.txt"] == "changed\n", "repin"
+
+    instance.link_remove("Lib")
+    instance.commit("Remove the link")
+    instance.push()
+    synced.sync()
+    assert working_tree_files(synced, directories=True) == [], "remove"
+    assert parse_status_json(synced.status(scan=True, json=True)) == [], "scan"
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "rules,expected,expected_other",
+    [
+        (None, ["Lib", "Lib/Nested", "Lib/outer.txt"], ["Lib", "Lib/other.txt"]),
+        (["/*", "!/Lib/", "/Lib/*", "!/Lib/**/Saved/Config/"], ["Lib"], ["Lib"]),
+        (["*.txt"], ["Lib", "Lib/Nested"], []),
+    ],
+    ids=["no-view", "named", "kept"],
+)
+def test_a_link_mount_is_created_as_a_directory_is(
+    new_lore_repo, scratch_dir, rules, expected, expected_other
+):
+    """A link mount stands for itself where a directory holding the same would: where the view
+    keeps it and names it or its linked tree is empty, as `Nested` is. Otherwise it stands only
+    as the parent of what is written below it. `link add`, a sync adding the link, a clone and a
+    sync of the link to another repository each create it so."""
+    repo, outer, _ = nested_link_repositories(new_lore_repo, "/Empty")
+    other: Lore = new_lore_repo(repo.name + "_other")
+    commit_and_push_files(other, ["other.txt"])
+    view = view_file(scratch_dir, "view", rules) if rules else None
+    synced: Lore = repo.clone(view=view)
+    instance: Lore = repo.clone(view=view)
+
+    instance.link_add("Lib", outer.get_id(), "/")
+    instance.commit("Add link")
+    instance.push()
+    assert mount_files(instance) == expected, "link add"
+    synced.sync()
+    assert mount_files(synced) == expected, "sync"
+    assert mount_files(repo.clone(view=view)) == expected, "clone"
+
+    instance.link_remove("Lib")
+    instance.link_add("Lib", other.get_id(), "/")
+    instance.commit("Link another repository")
+    instance.push()
+    synced.sync()
+    assert registered_links(synced) == registered_links(instance), "the link moved"
+    assert mount_files(synced) == expected_other, "sync of a link to another repository"
 
 
 @pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
