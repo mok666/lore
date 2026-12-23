@@ -16,7 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 COPY . .
 
-RUN cargo build --locked --release -p lore-server \
+# A shipped server aborts on a panic (ADR-00063), and the `release` profile unwinds.
+RUN CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release -p lore-server \
     && install -m 0755 target/release/loreserver /loreserver \
     && sha256sum /loreserver > /loreserver.sha256
 
