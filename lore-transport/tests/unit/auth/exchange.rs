@@ -638,6 +638,13 @@ mod refused {
                 session_start(&endpoint, &[], SuppliedCredentials::new(AUTHN_ONE, "")).await;
 
             assert!(started.is_err_and(|err| err.is_not_authorized()), "{case}");
+            // The client connects before the server records the connection, and a start refused
+            // locally never waits for the server.
+            wait_until(
+                || !server.requested_session_starts_per_connection().is_empty(),
+                "the server did not accept the connection",
+            )
+            .await;
             assert_eq!(
                 server.requested_session_starts_per_connection(),
                 [0],
