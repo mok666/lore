@@ -23,7 +23,7 @@
 //!   -e LORE_TURSO_URL=http://sqld:8080 \
 //!   -e LORE_R2_ENDPOINT_URL=http://minio:9000 -e LORE_R2_BUCKET=lore-immutable-store-test \
 //!   -e LORE_R2_ACCESS_KEY_ID=lorelocal -e LORE_R2_SECRET_ACCESS_KEY=lorelocal \
-//!   rust:1.97.1 cargo test -p lore-cloudflare --features integration_tests --tests
+//!   rust:1.98.1 cargo test -p lore-cloudflare --features integration_tests --tests
 //! ```
 //!
 //! The R2 variables are the ones the plugin resolves, not test-only ones: the safe rehearsal and

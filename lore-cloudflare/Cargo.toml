@@ -27,6 +27,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 # The conformance suites (`conformance` / `mutable_conformance`) are behind `lore-storage/test-util`.
 lore-storage = { workspace = true, features = ["test-util"] }
 # The integration tests run against real servers, whose failures the store can only describe by
