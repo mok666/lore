@@ -311,9 +311,9 @@ first, lose the socket and leave dead endpoints.
   - A request answering a change queues the stale spellings it leaves without waiting
     (`invalidate_spellings`).
 - **Metrics.** Per-opcode log2 latency histograms and allocation high-water marks, lock-free and
-  allocation-free (`src/metrics.rs`). Allocations are counted while `set_allocation_counting(true)`
-  is in effect. The count covers the global allocator and the private rpmalloc heaps (node blocks,
-  GrowVec chunks).
+  allocation-free (`src/metrics.rs`). Allocations are counted while any `AllocationCounting` guard
+  from `count_allocations()` is held. The count covers the global allocator and the private
+  rpmalloc heaps (node blocks, GrowVec chunks).
 
 ### Mount lifecycle in the service
 
@@ -1004,7 +1004,7 @@ State is rebuilt at every mount.
   after its store flush and before it serves the files from the store, synced under `--sync-data`;
   a commit whose records cannot be written back serves none of them from the store
   (`hand_over_committed`, `lore-revision/src/commit.rs`). Before it flips them, the mount waits,
-  up to 10 ms, until the filesystem holding `write/` stamps later than the latest of those times
+  starting no probe after 10 ms, until the filesystem holding `write/` stamps later than the latest of those times
   (`wait_until_settled`), so a write after a flip shows a later time than the one recorded. It
   clears the record of each file it keeps local, whatever time a plain status recorded for it
   before, and writes the records back, so a plain status reads the file rather than compare it by
@@ -1205,13 +1205,13 @@ warm-up also logs one debug line of its own; the cache runs inside the warm-ups 
     it, and otherwise under a cache get permit, fetched and stored; its name table address is read
     from its content, so it is expanded once. A fetch that fails is counted, and a failed node
     block's name table is not fetched.
-  - `<n>`: the discovery walk of cloning with the view filter (`BlockDiscoverDispatcher`,
-    `repository/clone.rs`), entering directories down to `n` levels below the root, so that
-    every directory above that depth lists locally. The walk follows every node's sibling link, so
-    every block holding an entry of a directory it enters loads, and reads and filters the names
-    of directories alone. Blocks load through `block_with_nametable`, as a listing loads them, at
-    most 64 at a time (`warm_tree`, `repository/clone.rs`). `all` walks the whole view; `0`
-    turns the tree part off.
+  - `<n>`: the per-block walk that cloning with root files walks its dependencies with
+    (`BlockDiscoverDispatcher`, `repository/clone.rs`), here with the view filter, entering
+    directories down to `n` levels below the root, so that every directory above that depth lists
+    locally. The walk follows every node's sibling link, so every block holding an entry of a
+    directory it enters loads, and reads and filters the names of directories alone. Blocks load
+    through `block_with_nametable`, as a listing loads them, at most 64 at a time (`warm_tree`,
+    `repository/clone.rs`). `all` walks the whole view; `0` turns the tree part off.
   - Once a swap supersedes the revision the prefetch started on, `blocks` starts no further block
     and the walk no further load (`prefetch_tree`, `prefetch.rs`; `StopWhen`,
     `repository/prefetch.rs`).
@@ -1225,7 +1225,7 @@ warm-up also logs one debug line of its own; the cache runs inside the warm-ups 
 - **Completion.** `prefetch_running` and `prefetch_finished` (`prefetch.rs`) read an
   atomic count and a `Notify`. No request path touches them.
 
-Measured on 2026-09-25 against `lore.internal.epicgames.net/Fortnite`, revision `fe9b2325…`, the
+Measured on 2026-09-25 against an internal Fortnite repository, revision `fe9b2325…`, the
 Linux view, a cold isolated store each run, one storage connection (before r1346) and the prefetch
 before r1351 (block batches with barriers, 256 paths resolving, contents in batches of 256). The
 SD-WAN link (`sdwan0`) carried about 1.6 MiB/s of other traffic before the runs and about 3 MiB/s
@@ -1376,7 +1376,9 @@ Machine prerequisites for `bench_read_targets`:
 `lore-fuse/bench/m2/` times a cold Unreal build on a FUSE instance against the same build on an
 ordinary instance of the same view and revision. Every script sources `common.sh`, which reads
 `M2_ENV` (default `/tmp/lore-fuse-m2/env.sh`) for `LORE`, `LORE_GLOBAL_PATH`,
-`LORE_SERVICE_SOCKET`, `LORE_SERVICE_EXECUTABLE`, `LINUX_MULTIARCH_ROOT` and `BENCH_REV`.
+`LORE_SERVICE_SOCKET`, `LORE_SERVICE_EXECUTABLE`, `LINUX_MULTIARCH_ROOT`, `BENCH_REV` and
+`M2_URL`, the repository `cold-vfs.sh` clones, as `<host>/<repository>` with no scheme and no
+default.
 `M2_OUT` (default `/tmp/lore-fuse-m2/runs`) holds the output, `M2_CORES` (default `0-11`) names
 the CPUs the build is pinned to, and `M2_ACTIONS` (default 12) is UBT's `-MaxParallelActions`.
 
@@ -1437,7 +1439,7 @@ shared memory outside any process or tmpfs was resident until mid-run. Of 125 FU
 no row with that much reclaim kept its page cache. W4 warm (±233% to ±810%), `find` warm (up to
 ±1377%) and every statx cell (±13% to ±39%) cannot be called in either direction.
 
-**Cold LOOKUP against the remote** (`lore.internal.epicgames.net/Fortnite` at `fe9b2325…`, Linux
+**Cold LOOKUP against the remote** (an internal Fortnite repository at `fe9b2325…`, Linux
 view, fresh store and service per run, QUIC RTT 135-141 ms, runs alternated back to back on
 2026-09-24; cloning 147 GiB from the same remote ran throughout). Each step builds one cold
 listing, the parent directory of the path stat'ed; wall seconds, two runs each:
@@ -1476,7 +1478,7 @@ MiB/s in every run). Files/s over the whole run:
   fetch. Per-file latency p90 falls from 1.4-3.6 s to 0.4-1.1 s. What remains is the serial start
   (Remaining work) and one RTT per uncached block on each directory's chain.
 
-**Cold build against the remote** (`lore.internal.epicgames.net/Fortnite` at `fe9b2325…`, the
+**Cold build against the remote** (an internal Fortnite repository at `fe9b2325…`, the
 Linux view of the standard view filter, `ShaderCompileWorker` Linux Development, 12 actions on the
 P-cores, a UBA store per run; 2026-09-25, 16 storage connections, r1352). The ordinary instance was
 cloned once and reset between builds; each virtual build starts from an empty store, and its
@@ -1920,7 +1922,7 @@ Reads, listings and prefetch:
   (r1348). `NodeBlock::deserialize_nametable` (`lore-revision/src/state/block.rs`) has no single
   flight of its own, but the storage read single-flight (`lore-storage/src/read_flight.rs`, since
   r1319) sits on its path, so why they repeated is not known.
-- **Remote fetch throughput** (lore-acu). Over the 140 ms path to `lore.internal.epicgames.net` one storage
+- **Remote fetch throughput** (lore-acu). Over a 140 ms path to the remote, one storage
   connection delivers 2-4 MiB/s, 16 deliver 25-29 MiB/s and 32 deliver 38-40 MiB/s (2026-09-25).
   Whether the per-connection cap is the server's congestion control or its send window is not
   known from the client. A command opens one connection unless `--max-connections` or

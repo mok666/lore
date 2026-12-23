@@ -153,20 +153,195 @@ impl FilterLine {
             Compare::Glob => glob_match::glob_match(self.glob.as_str(), text),
         }
     }
+
+    /// Whether `other` is the same line: the same glob, read the same way, with the same bounds.
+    fn same_as(&self, other: &FilterLine) -> bool {
+        self.glob == other.glob
+            && self.negated == other.negated
+            && self.directory == other.directory
+            && self.filename == other.filename
+            && self.min_depth == other.min_depth
+            && self.compare == other.compare
+    }
+
+    /// Records this line, numbered `number`, in `index`: a name rule as one no prefix bounds, and
+    /// any other line by its glob, its brace groups enumerated where the glob is evaluated
+    /// ([`expands`](Self::expands)). `most` is the most components the line can match, the upper
+    /// bound of [`FilterInstance::depth_range`], which a caller adding the line has computed
+    /// already; [`most_components`](Self::most_components) computes it for any other.
+    ///
+    /// Every line [`FilterInstance::add_exclusion`] and [`FilterInstance::add_inclusion`] index
+    /// is recorded here. A companion escapes the braces of a rule compared as text, so they form
+    /// no group and enumerate nothing, and the upper bound doesn't depend on brace groups.
+    fn record(&self, index: &mut RuleIndex, number: usize, most: u32) {
+        if self.filename {
+            index.insert_unprefixed(number, u32::MAX);
+            return;
+        }
+        index.insert(&self.glob, self.expands(), number, most);
+    }
+
+    /// Whether a rule index enumerates this line's brace groups: a path rule the matcher
+    /// evaluates as a glob, holding a `{`.
+    fn expands(&self) -> bool {
+        !self.filename && self.compare != Compare::Text && self.glob.contains('{')
+    }
+
+    /// The most components this line can match, as [`record`](Self::record) takes it.
+    fn most_components(&self) -> u32 {
+        FilterInstance::depth_range(&self.glob, self.filename, self.expands()).1
+    }
+
+    /// Whether a filter's rule indexes can hold this line in a form its text does not settle.
+    ///
+    /// [`FilterInstance::add_path_inclusion`] indexes its lines as text throughout, where
+    /// [`FilterInstance::add_inclusion`] reads a `{` as a brace group and a `\` as an escape. A
+    /// path re-inclusion holding any character the matcher reads as syntax comes with a subtree
+    /// companion holding an escape, which is the line this answers for. Every other line is
+    /// indexed as its text alone says, whichever call added it.
+    fn indexed_by_origin(&self) -> bool {
+        self.negated
+            && self.compare == Compare::Glob
+            && self.glob.ends_with("/**")
+            && self.glob.contains('\\')
+    }
 }
 
 impl FilterInstance {
     /// Whether both hold the same authored rules in the same order, and so answer every path
-    /// the same way. The indexes are derived from the lines, so comparing lines is enough.
+    /// the same way. The indexes are derived from the lines, so comparing lines is enough for two
+    /// filters whose lines were added through the same calls: the lines
+    /// [`FilterLine::indexed_by_origin`] names are indexed by the call that added them.
     pub fn same_rules(&self, other: &FilterInstance) -> bool {
         self.lines.len() == other.lines.len()
-            && self.lines.iter().zip(&other.lines).all(|(a, b)| {
-                a.glob == b.glob
-                    && a.negated == b.negated
-                    && a.directory == b.directory
-                    && a.filename == b.filename
-                    && a.compare == b.compare
-            })
+            && self
+                .lines
+                .iter()
+                .zip(&other.lines)
+                .all(|(a, b)| a.same_as(b))
+    }
+}
+
+/// Where the views of a walk's two sides differ: the lines one holds and the other does not, and
+/// how the lines they share are numbered in each.
+///
+/// The lines the two views share at their start, `shared_start` of them, are numbered alike, and
+/// the `shared_end` they share at their end are numbered from `from_end` in the from view and from
+/// `to_end` in the to view. The lines between, which differ, are recorded in `differing`, whatever
+/// their polarity, by [`FilterLine::record`], which records every line the views' own rule
+/// indexes record.
+///
+/// [`agree_below`](Self::agree_below) answers whether the two views give the same verdicts to
+/// every path below a directory: whether it is excluded, whether its subtree is settled or
+/// covered, and whether the view names it. Each comes from the lines that can match the path and from the rule
+/// indexes, read at the line that decided the parent where the parent is excluded:
+///
+/// - [`FilterInstance::step`] and [`FilterInstance::names_directory_below`] decide a path from
+///   the lines that match it, in order, floored at the line that decided its excluded parent. A
+///   differing line the index finds no reach for below the directory matches no path below it,
+///   so the lines that do are shared lines, in the same order in both views.
+/// - `RuleIndex::below`, read by [`FilterInstance::settles_subtree`],
+///   [`FilterInstance::last_exclusion`] and [`FilterInstance::covers_subtree`], compares the highest line and the greatest depth of the
+///   rules recorded at the nodes it visits. Every node a query for a path below the directory
+///   visits is one a query for the directory itself visits or lies below one, so where
+///   `differing` holds no rule at any of those nodes, at any depth, the records read hold the
+///   same shared rules in both views. Their highest lines then compare with a floor alike in both
+///   numberings, which both keep in order.
+///
+/// So where both views are excluded or both included at the directory, and where excluded both
+/// were decided at the same shared line, every path below gets the same verdicts, and the lines
+/// that decide each are again the same shared line, by induction down the tree. An included
+/// state's line is not read: a step below an included directory reads every line.
+///
+/// [`FilterInstance::add_path_inclusion`] records its lines in a form of its own, which matches
+/// what [`FilterLine::record`] records for the same lines except where its path holds a character
+/// the matcher reads as syntax, whose subtree companion [`FilterLine::indexed_by_origin`] names.
+/// A view holding such a companion gets no difference, so a walk compares the two views path by
+/// path.
+#[lore_macro::test_pub]
+#[derive(Debug)]
+pub(crate) struct ViewDifference {
+    shared_start: u32,
+    shared_end: u32,
+    from_end: u32,
+    to_end: u32,
+    differing: RuleIndex,
+}
+
+impl ViewDifference {
+    /// The difference between the views `from` and `to`, or `None` where it could never answer
+    /// that the views agree: a differing line reaches every path, or a view holds a line its
+    /// rule indexes record by the call that added it.
+    #[lore_macro::test_pub]
+    pub(crate) fn between(from: &FilterInstance, to: &FilterInstance) -> Option<Self> {
+        if from
+            .lines
+            .iter()
+            .chain(&to.lines)
+            .any(FilterLine::indexed_by_origin)
+        {
+            return None;
+        }
+        let shared_start = from
+            .lines
+            .iter()
+            .zip(&to.lines)
+            .take_while(|(a, b)| a.same_as(b))
+            .count();
+        let shared_end = from.lines[shared_start..]
+            .iter()
+            .rev()
+            .zip(to.lines[shared_start..].iter().rev())
+            .take_while(|(a, b)| a.same_as(b))
+            .count();
+        let from_end = from.lines.len() - shared_end;
+        let to_end = to.lines.len() - shared_end;
+        let mut differing = RuleIndex::default();
+        for (number, line) in from.lines[shared_start..from_end]
+            .iter()
+            .chain(&to.lines[shared_start..to_end])
+            .enumerate()
+        {
+            line.record(&mut differing, number, line.most_components());
+            if differing.unprefixed.lines > 0 {
+                return None;
+            }
+        }
+        Some(Self {
+            shared_start: shared_start as u32,
+            shared_end: shared_end as u32,
+            from_end: from_end as u32,
+            to_end: to_end as u32,
+            differing,
+        })
+    }
+
+    /// The to view's number for the from view's line `line`, where the two share it.
+    fn to_line(&self, line: u32) -> Option<u32> {
+        if line < self.shared_start {
+            Some(line)
+        } else if line >= self.from_end && line < self.from_end + self.shared_end {
+            Some(line - self.from_end + self.to_end)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the two views give every path strictly below the lowercase directory `path` the
+    /// verdicts the other gives it, where the from view's verdict at `path` is `from` and the to
+    /// view's `to`. `false` wherever that is not certain.
+    ///
+    /// The differing lines are asked at depth `0`, so a rule is found wherever it is recorded,
+    /// however few components it can match: a rule index pairs one rule's line with another's
+    /// depth.
+    #[lore_macro::test_pub]
+    pub(crate) fn agree_below(&self, from: FilterState, to: FilterState, path: &str) -> bool {
+        if from.excluded != to.excluded
+            || (from.excluded && self.to_line(from.decided_at) != Some(to.decided_at))
+        {
+            return false;
+        }
+        !self.differing.below(path, 0, 0)
     }
 }
 
@@ -818,9 +993,16 @@ const MAX_ALTERNATIVES: usize = 64;
 ///
 /// Over-approximating costs traversal, under-approximating drops content, so
 /// every uncertain case answers "a rule reaches here".
+///
+/// The nodes form an arena, with the root at index 0 once a rule is recorded
+/// below it, and the edges' text shares one buffer, so an index that records no
+/// rule below the root allocates nothing, a node with no children allocates
+/// nothing of its own, and adding a child moves 16 bytes for each edge that
+/// sorts after it.
 #[derive(Clone, Debug, Default)]
 struct RuleIndex {
-    root: RuleNode,
+    nodes: Vec<RuleNode>,
+    text: EdgeText,
     /// Rules no leading component can rule out: a name rule, matched at any
     /// depth, and a glob whose first component the index cannot compare.
     unprefixed: RuleReach,
@@ -828,11 +1010,11 @@ struct RuleIndex {
 
 #[derive(Clone, Debug, Default)]
 struct RuleNode {
-    /// Component to child: the text components sorted by their text, then the
+    /// Edges to the children: the text components sorted by their text, then the
     /// patterns. A walk finds the one text that matches through
-    /// [`text`](Self::text), as adding a rule does, and tries every pattern. A
-    /// `Vec` rather than a map: a lookup is a few compares with no hashing.
-    children: Vec<(Component, RuleNode)>,
+    /// [`RuleIndex::text_edge`], as adding a rule does, and tries every pattern.
+    /// A `Vec` rather than a map: a lookup is a few compares with no hashing.
+    children: Vec<RuleEdge>,
     /// Rules sitting strictly below this node.
     below: RuleReach,
     /// Rules whose next component the index cannot compare, such as a `**`, so
@@ -840,73 +1022,53 @@ struct RuleNode {
     wildcard_tail: RuleReach,
 }
 
-/// A leading component of an indexed glob, compared with one path component as
-/// `kind` says.
-#[derive(Clone, Debug)]
-struct Component {
-    glob: String,
+/// An edge from a [`RuleNode`]: the range of [`RuleIndex::text`] its component
+/// spans, compared with one path component as `kind` says, and the child it
+/// leads to.
+#[derive(Clone, Copy, Debug)]
+struct RuleEdge {
+    start: u32,
+    end: u32,
+    child: u32,
     kind: ComponentKind,
 }
 
 impl RuleNode {
-    /// Records `reach` as below this node, and returns the child for the
-    /// component `glob` compared as `kind`, added if it is not there.
-    ///
-    /// The kind is part of the edge: `[x]` as text and `[x]` as a pattern match
-    /// different names, so they lead to different children.
-    fn child(&mut self, glob: &str, kind: ComponentKind, reach: RuleReach) -> &mut RuleNode {
-        self.below.widen(reach);
-        let found = match kind {
-            ComponentKind::Pattern => self
-                .patterns()
-                .position(|(edge, _)| edge.glob == glob)
-                .map(|from_last| self.children.len() - 1 - from_last)
-                .ok_or(self.children.len()),
-            ComponentKind::Text => self.text(glob).ok_or_else(|| {
-                self.children.partition_point(|(edge, _)| {
-                    (edge.kind, edge.glob.as_str()) < (ComponentKind::Text, glob)
-                })
-            }),
-        };
-        let position = found.unwrap_or_else(|position| {
-            let edge = Component {
-                glob: glob.to_owned(),
-                kind,
-            };
-            self.children.insert(position, (edge, RuleNode::default()));
-            position
-        });
-        &mut self.children[position].1
-    }
-
     /// The pattern edges, which follow every text edge, from the last.
-    fn patterns(&self) -> impl Iterator<Item = &(Component, RuleNode)> {
+    fn patterns(&self) -> impl Iterator<Item = &RuleEdge> {
         self.children
             .iter()
             .rev()
-            .take_while(|(edge, _)| edge.kind == ComponentKind::Pattern)
-    }
-
-    /// The index of the text edge for `name`. A node of at most
-    /// [`SCANNED_CHILDREN`] edges is scanned and a wider one searched, which is
-    /// the cheaper of the two at either width.
-    fn text(&self, name: &str) -> Option<usize> {
-        if self.children.len() <= SCANNED_CHILDREN {
-            return self
-                .children
-                .iter()
-                .position(|(edge, _)| edge.kind == ComponentKind::Text && edge.glob == name);
-        }
-        self.children
-            .binary_search_by(|(edge, _)| {
-                (edge.kind, edge.glob.as_str()).cmp(&(ComponentKind::Text, name))
-            })
-            .ok()
+            .take_while(|edge| edge.kind == ComponentKind::Pattern)
     }
 }
 
-/// Most edges [`RuleNode::text`] scans for a text component; a wider node is
-/// searched. An equality scan compares an edge's text only where its length
+/// The text of a trie's edges and keys, each a range of one buffer.
+#[derive(Clone, Debug, Default)]
+struct EdgeText(String);
+
+impl EdgeText {
+    /// The bytes of the text spanning `start..end`, which a comparison reads
+    /// without checking for character boundaries.
+    fn bytes(&self, start: u32, end: u32) -> &[u8] {
+        &self.0.as_bytes()[start as usize..end as usize]
+    }
+
+    /// The text spanning `start..end`.
+    fn str(&self, start: u32, end: u32) -> &str {
+        &self.0[start as usize..end as usize]
+    }
+
+    /// Appends `component`, and answers the range it spans.
+    fn push(&mut self, component: &str) -> (u32, u32) {
+        let start = self.0.len() as u32;
+        self.0.push_str(component);
+        (start, self.0.len() as u32)
+    }
+}
+
+/// Most edges [`RuleIndex::text_edge`] scans for a text component; a wider node
+/// is searched. An equality scan compares an edge's text only where its length
 /// matches, which on a narrow node costs less than a binary search's ordered
 /// comparisons.
 #[lore_macro::test_pub]
@@ -1012,21 +1174,23 @@ impl RuleIndex {
     /// Each node on the way down gains the rule as something below it -- at least
     /// the next component, maybe deeper. A component the index cannot compare
     /// ends the descent and marks the node it stops at, because the rule could
-    /// match anything below it. A glob compared throughout names its final node
-    /// and marks nothing below it.
+    /// match anything below it, or, as the first component, marks the rule
+    /// unprefixed. A glob compared throughout names its final node and marks
+    /// nothing below it.
     fn insert_form(&mut self, glob: &str, line: usize, depth: u32) {
         let reach = RuleReach::rule(line, depth);
         let brackets = bracket_holds_separator(glob);
-        let mut node = &mut self.root;
+        let mut node = 0;
         for (index, component) in glob.split('/').enumerate() {
             let Some(kind) = component_kind(component, brackets) else {
                 if index == 0 {
                     self.unprefixed.widen(reach);
+                } else {
+                    self.nodes[node].wildcard_tail.widen(reach);
                 }
-                node.wildcard_tail.widen(reach);
                 return;
             };
-            node = node.child(component, kind, reach);
+            node = self.child(node, component, kind, reach);
         }
     }
 
@@ -1035,11 +1199,74 @@ impl RuleIndex {
     /// holds.
     fn insert_subtree(&mut self, path: &str, line: usize) {
         let reach = RuleReach::rule(line, u32::MAX);
-        let mut node = &mut self.root;
+        let mut node = 0;
         for component in path.split('/') {
-            node = node.child(component, ComponentKind::Text, reach);
+            node = self.child(node, component, ComponentKind::Text, reach);
         }
-        node.wildcard_tail.widen(reach);
+        self.nodes[node].wildcard_tail.widen(reach);
+    }
+
+    /// Records `reach` as below node `parent`, and returns the child for the
+    /// component `glob` compared as `kind`, added if it is not there. Adds the
+    /// root first where the index has none.
+    ///
+    /// The kind is part of the edge: `[x]` as text and `[x]` as a pattern match
+    /// different names, so they lead to different children.
+    fn child(&mut self, parent: usize, glob: &str, kind: ComponentKind, reach: RuleReach) -> usize {
+        if self.nodes.is_empty() {
+            self.nodes.push(RuleNode::default());
+        }
+        self.nodes[parent].below.widen(reach);
+        let node = &self.nodes[parent];
+        let found = match kind {
+            ComponentKind::Pattern => node
+                .patterns()
+                .position(|edge| self.edge_text(edge) == glob.as_bytes())
+                .map(|from_last| node.children.len() - 1 - from_last)
+                .ok_or(node.children.len()),
+            ComponentKind::Text => self.text_edge(node, glob).ok_or_else(|| {
+                node.children.partition_point(|edge| {
+                    (edge.kind, self.edge_text(edge)) < (ComponentKind::Text, glob.as_bytes())
+                })
+            }),
+        };
+        match found {
+            Ok(index) => node.children[index].child as usize,
+            Err(index) => {
+                let (start, end) = self.text.push(glob);
+                let child = self.nodes.len();
+                self.nodes.push(RuleNode::default());
+                let edge = RuleEdge {
+                    start,
+                    end,
+                    child: child as u32,
+                    kind,
+                };
+                self.nodes[parent].children.insert(index, edge);
+                child
+            }
+        }
+    }
+
+    /// The bytes of `edge`'s component.
+    fn edge_text(&self, edge: &RuleEdge) -> &[u8] {
+        self.text.bytes(edge.start, edge.end)
+    }
+
+    /// The index of `node`'s text edge for `name`. A node of at most
+    /// [`SCANNED_CHILDREN`] edges is scanned and a wider one searched, which is
+    /// the cheaper of the two at either width.
+    fn text_edge(&self, node: &RuleNode, name: &str) -> Option<usize> {
+        if node.children.len() <= SCANNED_CHILDREN {
+            return node.children.iter().position(|edge| {
+                edge.kind == ComponentKind::Text && self.edge_text(edge) == name.as_bytes()
+            });
+        }
+        node.children
+            .binary_search_by(|edge| {
+                (edge.kind, self.edge_text(edge)).cmp(&(ComponentKind::Text, name.as_bytes()))
+            })
+            .ok()
     }
 
     /// Records the rule on line `line` as one no prefix bounds, so it reaches any
@@ -1050,7 +1277,10 @@ impl RuleIndex {
 
     /// One past the last line of a rule the index records; zero for none.
     fn lines(&self) -> u32 {
-        self.root.below.lines.max(self.unprefixed.lines)
+        self.nodes
+            .first()
+            .map_or(0, |root| root.below.lines)
+            .max(self.unprefixed.lines)
     }
 
     /// Whether a rule on line `floor` or later can match a path strictly below
@@ -1074,34 +1304,40 @@ impl RuleIndex {
     /// holds everything: any rule the index carries at all lands below it.
     fn below(&self, path: &str, floor: u32, depth: u32) -> bool {
         self.unprefixed.reaches(floor, depth)
-            || (self.root.below.reaches(floor, depth) && self.root.reaches(path, floor, depth))
+            || self.nodes.first().is_some_and(|root| {
+                root.below.reaches(floor, depth) && self.reaches(root, path, floor, depth)
+            })
     }
-}
 
-impl RuleNode {
-    /// Whether a rule recorded at or below this node can match a path strictly
-    /// below the queried one. `rest` is the part of that path below this node.
-    /// See [`RuleIndex::below`].
+    /// Whether a rule recorded at or below `node` can match a path strictly
+    /// below the queried one. `rest` is the part of that path below `node`.
+    /// See [`below`](Self::below).
     ///
     /// Follows the one text edge that matches in a loop, and each pattern edge
     /// that matches in a call of its own.
-    fn reaches(&self, mut rest: &str, floor: u32, depth: u32) -> bool {
-        let mut node = self;
+    fn reaches<'a>(
+        &'a self,
+        mut node: &'a RuleNode,
+        mut rest: &str,
+        floor: u32,
+        depth: u32,
+    ) -> bool {
         while !rest.is_empty() {
             if node.wildcard_tail.reaches(floor, depth) {
                 return true;
             }
             let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
             rest = tail;
-            for (edge, child) in node.patterns() {
-                if (edge.glob == "*" || glob_match::glob_match(&edge.glob, name))
-                    && child.reaches(rest, floor, depth)
+            for edge in node.patterns() {
+                let glob = self.text.str(edge.start, edge.end);
+                if (glob == "*" || glob_match::glob_match(glob, name))
+                    && self.reaches(&self.nodes[edge.child as usize], rest, floor, depth)
                 {
                     return true;
                 }
             }
-            match node.text(name) {
-                Some(index) => node = &node.children[index].1,
+            match self.text_edge(node, name) {
+                Some(index) => node = &self.nodes[node.children[index].child as usize],
                 None => return false,
             }
         }
@@ -1112,6 +1348,7 @@ impl RuleNode {
 /// Most leading components [`LinePrefixes`] lists a line under. A line with a
 /// longer literal prefix is listed under its first ones, which bounds the lists
 /// one step merges.
+#[lore_macro::test_pub]
 const MAX_PREFIX_COMPONENTS: usize = 7;
 
 /// Fewest lines a filter indexes in [`LinePrefixes`]. A step over fewer scans
@@ -1126,19 +1363,33 @@ const INDEXED_LINES: usize = 1000;
 /// components: the matcher compares text byte for byte, and a `/` outside a
 /// bracket expression matches one separator. Such a line is listed at the node
 /// those components lead to, so a step visits it only for a path that starts
-/// with them. A name rule, and a glob whose first component the index cannot
-/// compare as text, is listed at the root and visited for every path.
+/// with them. A name rule is listed at the root and visited for every path.
+///
+/// A glob whose literal prefix ends at a component the index cannot compare as
+/// text, such as the `**` in `plugins/**/content/*.uasset`, is listed at the node
+/// its prefix leads to under the first later component that is text, `content`
+/// here, and visited only for a path holding that component below the node. In
+/// such a glob a `/` matches only a separator, and nothing but a `**` component
+/// matches one besides, so a component of text, which stands between two `/` or
+/// after the last, matches one whole component of the path. A glob holding a
+/// brace group or a `\`, where a `/` may stand for no separator or for an escaped
+/// one, or a bracket expression that may hold a `/`, or no later component of
+/// text, is listed at the node itself, and visited for every path below it.
 ///
 /// Lines are added in authored order, so every list ascends, and a step merges
 /// the lists along a path back into authored order. The nodes form an arena,
-/// with the root at index 0. The edges' text shares one buffer and a node keeps
-/// up to four lines inline, so a node holding no more than four lines and no
-/// children allocates nothing of its own.
+/// with the root at index 0. The edges' and the keys' text shares one buffer and
+/// a node keeps up to four lines inline, so a node holding no more than four
+/// lines, no children and no keyed lines allocates nothing of its own. A node
+/// holds its keys narrow and their lines in [`keyed_lines`](Self::keyed_lines),
+/// so adding a key moves 12 bytes for each key that sorts after it.
 #[derive(Clone, Debug)]
 struct LinePrefixes {
     nodes: Vec<PrefixNode>,
-    /// The text of every edge, each a range of it.
-    text: Vec<u8>,
+    /// The text of every edge and every key.
+    text: EdgeText,
+    /// The lines listed under each key, ascending, in the order the keys were added.
+    keyed_lines: Vec<SmallVec<[u32; 4]>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1146,9 +1397,22 @@ struct PrefixNode {
     /// Edges to the children, sorted by their text.
     children: Vec<PrefixEdge>,
     /// Lines whose leading literal components, at most
-    /// [`MAX_PREFIX_COMPONENTS`] of them, lead to this node, ascending. The root
-    /// holds the lines with none, name rules among them.
+    /// [`MAX_PREFIX_COMPONENTS`] of them, lead to this node, listed with no key,
+    /// ascending. The root holds the lines with none, name rules among them.
     lines: SmallVec<[u32; 4]>,
+    /// Lines whose literal prefix leads to this node, by the component of text
+    /// a path has to hold below it, sorted by that text.
+    keyed: Vec<KeyedLines>,
+}
+
+/// The lines a [`PrefixNode`] lists under one component: the range of
+/// [`LinePrefixes::text`] the component spans, and the index of its list in
+/// [`LinePrefixes::keyed_lines`].
+#[derive(Clone, Copy, Debug)]
+struct KeyedLines {
+    start: u32,
+    end: u32,
+    list: u32,
 }
 
 /// An edge from a [`PrefixNode`]: the range of [`LinePrefixes::text`] its
@@ -1160,12 +1424,28 @@ struct PrefixEdge {
     child: u32,
 }
 
+/// The lists of lines a step over one path merges ([`LinePrefixes::lists`]): up to
+/// [`MAX_PREFIX_COMPONENTS`] and the root's held inline, and as many again of
+/// keyed lines, which a path holding more spills to the heap.
+type LineLists<'a> = SmallVec<[&'a [u32]; 2 * (MAX_PREFIX_COMPONENTS + 1)]>;
+
+/// Adds to `lists` the lines of `lines`, ascending, numbered `floor` or later,
+/// where there are any.
+#[inline(always)]
+fn push_from<'a>(lists: &mut LineLists<'a>, lines: &'a [u32], floor: usize) {
+    let start = lines.partition_point(|&line| (line as usize) < floor);
+    if start < lines.len() {
+        lists.push(&lines[start..]);
+    }
+}
+
 impl LinePrefixes {
     /// An index holding the root alone.
     fn new() -> Self {
         Self {
             nodes: vec![PrefixNode::default()],
-            text: Vec::new(),
+            text: EdgeText::default(),
+            keyed_lines: Vec::new(),
         }
     }
 
@@ -1175,37 +1455,88 @@ impl LinePrefixes {
     /// `]`, `\` or `{`, which [`component_kind`] reads as other than text.
     fn insert(&mut self, line: &FilterLine, number: usize) {
         let mut node = 0;
+        let mut key = None;
         if !line.filename {
-            for component in line.glob.split('/').take(MAX_PREFIX_COMPONENTS) {
+            let mut components = line.glob.split('/');
+            let mut taken = 0;
+            while taken < MAX_PREFIX_COMPONENTS
+                && let Some(component) = components.next()
+            {
                 if component_kind(component, false) != Some(ComponentKind::Text) {
+                    key = Self::key(&line.glob, components);
                     break;
                 }
-                node = self.child(node, component.as_bytes());
+                node = self.child(node, component);
+                taken += 1;
             }
         }
-        self.nodes[node].lines.push(number as u32);
+        let number = number as u32;
+        match key {
+            None => self.nodes[node].lines.push(number),
+            Some(key) => {
+                let found = self.keyed(&self.nodes[node], key.as_bytes());
+                match found {
+                    Ok(index) => {
+                        let list = self.nodes[node].keyed[index].list as usize;
+                        self.keyed_lines[list].push(number);
+                    }
+                    Err(index) => {
+                        let (start, end) = self.text.push(key);
+                        let keyed = KeyedLines {
+                            start,
+                            end,
+                            list: self.keyed_lines.len() as u32,
+                        };
+                        self.keyed_lines.push(smallvec::smallvec![number]);
+                        self.nodes[node].keyed.insert(index, keyed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The component of text a path has to hold for `glob` to match it, among
+    /// `later`, the components after the one that ended its literal prefix:
+    /// the first of them that is text, where every `/` of `glob` matches one
+    /// separator. See [`LinePrefixes`].
+    ///
+    /// The later components are read first, so a glob holding no later component of text, such
+    /// as `a/*` or `a/**`, is not scanned whole.
+    fn key<'a>(glob: &str, mut later: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+        later
+            .find(|component| component_kind(component, false) == Some(ComponentKind::Text))
+            .filter(|component| {
+                !component.is_empty()
+                    && !glob.contains(['{', '\\'])
+                    && !bracket_holds_separator(glob)
+            })
+    }
+
+    /// The keyed lines of `node` for `component`: `Ok` with their index, or `Err`
+    /// with the index they sort at.
+    fn keyed(&self, node: &PrefixNode, component: &[u8]) -> Result<usize, usize> {
+        node.keyed
+            .binary_search_by(|keyed| self.text.bytes(keyed.start, keyed.end).cmp(component))
     }
 
     /// The edge out of `node` for `component`: `Ok` with its index, or `Err` with
     /// the index it sorts at.
     fn edge(&self, node: &PrefixNode, component: &[u8]) -> Result<usize, usize> {
-        node.children.binary_search_by(|edge| {
-            self.text[edge.start as usize..edge.end as usize].cmp(component)
-        })
+        node.children
+            .binary_search_by(|edge| self.text.bytes(edge.start, edge.end).cmp(component))
     }
 
     /// The child of node `parent` for `component`, added if it is not there.
-    fn child(&mut self, parent: usize, component: &[u8]) -> usize {
-        match self.edge(&self.nodes[parent], component) {
+    fn child(&mut self, parent: usize, component: &str) -> usize {
+        match self.edge(&self.nodes[parent], component.as_bytes()) {
             Ok(index) => self.nodes[parent].children[index].child as usize,
             Err(index) => {
-                let start = self.text.len() as u32;
-                self.text.extend_from_slice(component);
+                let (start, end) = self.text.push(component);
                 let child = self.nodes.len();
                 self.nodes.push(PrefixNode::default());
                 let edge = PrefixEdge {
                     start,
-                    end: self.text.len() as u32,
+                    end,
                     child: child as u32,
                 };
                 self.nodes[parent].children.insert(index, edge);
@@ -1215,38 +1546,66 @@ impl LinePrefixes {
     }
 
     /// The lines numbered `floor` or later listed at the root and at each node
-    /// `path`'s leading components lead to, one ascending list per node that
-    /// holds any, and how many lists there are. Always inlined, since
-    /// [`visit`](Self::visit) runs for every step of an indexed filter.
+    /// `path`'s leading components lead to, and those such a node lists under a
+    /// component `path` holds below it, one ascending list per node or key that
+    /// holds any. Always inlined, since [`visit`](Self::visit) runs for every
+    /// step of an indexed filter.
     #[inline(always)]
-    fn lists(&self, path: &str, floor: usize) -> ([&[u32]; MAX_PREFIX_COMPONENTS + 1], usize) {
+    fn lists(&self, path: &str, floor: usize) -> LineLists<'_> {
         let mut node = &self.nodes[0];
-        let mut lists: [&[u32]; MAX_PREFIX_COMPONENTS + 1] = [&[]; MAX_PREFIX_COMPONENTS + 1];
-        let mut count = 0;
-        let mut components = path.split('/');
+        let mut lists = SmallVec::new();
+        let mut rest = path;
         loop {
-            let start = node.lines.partition_point(|&line| (line as usize) < floor);
-            if start < node.lines.len() {
-                lists[count] = &node.lines[start..];
-                count += 1;
+            push_from(&mut lists, &node.lines, floor);
+            if !node.keyed.is_empty() {
+                self.push_keyed(&mut lists, node, rest, floor);
             }
-            let Some(component) = components.next() else {
+            if rest.is_empty() {
                 break;
-            };
+            }
+            let (component, tail) = rest.split_once('/').unwrap_or((rest, ""));
             let Ok(index) = self.edge(node, component.as_bytes()) else {
                 break;
             };
             node = &self.nodes[node.children[index].child as usize];
+            rest = tail;
         }
-        (lists, count)
+        lists
+    }
+
+    /// Adds to `lists` the lines numbered `floor` or later that `node` lists
+    /// under a component of `rest`, the part of the path below it, once per key.
+    /// Kept out of [`lists`](Self::lists), which most nodes pass without a key.
+    #[inline(never)]
+    fn push_keyed<'a>(
+        &'a self,
+        lists: &mut LineLists<'a>,
+        node: &'a PrefixNode,
+        rest: &str,
+        floor: usize,
+    ) {
+        for component in rest.split('/') {
+            let Ok(index) = self.keyed(node, component.as_bytes()) else {
+                continue;
+            };
+            let keyed = &self.keyed_lines[node.keyed[index].list as usize];
+            let end = keyed.as_ptr_range().end;
+            if !lists
+                .iter()
+                .any(|list| std::ptr::eq(list.as_ptr_range().end, end))
+            {
+                push_from(lists, keyed, floor);
+            }
+        }
     }
 
     /// Calls `each` in ascending order with every line numbered `floor` or later
     /// that is listed at the root or at a node `path`'s leading components lead
-    /// to, which includes every line that can match `path`.
+    /// to, or under a component `path` holds below such a node, which includes
+    /// every line that can match `path`.
     fn visit(&self, path: &str, floor: usize, mut each: impl FnMut(usize)) {
-        let (mut lists, count) = self.lists(path, floor);
-        let lists = &mut lists[..count];
+        let mut lists = self.lists(path, floor);
+        let lists = &mut lists[..];
         loop {
             let mut next: Option<(usize, u32)> = None;
             for (index, list) in lists.iter().enumerate() {
@@ -1272,9 +1631,9 @@ impl LinePrefixes {
         floor: usize,
         mut accepts: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let (lists, count) = self.lists(path, floor);
+        let lists = self.lists(path, floor);
         let mut last = None;
-        for list in &lists[..count] {
+        for list in &lists {
             for &line in list.iter().rev() {
                 let line = line as usize;
                 if last.is_some_and(|found| line <= found) {
@@ -1461,21 +1820,17 @@ impl FilterInstance {
         let (glob, filename, ending_separator) = Self::compile(glob);
         let literal = is_literal(&glob);
         let expand = !filename && !literal && glob.contains('{');
-        let (min_depth, depth_max) = Self::depth_range(&glob, filename, expand);
-        if filename {
-            self.exclude.insert_unprefixed(self.lines.len(), depth_max);
-        } else {
-            self.exclude
-                .insert(&glob, expand, self.lines.len(), depth_max);
-        }
-        self.push_line(FilterLine {
+        let (min_depth, most) = Self::depth_range(&glob, filename, expand);
+        let line = FilterLine {
             compare: Compare::of(&glob, filename, literal),
+            min_depth,
             glob,
             negated: false,
             directory: ending_separator,
             filename,
-            min_depth,
-        });
+        };
+        line.record(&mut self.exclude, self.lines.len(), most);
+        self.push_line(line);
         Ok(())
     }
 
@@ -1535,32 +1890,32 @@ impl FilterInstance {
             }
         });
 
-        let (min_depth, depth_max) = Self::depth_range(&glob, filename, expand);
-        if !filename {
-            self.reinclude
-                .insert(&glob, expand, self.lines.len(), depth_max);
-        }
-        self.push_line(FilterLine {
+        let (min_depth, most) = Self::depth_range(&glob, filename, expand);
+        let line = FilterLine {
             min_depth,
             compare: Compare::of(&glob, filename, literal),
             glob,
             negated: true,
             directory: ending_separator,
             filename,
-        });
+        };
+        if !filename {
+            line.record(&mut self.reinclude, self.lines.len(), most);
+        }
+        self.push_line(line);
 
         if let Some(subtree) = subtree {
-            let (min_depth, depth_max) = Self::depth_range(&subtree, false, expand);
-            self.reinclude
-                .insert(&subtree, expand, self.lines.len(), depth_max);
-            self.push_line(FilterLine {
+            let (min_depth, most) = Self::depth_range(&subtree, false, expand);
+            let companion = FilterLine {
                 min_depth,
                 compare: Compare::Glob,
                 glob: subtree,
                 negated: true,
                 directory: false,
                 filename: false,
-            });
+            };
+            companion.record(&mut self.reinclude, self.lines.len(), most);
+            self.push_line(companion);
         }
 
         Ok(())
@@ -1697,20 +2052,95 @@ impl FilterInstance {
         if !self.reinclude.below(match_path, from, depth) {
             return from;
         }
-        let start = from as usize + 1;
-        let excludes = |line: &FilterLine| {
+        self.last_line(match_path, from as usize + 1, |line| {
             !line.negated && line.min_depth <= depth && line.hits(match_path, match_name)
-        };
+        })
+        .map_or(from, |number| number as u32)
+    }
+
+    /// The number of the last line numbered `floor` or later that `accepts` takes, among those
+    /// that can match the lowercase `path`: through the line index where the filter has one, and
+    /// otherwise all of them.
+    fn last_line(
+        &self,
+        path: &str,
+        floor: usize,
+        accepts: impl Fn(&FilterLine) -> bool,
+    ) -> Option<usize> {
         match &self.prefixes {
             None => self
                 .lines
-                .get(start..)
-                .and_then(|lines| lines.iter().rposition(excludes))
-                .map_or(from, |offset| (start + offset) as u32),
-            Some(prefixes) => prefixes
-                .last(match_path, start, |number| excludes(&self.lines[number]))
-                .map_or(from, |number| number as u32),
+                .iter()
+                .enumerate()
+                .skip(floor)
+                .rev()
+                .find(|(_, line)| accepts(line))
+                .map(|(number, _)| number),
+            Some(prefixes) => prefixes.last(path, floor, |number| accepts(&self.lines[number])),
         }
+    }
+
+    /// Whether a rule names the directory `path`: a re-inclusion that targets directories matches
+    /// it, and no exclusion after that re-inclusion matches it. A rule targets directories where it
+    /// ends in `/`, such as `!/Engine/Content/`, `!/Plugins/*/` or `!Content/`, or where it is a
+    /// path of literal components, such as `!/Engine/Content`. A rule that matches files as well,
+    /// such as `!/Plugins/**`, `!/Plugins/*` or `!Content`, names no directory, and neither does
+    /// the subtree companion of a path rule. Below an excluded parent, a rule counts only where
+    /// [`step`](Self::step) reads it there: at or after the line that decided the parent, and not
+    /// a name rule, so a rule that lost at an excluded ancestor names nothing below it.
+    ///
+    /// Reads the lines through the line index where the filter has one, and otherwise every line,
+    /// running a glob only for a re-inclusion that targets directories, and asks `parent` for the
+    /// parent's verdict only where such a rule matches `path`.
+    fn names_directory_below(
+        &self,
+        path: &impl FilterPath,
+        parent: impl FnOnce() -> FilterState,
+    ) -> bool {
+        if self.lines.is_empty() || path.is_empty() || path.as_str() == "." {
+            return false;
+        }
+        let lowercase = path.as_lowercase_str();
+        let name = path.name_lowercase();
+        let depth = component_count(lowercase);
+        let matches = |line: &FilterLine| line.min_depth <= depth && line.hits(lowercase, name);
+        let targets_directories =
+            |line: &FilterLine| line.directory || (line.compare == Compare::Text && !line.filename);
+        let names = |floor: usize, pruned: bool| {
+            self.last_line(lowercase, floor, |line| {
+                line.negated
+                    && targets_directories(line)
+                    && !(pruned && line.filename)
+                    && matches(line)
+            })
+        };
+        let Some(last) = names(0, false) else {
+            return false;
+        };
+        let parent = parent();
+        let named = if parent.excluded {
+            names(parent.decided_at as usize, true)
+        } else {
+            Some(last)
+        };
+        named.is_some_and(|named| {
+            self.last_line(lowercase, named + 1, |line| !line.negated && matches(line))
+                .is_none()
+        })
+    }
+
+    /// [`names_directory_below`](Self::names_directory_below), with the parent's verdict folded
+    /// down its ancestors as a walk steps them.
+    #[cfg(feature = "test-util")]
+    #[lore_macro::test_pub]
+    fn names_directory(&self, path: &impl FilterPath) -> bool {
+        self.names_directory_below(path, || match path.as_lowercase_str().rsplit_once('/') {
+            Some((parent, _)) => self.exclusion_state(
+                &RelativePath::new_from_initial_path(parent).expect("a parent path"),
+                true,
+            ),
+            None => FilterState::ROOT,
+        })
     }
 
     /// The exclusion verdict for `path`, given its parent's.
@@ -1811,18 +2241,9 @@ impl FilterInstance {
         } else {
             0
         };
-        let hides = |line: &FilterLine| line.excludes_every_name_below(path, depth);
-        let last = match &self.prefixes {
-            None => self
-                .lines
-                .iter()
-                .enumerate()
-                .skip(floor)
-                .rev()
-                .find(|(_, line)| hides(line))
-                .map(|(number, _)| number),
-            Some(prefixes) => prefixes.last(path, floor, |number| hides(&self.lines[number])),
-        };
+        let last = self.last_line(path, floor, |line| {
+            line.excludes_every_name_below(path, depth)
+        });
         last.is_some_and(|number| {
             !self.reinclude.below(path, number as u32, depth)
                 && (state.excluded || !self.reincludes_a_name_after(number))
@@ -1865,6 +2286,7 @@ impl FilterInstance {
     /// floors at `0` whenever the parent is included: every line applies below
     /// an included directory, exclusions authored before whatever re-inclusion
     /// decided it included.
+    #[lore_macro::test_pub]
     fn covers_subtree(&self, state: FilterState, path: &str, depth: u32) -> bool {
         debug_assert_eq!(
             depth,
@@ -1912,7 +2334,7 @@ impl FilterInstance {
     /// something below it; the contents stay excluded unless such a rule
     /// actually matches them. Git prunes there instead and documents
     /// re-inclusion below an excluded directory as impossible -- one of the
-    /// departures `tests/filter_gitignore.rs` enumerates and asserts.
+    /// departures `tests/unit/filter_gitignore.rs` enumerates and asserts.
     #[cfg(feature = "test-util")]
     #[lore_macro::test_pub]
     fn should_descend(&self, state: FilterState, path: &impl FilterPath) -> bool {
@@ -2083,15 +2505,6 @@ impl FilterStates {
         }
     }
 
-    /// Whether an operation writing the working tree creates the directory these states describe,
-    /// whatever it holds: the view keeps it. A directory the view excludes stands on disk only as
-    /// the parent of what the operation creates below it: a kept file or directory, or a link or
-    /// layer mount. Reads the view slot of states stepped at the directory itself.
-    #[inline]
-    pub fn creates_directory(self) -> bool {
-        !self.view.excluded
-    }
-
     /// Whether the path these states describe is itself excluded, for the slots in `mode`.
     pub fn excluded(self, mode: FilterMode) -> bool {
         self.reason(mode).is_some()
@@ -2115,6 +2528,20 @@ impl Filter {
         let mut filter = Self::default();
         filter.view.add_exclusion("**")?;
         Ok(filter)
+    }
+
+    /// Where this filter's view and `to`'s differ, for a walk comparing a tree under the two
+    /// ([`ViewDifference`]), or `None` where the two hold different ignore rules, or either holds
+    /// one its rule indexes record by the call that added it, or the views' difference can never
+    /// answer that they agree.
+    #[lore_macro::test_pub]
+    pub(crate) fn view_difference(&self, to: &Filter) -> Option<ViewDifference> {
+        if !self.ignore.same_rules(&to.ignore)
+            || self.ignore.lines.iter().any(FilterLine::indexed_by_origin)
+        {
+            return None;
+        }
+        ViewDifference::between(&self.view, &to.view)
     }
 
     /// The same ignore rules with `view` in the view slot, and a fresh
@@ -2428,18 +2855,6 @@ impl Filter {
         self.ancestor(path.as_lowercase_str()).states
     }
 
-    /// The verdict at a link or layer mount, seeding the walk over what is
-    /// mounted there.
-    ///
-    /// [`exclusion_states`](Self::exclusion_states) at `mount_path`, so every
-    /// component is folded as a directory. The mount node's own step does not
-    /// stand in for it: a link node is not a directory, so a directory-only rule
-    /// naming the mount is skipped there, while the same rule reaches the
-    /// content below, which does sit in a directory.
-    pub fn mount_states(&self, mount_path: &impl FilterPath) -> FilterStates {
-        self.exclusion_states(mount_path)
-    }
-
     /// [`exclusion_states`](Self::exclusion_states) for `path`'s parent, seeding
     /// a walk whose first step is `path` itself.
     ///
@@ -2667,6 +3082,97 @@ impl Filter {
                 || self.view.covers_subtree(states.view, lowercase, depth))
     }
 
+    /// Whether an operation writing the working tree creates the directory `path`, whose verdicts
+    /// stepped at `path` itself are `states`, for itself: the view keeps it, and the revision
+    /// holds it `empty` or the view names it (`FilterInstance::names_directory_below`), its
+    /// parent's verdict folded through the memo of ancestors. Any other directory stands on disk
+    /// only as the parent of what the operation creates below it: a kept file, a directory created
+    /// for itself, or a link or layer mount.
+    #[inline]
+    pub fn creates_directory(
+        &self,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+    ) -> bool {
+        !states.view.excluded
+            && (empty
+                || self
+                    .view
+                    .names_directory_below(path, || self.parent_exclusion_states(path).view))
+    }
+
+    /// [`creates_directory`](Self::creates_directory) for a walk that holds `parent`, the verdicts
+    /// at the directory's parent, which it reads in place of folding them.
+    #[inline]
+    pub fn creates_child_directory(
+        &self,
+        parent: FilterStates,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+    ) -> bool {
+        !states.view.excluded && (empty || self.view.names_directory_below(path, || parent.view))
+    }
+
+    /// Whether an operation writing the working tree creates the directory `path`, as far as the
+    /// view decides it at the directory, whose verdicts stepped at `path` itself are `states` and
+    /// at its parent `parent`: `Some(true)` where it creates the directory for itself
+    /// ([`Self::creates_child_directory`]), or the view keeps the directory and everything below
+    /// it and the directory holds something, which is then created; `Some(false)` where the view
+    /// excludes the directory and the walk doesn't enter it, as `enters` says, or the repository
+    /// holds it `empty`; and `None` where only what lies below decides. `enters` is the answer of
+    /// the walk's step at the directory ([`Self::child_excludes_tree`]), which reads the lines that
+    /// can reach below it.
+    pub fn view_creates_child_directory(
+        &self,
+        parent: FilterStates,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+        enters: bool,
+    ) -> Option<bool> {
+        if states.view.excluded {
+            return (empty || !enters).then_some(false);
+        }
+        (self.creates_child_directory(parent, states, path, empty)
+            || self.view_keeps_below(states, path))
+        .then_some(true)
+    }
+
+    /// [`view_creates_child_directory`](Self::view_creates_child_directory) for a caller that holds
+    /// no verdict at the directory's parent, which it folds down the ancestors.
+    pub fn view_creates_directory(
+        &self,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+        enters: bool,
+    ) -> Option<bool> {
+        self.view_creates_child_directory(
+            self.parent_exclusion_states(path),
+            states,
+            path,
+            empty,
+            enters,
+        )
+    }
+
+    /// Whether the view keeps everything at and below the directory `path`, given the verdicts at
+    /// `path` itself: a view that excludes nothing keeps everything.
+    fn view_keeps_below(&self, states: FilterStates, path: &impl FilterPath) -> bool {
+        let lowercase = if path.is_empty() || path.as_str() == "." {
+            ""
+        } else {
+            path.as_lowercase_str()
+        };
+        self.view.is_empty()
+            || (!states.view.excluded
+                && self
+                    .view
+                    .covers_subtree(states.view, lowercase, query_depth(lowercase)))
+    }
+
     /// Whether the view excludes everything below the directory `path`, whatever it is named,
     /// given the verdicts at `path` itself, so a walk can pass over what `path` holds unread. See
     /// [`FilterInstance::hides_below`] for when it can tell.
@@ -2685,6 +3191,15 @@ impl Filter {
     pub fn view_covers_subtree(&self, states: FilterStates, path: &RelativePath) -> bool {
         self.view.is_empty()
             || self.covers_subtree(states, path, query_depth(path.as_str()), FilterMode::View)
+    }
+
+    /// Whether the view can leave a directory to what lies below it
+    /// ([`Self::view_creates_child_directory`] answering `None`): a directory the view keeps is
+    /// left so only where some rule excludes something below it, and one it excludes only where a
+    /// path re-inclusion can reach below it, which follows an exclusion too. So a view with no
+    /// exclusion leaves every directory to its own verdict.
+    pub fn view_leaves_below(&self) -> bool {
+        self.view.lines.iter().any(|line| !line.negated)
     }
 
     /// [`excludes_tree`](Self::excludes_tree), emitting a
@@ -2713,6 +3228,32 @@ impl Filter {
                 true
             }
             None => false,
+        }
+    }
+}
+
+/// What the tests of the line index read of a filter.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::FilterInstance;
+
+    impl FilterInstance {
+        /// The numbers of the lines a step over the lowercase `path` visits: those the line
+        /// index lists for it, ascending, or every line where the filter has no index.
+        pub fn visited_lines(&self, path: &str) -> Vec<usize> {
+            let mut visited = Vec::new();
+            match &self.prefixes {
+                None => visited.extend(0..self.lines.len()),
+                Some(prefixes) => prefixes.visit(path, 0, |number| visited.push(number)),
+            }
+            visited
+        }
+
+        /// Whether the glob of line `number` matches the lowercase `path`, or its last
+        /// component for a name rule, whatever else the line asks of the path.
+        pub fn line_hits(&self, number: usize, path: &str) -> bool {
+            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+            self.lines[number].hits(path, name)
         }
     }
 }

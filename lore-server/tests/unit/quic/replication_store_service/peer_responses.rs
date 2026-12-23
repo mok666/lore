@@ -6,7 +6,8 @@ use std::time::Instant;
 use lore_server::quic::replication_store_service::Command;
 use lore_server::quic::replication_store_service::ReplicationServiceErrorCode;
 use lore_server::quic::replication_store_service::peer_responses::*;
-use lore_transport::quic::QuicServiceError;
+use lore_server::quic::replication_store_service::response_timing::OPCODE_LABEL_KEY;
+use lore_server::quic::replication_store_service::response_timing::RESPONSE_STATUS_LABEL_KEY;
 use lore_transport::quic::response_observer::ObservedResponse;
 use opentelemetry::KeyValue;
 use opentelemetry::Value;
@@ -19,6 +20,7 @@ fn observer() -> PeerResponseObserver {
             KeyValue::new("peer_id", "peer-1"),
             KeyValue::new("peer_locality", "SameRegion"),
             KeyValue::new("replica_type", "read"),
+            KeyValue::new("client_slot", 1),
         ],
         Some(THRESHOLD),
     )
@@ -74,7 +76,7 @@ mod response_labels {
     use super::*;
 
     #[test]
-    fn carries_the_peer_opcode_and_status() {
+    fn carries_the_peer_slot_opcode_and_status() {
         let labels = observer().response_labels(&response(
             Command::ImmutableLocalGet,
             None,
@@ -84,6 +86,7 @@ mod response_labels {
 
         assert_eq!(label(&labels, "peer_id"), Value::from("peer-1"));
         assert_eq!(label(&labels, "replica_type"), Value::from("read"));
+        assert_eq!(label(&labels, "client_slot"), Value::from(1));
         assert_eq!(
             label(&labels, OPCODE_LABEL_KEY),
             Value::from("immutable_local_get")
@@ -104,27 +107,6 @@ mod response_labels {
             label(&labels, RESPONSE_STATUS_LABEL_KEY),
             Value::from("payload_not_found")
         );
-    }
-}
-
-mod response_status_label {
-    use super::*;
-
-    #[test]
-    fn a_refusal_any_service_answers_is_labelled_by_its_error() {
-        assert_eq!(
-            response_status_label(Some(QuicServiceError::SlowDown as u32)),
-            "slow_down"
-        );
-        assert_eq!(
-            response_status_label(Some(QuicServiceError::NotFound as u32)),
-            "not_found"
-        );
-    }
-
-    #[test]
-    fn a_status_no_service_defines_is_another_error() {
-        assert_eq!(response_status_label(Some(299)), "other_error");
     }
 }
 
@@ -171,6 +153,7 @@ mod is_slow {
                 KeyValue::new("peer_id", "peer-2"),
                 KeyValue::new("peer_locality", "OtherRegion"),
                 KeyValue::new("replica_type", "read"),
+                KeyValue::new("client_slot", 0),
             ],
             None,
         );

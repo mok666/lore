@@ -62,7 +62,7 @@ Any scalar field can be overridden with an environment variable prefixed `LORE__
 Environment-variable overrides apply last, after every file layer, so they win over anything in the config directory.
 
 > [!NOTE]
-> Only scalar fields can be set this way. Array-valued fields — such as the `peers` list under `[topology.fixed]` — cannot be overridden through a single environment variable; configure those in a file layer instead.
+> Only scalar fields can be set this way. Array-valued fields — such as the `peers` list under `[topology.fixed]` — cannot be overridden through a single environment variable; configure those in a file layer instead. Nor can an environment variable set a hook's fields: the variable's value reaches the hook as text, so a hook's `enabled` flag stays `false` and a number field, such as `max_concurrent`, stops server startup (see [Hook system config](#hook-system-config)).
 
 ## Runtime environment variables
 
@@ -89,6 +89,11 @@ With no config files loaded, the server runs as a self-contained, single-node in
 
 > [!WARNING]
 > The zero-config store lives under `<temp>/lore-server`, which the OS can clear on reboot — taking every fragment and branch pointer with it. Set an explicit `path` on the local stores for any data that must survive a reboot.
+
+<!-- -->
+
+> [!WARNING]
+> Make each local store directory writable only by the user the server runs as. Keeping it that way is the operator's responsibility: the server doesn't check who can write to it. Don't use a directory someone else created or could have written to. Such a directory can hold symbolic links placed there to redirect the server's writes. Use one you created, or one you checked holds nothing but the server's own store.
 
 ## Server and endpoint settings
 
@@ -144,10 +149,10 @@ max_lock_batch = 50
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `check_interval_seconds` | `30` | Seconds between checks. `0` turns the check off. |
+| `check_interval_seconds` | `10` | Seconds between checks. `0` turns the check off. |
 | `low_space_threshold_bytes` | `10737418240` | Warn while free space on a volume holding a local store is below this (10 GiB). |
 
-The reading is taken per volume, not per store: stores sharing a filesystem are checked once and named together in a single warning. The first check runs at startup, so a server starting on a full volume says so immediately. A store path that matches no mounted filesystem is warned about once and goes unmonitored until a mount covers it again.
+The reading is taken per volume, not per store: stores sharing a filesystem are checked once and named together in a single warning. A composite store's `local_cache_min_free_bytes` acts on the reading of its local tier's volume (see [Store settings](#store-settings)). The first check runs at startup, so a server starting on a full volume says so immediately. A store path that matches no mounted filesystem is warned about once and goes unmonitored until a mount covers it again.
 
 At startup the server also reports where each local store lands, warning when the configuration names no path, when the path is inside a system temporary directory (see [Zero-config defaults](#zero-config-defaults)), and when a composite tier names a path nothing is written at.
 
@@ -172,6 +177,12 @@ At startup the server also reports where each local store lands, warning when th
 | `congestion_algorithm` | `bbr` (`quic`), `cubic` (`quic_internal`) | Congestion controller of each connection the endpoint accepts: `bbr` or `cubic`. It paces only what the server sends, such as the data of a get. What a client sends, such as the data of a put, follows the client's controller: a CLI or storage API client's is the one `LORE_QUIC_CONGESTION_ALGORITHM` names, another server's `remote` store's is its `congestion_algorithm` (see [Remote store mode](#remote-store-mode)), and on `quic_internal`, a peer's replicated store's is the `congestion_algorithm` of its `[immutable_store.replicated]` table, Cubic unless configured (see [Replicated store mode](#replicated-store-mode)). [Environment variables](lore-cli-config.md#environment-variables) in the Lore CLI configuration reference says when to choose which. Any other value fails startup. |
 | `handler_timeout_seconds` | `50` | Per-request handler timeout. Guards against handlers that hang indefinitely. |
 | `connection_message_limit` | none | Maximum in-flight messages per connection. When unset, the server falls back to `500` for the public endpoint and `50000` for the internal endpoint. |
+| `unauthorized_stream_held_bytes_limit` | `10485760` | Bytes a stream may hold that are not yet framed into messages, while its connection is not authorized. A stream over it makes the server close the whole connection, with application close code `1`. A connection is authorized once a verified token has been granted access to a repository on it, and from the start when the server has no `[server.auth]` or the endpoint verified the client's certificate. Below one whole message, a header and the largest payload, the server refuses to start. |
+| `authorized_stream_held_bytes_limit` | `52428800` | As `unauthorized_stream_held_bytes_limit`, once the connection is authorized. Below `unauthorized_stream_held_bytes_limit`, the server refuses to start. |
+| `unauthorized_stream_held_chunks_limit` | `1024` | Chunks a stream may hold that are not yet framed into messages, while its connection is not authorized. A chunk is a piece of a stream's data as the server reads it, about one per QUIC STREAM frame received. A held chunk keeps alive the whole buffer it was received in, so this limit bounds the memory of a stream sent in small chunks, which the bytes limit does not. A stream over it makes the server close the connection as over `unauthorized_stream_held_bytes_limit`. Below one whole message in chunks of 1024 bytes, the server refuses to start. |
+| `authorized_stream_held_chunks_limit` | `16384` | As `unauthorized_stream_held_chunks_limit`, once the connection is authorized. Below `unauthorized_stream_held_chunks_limit`, the server refuses to start. |
+
+The four stream held limits apply to `[server.quic]` only and have no effect under `[server.quic_internal]`, whose streams hold what they are sent without a cap. A server whose internal endpoint does not verify client certificates therefore has no such cap there.
 
 #### Certificate block
 
@@ -450,7 +461,7 @@ When `[server.auth]` is present, `jwt_issuer` and `jwt_audience` are both mandat
 | `jwt_issuer` | required | Accepted JWT `iss` values, as a string or an array. Tokens whose issuer matches no entry are rejected. Two entries are for the duration of an issuer's `iss` cutover if the issuer is changed. The validator accepts tokens minted under both the old and the new value while both are in flight. |
 | `jwt_audience` | required | Array of accepted JWT `aud` values. A token's audience must match one entry. |
 | `jwt_typ` | none | Accepted JWT `typ` header values, as a string or an array. When set, a token whose header carries no `typ`, or a `typ` that doesn't match any of the entries, is rejected. If unset, the token value is not checked. `jwt_typ = "at+jwt"` is the RFC 9068 access-token profile for OAuth2/OIDC deployments, and should be used for OIDC-compliant setups. Values compare as media types: case-insensitively, and with or without the `application/` prefix, so `at+jwt` also accepts `application/at+jwt`. |
-| `jwk` | none | The optional `[server.auth.jwk]` override sub-table below. |
+| `jwk` | none | The optional `[server.auth.jwk]` sub-table below. |
 | `oidc` | none | The optional `[server.auth.oidc]` sub-table below, which configures the OIDC provider info shown to clients. |
 | `permission_claim` | none | Dotted path of the JWT claim carrying the caller's allowed actions, e.g. `realm_access.roles` (Keycloak) or `groups` (Dex). When using `GlobalGrantsAuthorizer` (Tier 1), this JWT claim defines where the user's global permissions are read from. When `resource_claim` is set and `ResourceGrantsAuthorizer` (Tier 2) is in use, it instead names the field inside each resource entry holding the per-partition actions, defaulting to `permission`. |
 | `implicit_actions` | `["write"]` | Actions every token holder gets under `GlobalGrantsAuthorizer` (Tier 1), added to those `permission_claim` carries and to `read`, which any token implies. Set `[]` to grant `write` through a role only, or, without `permission_claim`, to make the server read-only. Any of `read`, `write`, `owner`, `admin`, `migrate`, `push-protected`, `set-protected`, `obliterate` and `presign` may be listed; any other name is a configuration error. The server refuses to start with it set beside `resource_claim` or `auth_url`, where it would do nothing. |
@@ -468,7 +479,8 @@ The caller's identity, recorded as the creator of what the caller makes and comp
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `endpoint` | none | URL of the JWKS (JSON Web Key Set) endpoint, as an override for providers with non-standard discovery. When unset and `jwt_issuer` is an issuer URL, the server resolves the endpoint through OIDC discovery: it fetches `<jwt_issuer>/.well-known/openid-configuration` (the first jwt_issuer entry, when several issuers are configured) and takes `jwks_uri` from it. The server fetches and caches signing keys at startup and re-fetches on an unknown key ID. If this is unset, and `jwt_issuer` has no issuer URL, this is a startup error. |
+| `endpoint` | none | URL of the JWKS (JSON Web Key Set) endpoint, as an override for providers with non-standard discovery. When unset and `jwt_issuer` is an issuer URL, the server resolves the endpoint through OIDC discovery: it fetches `<jwt_issuer>/.well-known/openid-configuration` (the first jwt_issuer entry, when several issuers are configured) and takes `jwks_uri` from it. The server fetches and caches signing keys at startup, and fetches them again on an unknown key ID, on a failed signature check, and once they are older than `max_age_seconds`. If this is unset, and `jwt_issuer` has no issuer URL, this is a startup error. |
+| `max_age_seconds` | `600` | The age, in seconds, past which the server fetches the keys of `jwt_issuer`, and of a separate `token_exchange_issuer`, again. The fetch drops the keys the issuer no longer lists, so tokens signed by a withdrawn key are refused within this time. A value below `10` is read as `10`, the shortest interval between two fetches. If the fetch fails, the server logs a warning, keeps accepting the cached keys, and tries again this long after the failed fetch started. Verifying a token whose key is cached never waits for this fetch. |
 
 ```toml
 # Presence of `[server.auth]` enables JWT verification. By default the
@@ -636,7 +648,7 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 | `compaction_parallel_groups` | `8` | immutable | Number of compaction groups processed in parallel. |
 
 > [!NOTE]
-> The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). Composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
+> The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). `[immutable_store.composite] local_cache_min_free_bytes` sets the free space, in bytes, on the local tier's volume below which the composite store stops writing to the local tier what it reads, stores and copies; those are still answered and stored durably. Writes start again once free space reaches the threshold plus a tenth. Absent, the local tier is written whatever its free space. Writes that peers send to the local store, such as replicated puts, are not stopped by it. The reading is the one `[server.local_store_monitor]` takes, so with the monitor off the threshold has no effect. Other composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
 
 The lock store's `local` mode takes no sub-table — it uses an in-process, in-memory lock store (a single in-memory map) with no fields to configure. Because it lives entirely within one server process, it coordinates locks only on that node; distributed locking across a multi-node cluster requires a plugin backend such as `aws` (DynamoDB).
 
@@ -661,11 +673,12 @@ remote_url = "lores://lore.example.com:41337"
 
 ### Replicated store mode
 
-The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` field is covered here.
+The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` and `slow_response_threshold_ms` fields are covered here.
 
 | Field | Default | Description |
 | --- | --- | --- |
 | `congestion_algorithm` | `cubic` | Congestion controller of each connection the store establishes to the peer's internal QUIC endpoint, which paces what the server sends there, such as the content it stores at the peer: `bbr` or `cubic`. It applies to every connection the store establishes, including those that replace a connection at a periodic refresh or after a failure. A connection already established is reused as it is, with the controller it was established with. What the peer sends back follows the `congestion_algorithm` of the peer's `[server.quic_internal]`. Any other value fails startup. `LORE_QUIC_CONGESTION_ALGORITHM` doesn't apply to it. |
+| `slow_response_threshold_ms` | unset | How long, in milliseconds, a request to the peer may wait to be written, its response may take to start arriving after it, or the response may take to arrive once started, before the response is logged as slow. The time to start arriving includes the peer's handling and the round trip. The log names the client slot, opcode and status, and the connection's congestion window, round-trip time and lost packets, and is rate limited across the process. Unset, no response is logged. The `urc.store.replicated.request.queue_to_written`, `urc.store.replicated.response.time_to_header` and `urc.store.replicated.response.header_to_last_byte` metrics record every response either way. |
 
 ```toml
 [immutable_store]
@@ -674,6 +687,7 @@ mode = "replicated"
 [immutable_store.replicated]
 # remote_url and the store's other settings, not covered here
 congestion_algorithm = "bbr"
+slow_response_threshold_ms = 1000
 ```
 
 ## Topology settings
@@ -690,6 +704,25 @@ congestion_algorithm = "bbr"
 
 When `[topology]` is omitted entirely, the server runs in single-node mode, the same as `provider = "none"`.
 
+### This server's address
+
+`[topology] self_address` names the internal address this server is reached at by its peers, so that a topology can leave the server out of its own peer list. The `fixed` and `consul` topologies require it, also as a source of a `composite` topology: without it the server stops at startup with a `PluginConfigError` that names `[topology] self_address`. Every server in a group can then share one topology configuration and set only its own `self_address`, for example through `LORE__TOPOLOGY__SELF_ADDRESS`.
+
+It is always `address:port`. The address is an IPv4 address, an IPv6 address in brackets, or a host name, and the port is a number from 1 to 65535: `10.0.0.5:41340`, `[fd00::1]:41340`, `lore-0.lore-headless:41340`. A value without a port, with an invalid port or with an IPv6 address outside brackets stops the server at startup with a `PluginConfigError` that names `[topology] self_address` and the value. Host names compare without regard to case, and IP addresses compare by value.
+
+```toml
+[topology]
+provider = "fixed"
+self_address = "lore-0.lore-headless:41340"
+```
+
+| `provider` | Use of `self_address` |
+| --- | --- |
+| `fixed` | Required. Leaves out the peer whose `address` and `port` equal it. A peer at the same address on another port stays. |
+| `consul` | Required. Leaves out the discovered service instance whose address and port equal it. The address matched is the service address, or the Consul node address when the service registers none. |
+| `composite` | Required when a source is `fixed` or `consul`. Passes the value to each of its sources. A `self_address` set inside a source is ignored, with a warning. |
+| `rotating_id_fixed` | Not used: its entries are endpoints such as other regions' load balancers, never this server. |
+
 ### Fixed topology
 
 `[topology.fixed]` holds a static `peers` array. Each peer is a table with `address`, `port`, and `locality` — all three are required.
@@ -697,6 +730,7 @@ When `[topology]` is omitted entirely, the server runs in single-node mode, the 
 ```toml
 [topology]
 provider = "fixed"
+self_address = "192.168.1.11:41340"
 
 [topology.fixed]
 peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
@@ -708,15 +742,18 @@ peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
 | `port` | Peer port. |
 | `locality` | Peer locality relative to this server: either `SameRegion` or `OtherRegion`. |
 
-`[topology.fixed]` also takes an optional `self_address`. The server leaves out any peer whose `address` is exactly equal to it. Set it to the server's own address so that every server in a group can share one `peers` list without replicating to itself. As a scalar it can come from the environment, for example `LORE__TOPOLOGY__FIXED__SELF_ADDRESS`, which lets each server name itself while the list stays in a shared file.
+Set [`[topology] self_address`](#this-servers-address) to the server's own address and port so that every server in a group can share one `peers` list without replicating to itself. As a scalar it can come from the environment, for example `LORE__TOPOLOGY__SELF_ADDRESS`, which lets each server name itself while the list stays in a shared file.
 
 ```toml
+[topology]
+provider = "fixed"
+self_address = "lore-0.lore-headless:41340"
+
 [topology.fixed]
 peers = [
     { address = "lore-0.lore-headless", port = 41340, locality = "SameRegion" },
     { address = "lore-1.lore-headless", port = 41340, locality = "SameRegion" },
 ]
-self_address = "lore-0.lore-headless"
 ```
 
 ### Rotating-ID fixed topology
@@ -739,6 +776,7 @@ peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
 ```toml
 [topology]
 provider = "composite"
+self_address = "192.168.1.11:41340"
 
 [[topology.composite.sources]]
 provider = "fixed"
@@ -774,7 +812,7 @@ When a selector names a plugin rather than a built-in, the server hands that plu
 This repository ships two reference plugin implementations as source. Both require a derived server binary that registers them; neither is compiled into `loreserver`.
 
 - **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. AWS credentials do not come from the config file. They resolve from, in order: the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, container credentials (ECS and EKS Pod Identity), web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, as EKS IRSA sets them), the EC2 instance metadata service, and static keys in `~/.aws/credentials`, or `AWS_SHARED_CREDENTIALS_FILE`, for the profile `AWS_PROFILE` names (`default` when unset). `~/.aws/config` is not read, and a profile that takes its credentials from `role_arn`, SSO or `credential_process` does not resolve. Each store takes its region from its region setting, `AWS_REGION` or `AWS_DEFAULT_REGION`, and otherwise from the EC2 instance metadata service, unless `AWS_EC2_METADATA_DISABLED` is `true`. A store that finds no region fails to start.
-- **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval.
+- **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval. It leaves this server out of the peers it discovers by [`[topology] self_address`](#this-servers-address), which it requires.
 
 > [!NOTE]
 > Per-field configuration for these plugins depends on the binary that registers them and is out of scope for this page. A dedicated Server plugins guide — covering the plugin registry, the factory traits, and how to build a server binary with plugins compiled in — is planned.
@@ -785,13 +823,13 @@ Hooks run custom logic at points in the server lifecycle. Each hook is configure
 
 Hooks fire at these points:
 
-- **`BranchPush`** — before a branch push is committed.
-- **`BranchCreate`** — before a new branch is created.
-- **`BranchDelete`** — before a branch is deleted.
-- **`RepositoryCreate`** — before a new repository is created.
-- **`Obliterate`** — before content is obliterated.
+- **`BranchPush`** — a push to a branch.
+- **`BranchCreate`** — the creation of a branch.
+- **`BranchDelete`** — the deletion of a branch.
+- **`RepositoryCreate`** — the creation of a repository.
+- **`Obliterate`** — the obliteration of content.
 
-A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a pre-handler sees the branch name and whether the caller is a service account.
+A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. A hook's post-handler runs after the operation succeeds, in its own task: the client doesn't wait for it, and its result doesn't reach the client. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a hook sees the branch name and whether the caller is a service account.
 
 A hook can veto an operation by returning an error, log or audit it, or trigger an external notification. The example below sketches a compliance hook that denies pushes to protected branch patterns and posts to a webhook on failure. It is illustrative — `deny_patterns`, `allowed_users`, and `webhook_url` are fields a *custom* compliance hook would define; the stock `loreserver` ships no such hook (see note below):
 
@@ -810,7 +848,178 @@ webhook_url = "https://compliance.example.com/notify"
 | Hook-specific fields | Each hook defines its own fields — for example `deny_patterns`, `allowed_users`, and `webhook_url` for a compliance hook, or per-event webhook URLs for a notification hook. |
 
 > [!NOTE]
-> The base `loreserver` binary registers no hooks. A `[hooks.<name>]` table is matched by name against hooks compiled into the binary: a *disabled* table for an unknown hook is ignored, but an **enabled** table naming a hook that isn't compiled in aborts server startup. Custom hooks implement the `Hook` and `HookFactory` traits in Rust and are wired in by `build.rs` at compile time (the registry is populated at startup).
+> The stock `loreserver` binary registers one hook, [`command`](#command-hook). Other hooks must be compiled into the binary. A `[hooks.<name>]` table is matched by name against hooks compiled into the binary: a *disabled* table for an unknown hook is ignored, but an **enabled** table naming a hook that isn't compiled in aborts server startup. Custom hooks implement the `Hook` and `HookFactory` traits in Rust and are wired in by `build.rs` at compile time (the registry is populated at startup).
+
+<!-- -->
+
+> [!IMPORTANT]
+> Set a hook's fields in a settings file. An environment variable's value reaches the hook as text: the server reads a hook's `enabled` flag only as a Boolean, so `LORE__HOOKS__COMMAND__ENABLED=true` leaves the hook disabled, and a number field such as `LORE__HOOKS__COMMAND__MAX_CONCURRENT=8` stops server startup.
+
+### Command hook
+
+The `command` hook runs an external program at the hook points you choose, with the operation's inputs as the program's arguments. It's configured in `[hooks.command]`, and each program it runs in a `[[hooks.command.run]]` entry. While the table is absent or disabled, the hook isn't created, its settings aren't checked, and no hook point runs anything for it.
+
+To set it up step by step, see [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md).
+
+#### Command hook settings
+
+`[hooks.command]`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | Boolean | `false` | Whether the hook is active. |
+| `max_concurrent` | integer, `1` to `1024` | `32` | Programs running at once, across every entry, pre-handlers and post-handlers together. See [Command hook timeouts and concurrency](#command-hook-timeouts-and-concurrency). |
+| `run` | array of tables | none | The programs to run, one `[[hooks.command.run]]` table each. Required, with at least one entry. |
+
+`[[hooks.command.run]]`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hook_points` | array of strings | none | The hook points the entry runs at, by the names in [Hook system config](#hook-system-config): `BranchPush`, `BranchCreate`, `BranchDelete`, `RepositoryCreate`, `Obliterate`. Required, with at least one name. |
+| `handler` | string | none | `"pre"` to run before the operation and decide whether it proceeds, or `"post"` to run after it succeeds. Required. |
+| `program` | string | none | Absolute path of the program to run. Required. |
+| `args` | array of strings | `[]` | The program's arguments, one string each, with [placeholders](#command-hook-placeholders). |
+| `timeout_ms` | integer, `1` to `30000` | `5000` | Milliseconds the run may take, waiting for a free slot included. |
+| `refuse_status` | string | `"PERMISSION_DENIED"` | The gRPC status the client receives when the program refuses the operation: `PERMISSION_DENIED`, `FAILED_PRECONDITION`, `RESOURCE_EXHAUSTED`, `INVALID_ARGUMENT`, `ABORTED`, `INTERNAL`, or `UNAVAILABLE`. Pre entries only. `lore` retries a `RESOURCE_EXHAUSTED` refusal for several minutes, and reads `UNAVAILABLE` as a lost connection: it reconnects and retries a few times, then reports `Disconnected from server` without the program's output. Each retry runs the program again. |
+
+An enabled table that breaks one of these rules stops server startup with a configuration error:
+
+- A field the hook doesn't define, in either table.
+- A value outside its range, or a missing required field.
+- An unknown hook point name, an entry that names a hook point twice, or an unknown status name.
+- `refuse_status` on a `post` entry.
+- Two entries with the same hook point and handler.
+- A `program` path that isn't absolute, doesn't exist, or isn't a file. On Linux and macOS, also one the server's user can't execute. On Windows, also a `.bat` or `.cmd` file, in any letter case and with any trailing dots or spaces in its name, because Windows runs those through `cmd.exe`, which parses the arguments again.
+- An unknown placeholder, an empty metadata key, or an unmatched brace in `args`.
+- A NUL byte in `program` or in an argument of `args`.
+
+Each hook point runs at most one pre entry and one post entry. The server calls the hook's pre-handler and post-handler at every point that has an entry of either kind, and a handler without an entry at that point does nothing.
+
+#### Command hook placeholders
+
+A placeholder in an argument is replaced by an input of the operation. An argument can hold text and several placeholders, such as `branch={metadata:branch_name}`. Write `{{` and `}}` for literal braces. An input the operation doesn't provide renders as an empty string, and the argument stays in its place.
+
+| Placeholder | Renders as | Empty at |
+| --- | --- | --- |
+| `{hook_point}` | The hook point's name, such as `BranchPush`. | Never |
+| `{correlation_id}` | The correlation ID the client sent with the request. | A request without one |
+| `{repository}` | The repository ID, in lowercase hexadecimal. | Never |
+| `{user}` | The caller's identity from its token, or `<unknown>` for a caller without a token. A server without `[server.auth]` or `server.trust_unsigned_identity` reads no token. | Never |
+| `{branch}` | The branch ID, in lowercase hexadecimal. | `RepositoryCreate`, `Obliterate` |
+| `{revision}` | The hash signature of the revision the push request names, in lowercase hexadecimal. | Every point but `BranchPush` |
+| `{revision_number}` | The revision number of the branch's latest revision after the push, in decimal. | Every point but `BranchPush`, and a `BranchPush` pre-handler |
+| `{metadata:<key>}` | The value of the context metadata key `<key>`. | A key the operation doesn't set |
+
+The server sets these metadata keys:
+
+| Key | Set at | Value |
+| --- | --- | --- |
+| `branch_name` | `BranchPush`, `BranchCreate`, and `BranchDelete` on the v1 RPCs (`lore.revision.v1.RevisionService`) | The branch's name: the name requested at `BranchCreate`, the name before deletion at `BranchDelete`, and the name in the branch's metadata at `BranchPush`. |
+| `is_service_account` | The same v1 RPCs | `true` when the caller's token marks it as a service account, `false` otherwise. |
+| `client_ip` | `BranchPush`, on both the v1 and the `urc.rpc` RPCs | The last address in the request's `x-forwarded-for` header when it parses as an IP address, or else the address of the connection. Unset when neither is known. |
+
+The `urc.rpc` RPCs set no `branch_name` or `is_service_account`, so an entry that relies on them sees empty arguments for clients that call those RPCs.
+
+When the server merges the pushed revision (`lore push --fast-forward-merge`) or writes it again, the branch's latest revision after the push has another hash signature than `{revision}`. `{revision_number}` is the number of that latest revision.
+
+#### Command hook program execution
+
+The server starts `program` directly, without a shell, so it doesn't expand variables, wildcards, or quotes. Each string in `args` reaches the program as exactly one argument, empty strings included. An argument that renders with a NUL byte fails the run.
+
+The program inherits the server's environment, every variable included, and reads its standard input from the null device.
+
+The server keeps the first 1 KiB of a pre-handler's standard output and discards the rest, reading it to the end so the program never blocks on a full pipe. A post-handler's standard output goes to the null device. From either handler, the server keeps the first 1 KiB of standard error and logs it on any refusal, failure, or timeout. Standard error never reaches the client.
+
+#### Command hook results
+
+A pre-handler's program decides with its exit status:
+
+| Outcome | What the client receives | `result` label |
+| --- | --- | --- |
+| Exit status `0` | The operation proceeds. | `allowed` |
+| Any other exit status | The entry's `refuse_status`, with the program's standard output as the message: its first 1 KiB, as UTF-8 with invalid bytes replaced, without surrounding whitespace. With no output, a fixed message that names `hooks.command` and the exit status. | `refused` |
+| Ended by a signal, not started, or an argument that renders with a NUL byte | `INTERNAL` | `failed` |
+| Still running at `timeout_ms` | `UNAVAILABLE`, so the client can retry | `timeout` |
+
+The hook fails closed: no setting makes an operation proceed when its pre-handler's program fails or times out. Any exit status other than `0` refuses, including one the program returns when it can't do its own work, such as the status `1` of a Python script that stops on an uncaught exception.
+
+A post-handler runs the same way and is counted under the same labels. Its failures, refusals, and timeouts are logged, and nothing reaches the client.
+
+#### Command hook timeouts and concurrency
+
+`timeout_ms` bounds each run: waiting for a free slot, starting the program, and its run until it exits and its output ends. The hook's own pre-handler timeout is the longest `timeout_ms` of its pre entries plus 100 milliseconds, so the 1-second default doesn't apply to it, and each run ends at its own `timeout_ms`.
+
+A post entry's `timeout_ms` can't outlast the server's 30-second limit on a post-handler. With the maximum of `30000`, the server can stop the post-handler before the hook counts and logs the run. The program is killed either way.
+
+On Linux and macOS, the program starts as the leader of its own process group. When a run hasn't ended at its timeout, because the program is still running or a process it started still holds its output open, or when the server stops waiting for it, the server sends `SIGKILL` to the whole group, so the processes the program started in its group stop with it. A process that moves itself to another process group or session isn't stopped.
+
+On Windows, only the program itself is stopped. Processes it started keep running.
+
+`max_concurrent` limits the programs running at once across every entry. A run at the limit waits for a free slot within its own `timeout_ms`, and a pre-handler that times out waiting refuses with `UNAVAILABLE`. Post-handlers take slots too, so many post-handler runs at once can delay pre-handlers.
+
+#### Command hook metrics and logs
+
+The counter `lore.hooks.command.runs` counts each run, with the labels:
+
+- **`hook_point`:** The hook point's name.
+- **`handler`:** `pre` or `post`.
+- **`result`:** `allowed`, `refused`, `failed`, or `timeout`, as in [Command hook results](#command-hook-results).
+
+Each refusal, failure, and timeout is logged at `warn` with `correlation_id`, `hook_point`, `handler`, `program`, `result`, `exit_status` (the exit code), `signal` (on Unix, the signal that ended the program), `duration_ms`, and the excerpt of standard error read until the run ended. Each successful run is logged at `debug`. The arguments are never logged.
+
+#### Client-controlled values
+
+Clients choose some of the values the placeholders render: the branch name, the correlation ID, the `x-forwarded-for` header behind `client_ip` unless a proxy in front of the server sets it, and, with [`server.trust_unsigned_identity`](#unsigned-identity), the user.
+
+> [!WARNING]
+> A value that starts with `-` can read as an option to the program. Put such values inside a `name=value` argument, such as `branch={metadata:branch_name}`, or after `--` for a program that ends its options there. When `program` is a script, quote its arguments wherever it uses them, so a shell in the script doesn't parse them. On Windows, don't run a batch file through `cmd.exe` as `program`: `cmd.exe` parses the values again as commands.
+
+Other users of the host can read a program's arguments in the process list, and the program reads every variable in the server's environment. Keep secrets out of `args`: put them in a file only the server's user can read, and have the program read them from it.
+
+#### Command hook example
+
+These entries protect branches and keep an audit log of branch creation, with two Python 3 scripts that the server runs directly. Each script starts with a `#!/usr/bin/env python3` line, is executable by the server's user, and splits each argument at its first `=`, so a value that starts with `-` or holds `=` stays a value.
+
+- `protect-branches.py` refuses a push to `main` or a `release/*` branch, and the creation or deletion of such a branch, by a user who isn't on its list of allowed users. The entry runs it at `BranchCreate` as well as `BranchPush`, because a client can create a branch at a revision the server already holds, which needs no push. It prints the reason, which becomes the refusal message, and exits with status `1`. It also refuses a request whose branch name is empty, as from a client that sends the `urc.rpc` requests, so the protection fails closed. Otherwise it exits with status `0`.
+- `audit-branch-create.py` appends one line to the file its `log=` argument names for each branch created: the UTC time, the user, the repository ID, the branch name and the branch ID.
+
+The scripts, and the steps to run them, are in [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md).
+
+```toml
+[hooks.command]
+enabled = true
+
+# Refuse a push to a protected branch, or its creation or deletion, by a user
+# who isn't on the script's list.
+[[hooks.command.run]]
+hook_points = ["BranchPush", "BranchCreate", "BranchDelete"]
+handler = "pre"
+program = "/opt/lore/hooks/protect-branches.py"
+args = ["branch={metadata:branch_name}", "user={user}"]
+timeout_ms = 5000
+
+# Record each branch created. The client doesn't wait for it.
+[[hooks.command.run]]
+hook_points = ["BranchCreate"]
+handler = "post"
+program = "/opt/lore/hooks/audit-branch-create.py"
+args = [
+    "log=/var/log/lore/branches-created.log",
+    "user={user}",
+    "repository={repository}",
+    "branch={metadata:branch_name}",
+    "branch_id={branch}",
+]
+```
+
+`{user}` names the caller only on a server that verifies tokens with [`[server.auth]`](#authentication). Without it, every caller is `<unknown>`, or the identity an unsigned token claims with [`server.trust_unsigned_identity`](#unsigned-identity), so a list of allowed users can't tell callers apart.
+
+On Windows, the server can't start a script file as `program`. Set `program` to the Python interpreter, and pass the script's path as the first string in `args`. TOML reads a backslash as itself only in a literal string, in single quotes:
+
+```toml
+program = 'C:\Program Files\Python313\python.exe'
+args = ['C:\lore\hooks\protect-branches.py', "branch={metadata:branch_name}", "user={user}"]
+```
 
 ## Telemetry settings
 
@@ -908,5 +1117,6 @@ Layers `/etc/lore/config/dev.toml` over the built-in defaults, then `/etc/lore/c
 ## See also
 
 - [Deploy a local Lore Server](../how-to/deploy-local-lore-server.md) — stand up a persistent single-host server step by step.
+- [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md) — set up the `command` hook to protect branches with a Python script, to log each branch created, and to notify a service of each push with `curl`.
 - [Lore CLI configuration reference](lore-cli-config.md) — the client-side `config.toml` and `cli.toml`, distinct from the server settings on this page.
 - [Quickstart](../tutorials/quickstart.md) — clone, stage, commit, and push your first revision.

@@ -179,6 +179,13 @@ pub enum Op {
     ServedRmdir(&'static str, Must),
     /// A served mark of a directory.
     ServedMark(&'static str),
+    /// A served claim of a directory, then, where it turned the directory dirty, the log of its
+    /// attach to its parent, as FUSE takes over a directory the view hides; one raced is of a
+    /// directory an RMDIR may take first.
+    ServedClaim(&'static str, Must),
+    /// A served create of a file in a directory, then the log of its attach there, as FUSE logs a
+    /// node it took over.
+    ServedRelist(&'static str),
     /// A served copy-up of a file below its directory, which a rename may take away first.
     CopyUp(&'static str, &'static str),
     /// A settle of a directory against the committed tree, waiting a while between comparing and
@@ -229,6 +236,9 @@ pub enum Op {
     /// `a` and of `c`, which the first and the second revision hold below some node a pin
     /// exposes, a short wait between, so the reads meet the repins of it.
     LinkReads(&'static str),
+    /// Repeated name lookups in a wide directory, crossing `INDEX_STEP_THRESHOLD` to build, probe,
+    /// and drain the directory's `LookupIndex` beside concurrent mutations.
+    WideFinds(&'static str),
 }
 
 /// A repin's pin: whole, of `src` in the revision named; or of the revision alone, keeping the node
@@ -314,8 +324,9 @@ impl Op {
     }
 
     /// Whether its production callers may drop it part way, so [`Variant::Drop`] may: each of its
-    /// calls is of a cancellable kind ([`crate::harness::catalogue::Kind`]); not `lore dirty`'s
-    /// add, nor the C API delete's levels and pends, which run in a task the call awaits.
+    /// calls is of a cancellable kind ([`crate::harness::catalogue::Kind`]), or a relist, which
+    /// ends in one poll; not `lore dirty`'s add, nor the C API delete's levels and pends, which run
+    /// in a task the call awaits.
     pub fn cancellable(self) -> bool {
         !matches!(
             self,
@@ -342,6 +353,8 @@ pub struct Run {
     /// found held.
     pub yields: u64,
     pub contentions: u64,
+    /// Peak count of indexed directories seen on the State before each burst's reclaim.
+    pub indexed_dirs: usize,
 }
 
 impl Run {
@@ -467,8 +480,7 @@ impl Modelled for Mixed {
 /// What failed a mix's run, by class: `op`, an operation's task panicked, as one does that answers
 /// what its mix leaves it no room to; `log`, a record or a point with no task; `calls`, a record
 /// held by no call or by two; `model`, the model's replay of the log; `checkpoint`, the checkpoint
-/// at the run's end. A panic anywhere else fails the run as a panic. So does an operation's in a
-/// build that aborts on a panic, as the release build does, where the process ends with it.
+/// at the run's end. A panic anywhere else fails the run as a panic.
 #[derive(Clone, Debug)]
 pub struct Failure {
     pub class: &'static str,
@@ -546,6 +558,7 @@ pub fn replayed_on_workers(mix: Mix, ops: &[Op], settings: Settings) -> Result<R
         nodes: tree.nodes.clone(),
         yields: 0,
         contentions: 0,
+        indexed_dirs: 0,
     };
     let bursts = variant.bursts();
     let size = ops.len().div_ceil(bursts).max(1);
@@ -610,6 +623,10 @@ pub fn replayed_on_workers(mix: Mix, ops: &[Op], settings: Settings) -> Result<R
                 panicked.push(format!("the task after the mix: {message}"));
             }
         }
+        // Sample indexed directory count before the quiescent reclaim clears `LookupIndex`.
+        run.indexed_dirs = run
+            .indexed_dirs
+            .max(lore_revision::state::lookup_index::test_util::indexed_dir_count(&tree.state));
         // The point between bursts, where nothing runs, as a stage or a commit sweeps before its
         // save and a VFS provider where it paused its requests.
         if panicked.is_empty() {
@@ -986,6 +1003,23 @@ async fn run_op(tree: &Tree, task: usize, op: Op, published: &tokio::sync::watch
             let marked = ops::served_mark_dir(tree, at(dir)).await;
             must(marked, || format!("{op:?} marks"));
         }
+        Op::ServedClaim(path, must_answer) => {
+            let claimed = ops::served_claim(tree, at(path)).await;
+            must(must_answer == Must::Race || claimed.is_some(), || {
+                format!("{op:?} answers")
+            });
+            if claimed == Some(true) {
+                let parent = path.rsplit_once('/').map_or(ROOT_NODE, |(dir, _)| at(dir));
+                ops::served_relist(tree, at(path), parent).await;
+            }
+        }
+        Op::ServedRelist(dir) => {
+            let Some(node) = ops::served_create(tree, at(dir), &name).await else {
+                must(false, || format!("{op:?} attaches"));
+                return;
+            };
+            ops::served_relist(tree, node, at(dir)).await;
+        }
         Op::CopyUp(path, dir) => {
             ops::served_copy_up(tree, at(path), at(dir)).await;
         }
@@ -1108,6 +1142,21 @@ async fn run_op(tree: &Tree, task: usize, op: Op, published: &tokio::sync::watch
                         format!("{op:?} reads its children's flags")
                     });
                 }
+            }
+        }
+        Op::WideFinds(dir) => {
+            let parent = at(dir);
+            // Lookup absent and deep existing names so two slow scans build `LookupIndex` and
+            // subsequent probes hit fast/slow index paths and drain the directory's `ChainLog`.
+            for target in [
+                "absent_wide_probe",
+                "w00",
+                "w18",
+                "w35",
+                "absent_wide_probe_2",
+                "w00",
+            ] {
+                let _ = ops::find(tree, parent, target).await;
             }
         }
     }
@@ -1378,12 +1427,19 @@ pub fn retained_drawn(tree: &Tree, seed: u64) -> Vec<NodeID> {
 
 /// The served mix: one swap-plan holder first, then creates, creates removed, creates renamed over
 /// a revision's file, renames of a file and of a directory holding local content, renames refused
-/// a directory holding none, marks and copy-ups, creates and a rename contending for one name, a
-/// create beside an RMDIR, an RMDIR alone, and a rename leaving `h` clean children other than its
-/// committed ones; `rounds` of the first, at most [`ROUNDS`].
+/// a directory holding none, marks, claims and copy-ups, creates relisted, creates and a rename
+/// contending for one name, claims contending for `h`, a create and a claim beside an RMDIR, an
+/// RMDIR alone, and a rename leaving `h` clean children other than its committed ones; `rounds` of
+/// the first, at most [`ROUNDS`].
 pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
     let mut ops = vec![holder];
     for round in 0..rounds.min(ROUNDS) {
+        let (claimed, must_claim) = [
+            ("h", Must::Make),
+            ("a", Must::Make),
+            ("c/d", Must::Make),
+            ("e", Must::Race),
+        ][round];
         ops.extend([
             Op::ServedCreate("a", Must::Make),
             Op::ServedCreateRemove("b"),
@@ -1392,6 +1448,8 @@ pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
             Op::ServedMoveDirectory("c/d", ["a", "b", "c", "a"][round]),
             Op::ServedMoveNotLocal("g", ["a", "b", "c", "a"][round]),
             Op::ServedMark(["c", "c/d", "a", "b"][round]),
+            Op::ServedClaim(claimed, must_claim),
+            Op::ServedRelist(["a", "b", "a", "b"][round]),
             Op::CopyUp("b/y", "b"),
         ]);
     }
@@ -1399,6 +1457,7 @@ pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
         Op::ServedCreateAs("a", "same"),
         Op::ServedCreateAs("a", "same"),
         Op::ServedRenameAs("b/y", "a", "same"),
+        Op::ServedClaim("h", Must::Make),
         Op::ServedCreate("e", Must::Race),
         Op::ServedRmdir("e", Must::Race),
         Op::ServedRmdir("f", Must::Make),
@@ -1436,9 +1495,10 @@ pub async fn served(repository: Arc<RepositoryContext>) -> Tree {
 
 /// The listing mix: in `a` and `b`, walks of every kind, marked listings and the reads by their
 /// marks, the has-children reads, the collections of the dirty paths, and listing readers' creates
-/// and renames, beside served creates, removals and renames in and out of them; four tasks
-/// contending for one name in `a`; the name and path reads of `a/x` and `b/y`, which renames move
-/// between them. No task removes a listed directory.
+/// and renames, beside served creates, creates relisted, removals and renames in and out of them,
+/// the relists logged where the listings watch the chains; four tasks contending for one name in
+/// `a`; the name and path reads of `a/x` and `b/y`, which renames move between them. No task
+/// removes a listed directory.
 pub fn listing_mix() -> Vec<Op> {
     let mut ops = Vec::new();
     for dir in ["a", "b"] {
@@ -1452,6 +1512,7 @@ pub fn listing_mix() -> Vec<Op> {
             Op::ServedRename("a/x", dir),
             Op::ListingCreate(dir),
             Op::ListingRename("b/y", dir),
+            Op::ServedRelist(dir),
         ]);
     }
     ops.extend([
@@ -1467,6 +1528,50 @@ pub fn listing_mix() -> Vec<Op> {
     ops
 }
 
+/// Wide unserved tree with two directories (`a`, `b`) above `INDEX_STEP_THRESHOLD` children whose
+/// children span two node blocks, so concurrent lookups build, probe (both resident `probe_fast`
+/// and evicted-block `resolve_lookup_index_slow` across bursts), drain, and evict `LookupIndex`
+/// entries beside creates, detaches, renames, moves, and marks.
+pub async fn wide_lookup_tree(repository: Arc<RepositoryContext>) -> Tree {
+    let mut before: Vec<String> = Vec::with_capacity(40);
+    let mut after: Vec<String> = Vec::with_capacity(40);
+    for i in 0..18u32 {
+        before.push(format!("a/w{i:02}"));
+        before.push(format!("b/w{i:02}"));
+    }
+    for i in 18..36u32 {
+        after.push(format!("a/w{i:02}"));
+        after.push(format!("b/w{i:02}"));
+    }
+    after.push("c/m0".to_string());
+    after.push("c/m1".to_string());
+    let before_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+    let after_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+    Tree::spread_in(repository, &before_refs, "fill", &after_refs).await
+}
+
+/// Wide unserved lookup mix: concurrent `find_subnode` probes (triggering `LookupIndex` build,
+/// fast/slow probes across resident and evicted candidate blocks, and `ChainLog` drains) beside
+/// creates, create-removes, renames, marks, and staged moves.
+pub fn wide_lookup(rounds: usize) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for round in 0..rounds.min(ROUNDS) {
+        let dir = ["a", "b"][round % 2];
+        let other = ["b", "a"][round % 2];
+        ops.extend([
+            Op::WideFinds(dir),
+            Op::WideFinds(other),
+            Op::Create(dir),
+            Op::CreateRemove(dir),
+            Op::DiffAdd(other),
+            Op::Rename(["a/w05", "b/w05", "a/w06", "b/w06"][round]),
+            Op::Mark(["a/w10", "b/w10", "a/w11", "b/w11"][round]),
+            Op::StagedMove(["c/m0", "c/m1", "c/m0", "c/m1"][round], dir, round % 2 == 0),
+        ]);
+    }
+    ops
+}
+
 /// A mix: its setup's tree, its operations and what runs alone after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mix {
@@ -1477,6 +1582,9 @@ pub enum Mix {
     ExclusiveAcrossBlocks,
     /// The shared claim's changes, the C API's, then the pending drain alone.
     Shared,
+    /// Wide unserved directories exercising `LookupIndex` builds, probes, and `ChainLog` drains
+    /// beside concurrent creates, detaches, renames, marks, and moves.
+    WideLookup,
     /// The served changes beside a settle of a directory they change.
     ServedSettle,
     /// The served changes beside a swap's copy of a directory into one.
@@ -1492,10 +1600,11 @@ pub enum Mix {
 }
 
 impl Mix {
-    pub const EVERY: [Self; 9] = [
+    pub const EVERY: [Self; 10] = [
         Self::Exclusive,
         Self::ExclusiveAcrossBlocks,
         Self::Shared,
+        Self::WideLookup,
         Self::ServedSettle,
         Self::ServedSwapCopy,
         Self::ServedSwapDetach,
@@ -1510,6 +1619,7 @@ impl Mix {
             Self::Exclusive => "exclusive",
             Self::ExclusiveAcrossBlocks => "exclusive-across-blocks",
             Self::Shared => "shared",
+            Self::WideLookup => "wide-lookup",
             Self::ServedSettle => "served-settle",
             Self::ServedSwapCopy => "served-swap-copy",
             Self::ServedSwapDetach => "served-swap-detach",
@@ -1531,7 +1641,7 @@ impl Mix {
         variant != Variant::Fault
             || matches!(
                 self,
-                Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared
+                Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared | Self::WideLookup
             )
     }
 
@@ -1549,6 +1659,7 @@ impl Mix {
             Self::Exclusive => exclusive_tree(false, repository).await,
             Self::ExclusiveAcrossBlocks => exclusive_tree(true, repository).await,
             Self::Shared => shared_tree(repository).await,
+            Self::WideLookup => wide_lookup_tree(repository).await,
             Self::ServedSettle
             | Self::ServedSwapCopy
             | Self::ServedSwapDetach
@@ -1589,7 +1700,11 @@ impl Mix {
             Self::ServedSwapDetach => Some(Op::SwapDetach("c/h")),
             Self::ServedSwapRewrite => Some(Op::SwapRewrite("c/r")),
             Self::ServedFlip => Some(Op::Flip("c/f")),
-            Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared | Self::Listing => None,
+            Self::Exclusive
+            | Self::ExclusiveAcrossBlocks
+            | Self::Shared
+            | Self::WideLookup
+            | Self::Listing => None,
         }
     }
 
@@ -1599,6 +1714,7 @@ impl Mix {
         match self {
             Self::Exclusive | Self::ExclusiveAcrossBlocks => exclusive(rounds),
             Self::Shared => shared(rounds),
+            Self::WideLookup => wide_lookup(rounds),
             Self::Listing => listing_mix(),
             Self::ServedSettle
             | Self::ServedSwapCopy
@@ -1645,6 +1761,13 @@ impl Mix {
                 "Word in StagedModify",
                 "Word in DeleteLevel",
                 "Word in Restore",
+            ],
+            Self::WideLookup => &[
+                "Publish",
+                "Detach Always",
+                "Rename",
+                "Move",
+                "Word in UnservedMark",
             ],
             Self::ServedSettle => &[
                 "Allocated",

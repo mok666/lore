@@ -2,8 +2,9 @@
 type: improvement
 ---
 
-- `lore-revision`: An SWFS operation can be handed a revision to hold, as a FUSE operation is. It
-  describes the paths the revision changes to the mount when the operation ends and writes none
-  of them through the mount, and it refuses to replace a local change by the rules a FUSE
-  instance follows, naming each path it refuses before it changes anything. No command hands an
-  SWFS instance a revision yet: `lore clone` and `lore sync` on an SWFS instance behave as before.
+- `lore-revision`: `lore clone --vfs swfs --prefetch <file>` fetches the files and directories an
+  access recording names into the instance's store in the background, as a FUSE clone does. An
+  SWFS clone ignored the option before. Every SWFS clone also loads the revision's tree, but no
+  file content, in the background, as a FUSE clone does; `LORE_TREE_PREFETCH_DEPTH` sets how much
+  of it, and `0` turns it off. The clone returns before either finishes, a sync to another
+  revision stops them, and unmounting the instance cancels them.

@@ -24,6 +24,7 @@ use lore_storage::ReadConsistency;
 use lore_storage::StoreError;
 use lore_storage::local::store_lock::StoreGuard;
 use tokio::sync::mpsc::UnboundedSender;
+use tracing::Instrument;
 
 use crate::store::blob_to_hash;
 use crate::store::cell;
@@ -311,6 +312,11 @@ impl CloudflareMutableStore {
     /// Every page of a key type's keys, sent as they arrive.
     ///
     /// The caller may stop reading, in which case the send fails and there is nothing left to do.
+    ///
+    /// # Errors
+    ///
+    /// The error of a page that can't be read, once its retries run out where its answer is lost.
+    /// The pairs sent before it are not the whole listing.
     async fn list_pages(
         &self,
         partition: Partition,
@@ -404,28 +410,16 @@ impl MutableStore for CloudflareMutableStore {
         // Turso reads the primary strongly, which satisfies both `Strong` and `Eventual`.
         _consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        let (stream, sender) = KeyValueStream::new();
-
         // Every key carries its type in its first byte, and `Untyped` is the type of a key that has
         // none, so asking for it names no rows. The local store answers the same way, and the
         // conformance harness checks it.
         if key_type == KeyType::Untyped {
-            return Ok(stream);
+            return Ok(KeyValueStream::new().0);
         }
 
-        let store = self.clone();
-        lore_base::lore_spawn!(async move {
-            if let Err(error) = store.list_pages(partition, key_type, &sender).await {
-                // The stream is the only channel left, and half a list is not a list: say so and
-                // end it, rather than failing a caller that has no error to receive.
-                tracing::error!(
-                    %error,
-                    "listing a mutable store stopped early; the caller sees a short list"
-                );
-            }
-        });
-
-        Ok(stream)
+        Ok(KeyValueStream::spawn(|sender| {
+            async move { self.list_pages(partition, key_type, &sender).await }.in_current_span()
+        }))
     }
 
     #[tracing::instrument(name = "CloudflareMutableStore::flush", skip_all)]
@@ -442,6 +436,8 @@ mod test {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+
+    use futures::StreamExt;
 
     use super::*;
     use crate::turso::TursoTransaction;
@@ -791,5 +787,97 @@ mod test {
             .expect_err("disconnected begin_immediate must not retry");
         assert!(matches!(err, StoreError::Disconnected(_)));
         assert_eq!(db.begin_calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// How many times the listings under test ask again for a page whose answer is lost.
+    const LISTING_RETRIES: usize = 3;
+
+    /// Answers the first page of a listing with a full page of rows, and every query after it with
+    /// an error of `kind`.
+    struct ListingFailsAfterOnePage {
+        kind: TursoErrorKind,
+        queries: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TursoExecutor for ListingFailsAfterOnePage {
+        async fn execute(&self, _sql: &str, _parameters: TursoValues) -> Result<u64, TursoError> {
+            unreachable!("a listing only queries")
+        }
+
+        async fn query(
+            &self,
+            _sql: &str,
+            _parameters: TursoValues,
+        ) -> Result<Vec<TursoRow>, TursoError> {
+            if self.queries.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(TursoError::new(self.kind, "simulated page failure"));
+            }
+            Ok((0..LIST_PAGE_SIZE)
+                .map(|_| {
+                    vec![
+                        partition_blob(partition(1)),
+                        hash_blob(&hash(2)),
+                        hash_blob(&hash(3)),
+                    ]
+                })
+                .collect())
+        }
+
+        async fn batch(&self, _sql: &str) -> Result<(), TursoError> {
+            unreachable!("a listing only queries")
+        }
+
+        async fn begin_immediate(&self) -> Result<Box<dyn TursoTransaction>, TursoError> {
+            unreachable!("a listing only queries")
+        }
+    }
+
+    /// Lists through an executor that fails every page after the first with `kind`, and returns how
+    /// many pairs came before the error, the error, and how many queries the listing made.
+    async fn list_until_failure(kind: TursoErrorKind) -> (usize, StoreError, usize) {
+        let executor = Arc::new(ListingFailsAfterOnePage {
+            kind,
+            queries: AtomicUsize::new(0),
+        });
+        let store = Arc::new(CloudflareMutableStore::new(
+            executor.clone(),
+            TursoLimits::new(
+                Duration::from_secs(5),
+                crate::turso::TursoRetry::new(1, 5, LISTING_RETRIES),
+            ),
+        ));
+        let mut items: Vec<_> = store
+            .list(partition(1), KeyType::BranchId, ReadConsistency::Strong)
+            .await
+            .expect("a listing starts")
+            .collect()
+            .await;
+        let error = items
+            .pop()
+            .expect("a listing that gave up is not empty")
+            .expect_err("a listing that gave up ends with its error");
+        assert!(items.iter().all(Result::is_ok));
+        (items.len(), error, executor.queries.load(Ordering::SeqCst))
+    }
+
+    /// A page the server sheds is not asked for again, and ends the listing with `SlowDown` after
+    /// the pairs already read.
+    #[tokio::test]
+    async fn a_shed_listing_ends_with_slow_down() {
+        let (pairs, error, queries) = list_until_failure(TursoErrorKind::SlowDown).await;
+        assert_eq!(pairs, LIST_PAGE_SIZE);
+        assert!(matches!(error, StoreError::SlowDown(_)), "{error:?}");
+        assert_eq!(queries, 2);
+    }
+
+    /// A page whose answer is lost is asked for again until its retries run out, and then ends the
+    /// listing with `Disconnected` after the pairs already read.
+    #[tokio::test]
+    async fn a_listing_cut_off_ends_with_disconnected() {
+        let (pairs, error, queries) = list_until_failure(TursoErrorKind::Disconnected).await;
+        assert_eq!(pairs, LIST_PAGE_SIZE);
+        assert!(matches!(error, StoreError::Disconnected(_)), "{error:?}");
+        assert_eq!(queries, 2 + LISTING_RETRIES);
     }
 }

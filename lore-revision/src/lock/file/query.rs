@@ -28,6 +28,7 @@ pub struct QueryOptions {
 
 #[error_set]
 pub enum QueryError {
+    Cancelled,
     Disconnected,
     InvalidArguments,
     SlowDown,
@@ -64,7 +65,7 @@ pub struct LoreLockFileQueryEventData {
     pub path: LoreString,
     /// Identifier of the user that holds the lock.
     pub owner: LoreString,
-    /// Timestamp recorded when the lock was acquired.
+    /// Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
     pub locked_at: u64,
 }
 

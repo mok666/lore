@@ -28,9 +28,7 @@ use crate::errors::WriteRequired;
 use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
-use crate::filter::FilterPath;
 use crate::filter::FilterStates;
-use crate::filter::Scope;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
@@ -76,14 +74,17 @@ use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::SyncVerifyStats;
 use crate::stage;
 use crate::state;
+use crate::state::FoundNode;
 use crate::state::HeldNode;
 use crate::state::Mark;
 use crate::state::NameChange;
 use crate::state::NodeComparison;
 use crate::state::NodeMapping;
 use crate::state::State;
-use crate::state::StateNodeChildrenWithNameIterator;
+use crate::state::StateChildrenNodes;
 use crate::state::os_diff::ListedSpellings;
+use crate::state::os_diff::child_spelled_as;
+use crate::state::os_diff::sorted_children;
 use crate::state::os_diff::types_agree;
 use crate::util;
 use crate::util::path::RelativePath;
@@ -207,6 +208,25 @@ pub async fn realize_state(
             &options,
         )
         .await?;
+        lore_trace!(
+            "Delta of {} changes:{}",
+            changes.len(),
+            std::fmt::from_fn(|f| {
+                for change in &changes {
+                    write!(
+                        f,
+                        "\n{:?} {:?} {} {} -> {} {}",
+                        change.action,
+                        change.flags,
+                        change.from.mapping.path,
+                        change.from.address,
+                        change.to.mapping.path,
+                        change.to.address
+                    )?;
+                }
+                Ok(())
+            })
+        );
         subtrees = expansion;
         changes
     } else {
@@ -333,7 +353,9 @@ pub async fn realize_state(
 
     let emptied = if !options.root_files.is_empty() {
         EmptiedDirectories::Excluded
-    } else if options.view.is_some() || options.reset {
+    } else if options.reset {
+        EmptiedDirectories::Reset
+    } else if options.view.is_some() {
         EmptiedDirectories::Target
     } else {
         EmptiedDirectories::Unplaced
@@ -369,8 +391,8 @@ pub async fn realize_state(
 /// Such a directory is one change, expanded as verification and realization get to it, so a sync
 /// deleting millions of files doesn't hold a change for each. Where the changes are taken one by
 /// one, by a dependency set, by keeping local work file by file or by hashing every file, each is
-/// listed. Under a target view, but for a dependency set, a delete in a directory the view
-/// excludes that holds something it places is marked
+/// listed. Under a target view, but for a dependency set, a delete in a directory the view creates
+/// for itself is marked
 /// ([`DiffFlags::PlacesDirectories`](state::DiffFlags::PlacesDirectories)).
 ///
 /// Not an `async fn`, which would hold a second copy of `repository_target` across the walk.
@@ -898,6 +920,7 @@ async fn moved_file_holds_local_work(
 }
 
 /// The tree a link's mount shows, with the context and state holding it.
+#[lore_macro::test_pub]
 pub(crate) type MountedTree = (NodeID, crate::link::LinkedState);
 
 /// The tree the link node `node` mounts, opened in the revision it pins from `repository`, the
@@ -1287,6 +1310,16 @@ impl IncomingWrites<'_> {
     }
 }
 
+/// Whether the realize writes the node of `flags` at `path` under the view: a link wherever a rule
+/// could re-include something below it, as [`realize_change_modify_add`] writes one.
+fn writes_in_view(filter: &Filter, path: &RelativePath, flags: NodeFlags) -> bool {
+    if flags.contains(NodeFlags::Link) {
+        !filter.excludes_tree(path, true, FilterMode::View)
+    } else {
+        !filter.excludes(path, flags.is_directory(), FilterMode::View)
+    }
+}
+
 /// Whether a node written at `path` meets `kept`: at its path where either is not a directory,
 /// at a directory above it as anything else, and below it where it is not a directory.
 fn meets_kept_entry(kept: &KeptEntry, path: &RelativePath, is_directory: bool) -> bool {
@@ -1309,13 +1342,14 @@ async fn incoming_tree_meets(
     let mut path = kept.path.clone();
     while path.as_str() != incoming.path.as_str() && incoming.path.covers(&path) {
         if let Some(held) = incoming.held_at(&path).await {
-            let is_directory = held
+            let node = held
                 .read()
                 .await
-                .forward::<SyncError>("Failed loading the incoming node")?
-                .is_directory();
-            return Ok(!filter.excludes(&path, is_directory, FilterMode::View)
-                && meets_kept_entry(kept, &path, is_directory));
+                .forward::<SyncError>("Failed loading the incoming node")?;
+            return Ok(
+                writes_in_view(filter, &path, NodeFlags::from_bits_retain(node.flags))
+                    && meets_kept_entry(kept, &path, node.is_directory()),
+            );
         }
         path = path.parent_path();
     }
@@ -1380,7 +1414,7 @@ enum MountEntry {
 /// A directory a [`MountWalk`] is listing, with the node the link's tree holds there.
 struct MountFrame {
     directory: RelativePath,
-    listing: crate::fs::filesystem_provider::DirectoryListing,
+    listing: MountListing,
     node: NodeID,
     tree: crate::link::LinkedState,
     states: FilterStates,
@@ -1388,17 +1422,62 @@ struct MountFrame {
     held: bool,
     /// Whether no entry yielded below the directory is kept.
     emptied: bool,
+    /// The node's children ([`sorted_children`]), read once an entry's name repeats.
+    children: Option<StateChildrenNodes>,
+}
+
+/// The entries of a directory a [`MountWalk`] lists, read whole before any is weighed, so that
+/// another spelling of an entry's name is known as it is.
+struct MountListing {
+    entries: std::vec::IntoIter<Result<ListedEntry, FsError>>,
+    /// The folded names more than one file or directory of the listing holds, sorted.
+    repeated: Vec<u64>,
+}
+
+impl MountListing {
+    async fn read(
+        operation: &InstanceOperationImpl,
+        directory: &RelativePath,
+    ) -> Result<Self, FsError> {
+        let mut listing = operation.read_directory(directory).await?;
+        let mut entries = Vec::new();
+        let mut folds = Vec::new();
+        while let Some(entry) = listing.next_with_untracked().await {
+            if let Ok(ListedEntry::Tracked(entry)) = &entry {
+                folds.push(entry.name_hash);
+            }
+            entries.push(entry);
+        }
+        folds.sort_unstable();
+        let repeated = folds
+            .windows(2)
+            .filter(|pair| pair[0] == pair[1])
+            .map(|pair| pair[0])
+            .collect();
+        Ok(Self {
+            entries: entries.into_iter(),
+            repeated,
+        })
+    }
+
+    /// Whether another entry of the listing folds to `folded`.
+    fn repeats(&self, folded: u64) -> bool {
+        self.repeated.binary_search(&folded).is_ok()
+    }
 }
 
 /// A walk of the working tree under a link's mount against the tree the link mounts there, which
 /// tells what the link tracks from what it does not, as removing the mount does.
 ///
 /// An entry the link does not track, or tracks as another kind of node, is kept with all it holds,
-/// as is a symbolic link or a special file, a nested repository, and an entry the view excludes,
-/// that cannot be read, or that the change set leaves there. A copy a conflicted merge left beside
-/// a file the link holds as a merge conflict goes with that file ([`is_conflict_artifact`]). A
-/// directory the link tracks is walked. Each entry is weighed as its directory's listing yields
-/// it, so the walk holds one listing per level of the directories it walks.
+/// as is a symbolic link or a special file, a nested repository, a file the view excludes, a
+/// directory the view excludes together with everything below it, and an entry that cannot be
+/// read or that the change set leaves there. A directory the view excludes while a rule could
+/// re-include something below it is walked, as is a directory the link tracks. A copy a conflicted
+/// merge left beside a file the link holds as a merge conflict goes with that file
+/// ([`is_conflict_artifact`]). An entry beside another spelling of its name stands for
+/// the node spelled as it, or for none. The walk holds one listing per level of the directories it
+/// walks.
 struct MountWalk<'a> {
     operation: &'a InstanceOperationImpl,
     filter: &'a Filter,
@@ -1449,15 +1528,16 @@ impl<'a> MountWalk<'a> {
             return Ok(walk);
         }
         let (node, tree) = shown;
-        match operation.read_directory(mount).await {
+        match MountListing::read(operation, mount).await {
             Ok(listing) => walk.frames.push(MountFrame {
                 directory: mount.clone(),
                 listing,
                 node,
                 tree,
-                states: filter.mount_states(mount),
+                states: filter.exclusion_states(mount),
                 held: false,
                 emptied: true,
+                children: None,
             }),
             Err(_) => walk.kept_mount = kept(true, KeptKind::Unreadable),
         }
@@ -1471,7 +1551,7 @@ impl<'a> MountWalk<'a> {
         }
         loop {
             let frame = self.frames.last_mut()?;
-            let Some(listed) = frame.listing.next_with_untracked().await else {
+            let Some(listed) = frame.listing.entries.next() else {
                 let frame = self.frames.pop()?;
                 if frame.emptied && !frame.held {
                     return Some(Ok(MountEntry::Left(frame.directory)));
@@ -1531,13 +1611,15 @@ impl<'a> MountWalk<'a> {
         if !trackable || crate::repository::is_reserved_node_name(name.as_str()) {
             return kept(path, KeptKind::untracked(states));
         }
-        if states.excluded(FilterMode::View) {
+        // A directory the view excludes is walked where a rule could re-include something below
+        // it, as the clone walked it to write what the rule keeps.
+        if states.excluded(FilterMode::View)
+            && (!is_directory || !self.filter.should_descend(states, &path, FilterMode::View))
+        {
             return kept(path, KeptKind::ViewExcluded);
         }
-        let child = match state
-            .find_subnode(repository.clone(), parent, hash::hash_string(name.as_str()))
-            .await
-        {
+        let folded = hash::hash_string(name.as_str());
+        let child = match state.find_subnode(repository.clone(), parent, folded).await {
             Ok(child) => child,
             Err(err) if err.is_node_not_found() => {
                 if !is_directory && is_conflict_artifact(&frame.tree, parent, name.as_str()).await {
@@ -1549,6 +1631,18 @@ impl<'a> MountWalk<'a> {
                 return Err(err)
                     .forward::<SyncError>("Failed looking up an entry in a link's tree");
             }
+        };
+        let child = if frame.listing.repeats(folded) {
+            match self
+                .spelled_child(folded, name.as_str())
+                .await
+                .forward::<SyncError>("Failed reading the names of the nodes a link tracks")?
+            {
+                Some(child) => child,
+                None => return kept(path, KeptKind::untracked(states)),
+            }
+        } else {
+            child
         };
         let node = state
             .node(repository.clone(), child)
@@ -1571,7 +1665,7 @@ impl<'a> MountWalk<'a> {
         } else {
             (child, (repository, state))
         };
-        let Ok(listing) = self.operation.read_directory(&path).await else {
+        let Ok(listing) = MountListing::read(self.operation, &path).await else {
             return kept(path, KeptKind::Unreadable);
         };
         self.frames.push(MountFrame {
@@ -1582,8 +1676,29 @@ impl<'a> MountWalk<'a> {
             states,
             held,
             emptied: true,
+            children: None,
         });
         Ok(None)
+    }
+
+    /// The child of the directory being listed that is spelled as the entry `name`, which folds
+    /// to `folded`.
+    async fn spelled_child(
+        &mut self,
+        folded: u64,
+        name: &str,
+    ) -> Result<Option<NodeID>, state::StateError> {
+        let Some(frame) = self.frames.last_mut() else {
+            return Ok(None);
+        };
+        if frame.children.is_none() {
+            let (repository, state) = &frame.tree;
+            frame.children = Some(sorted_children(state, repository, frame.node).await?);
+        }
+        let Some(children) = &frame.children else {
+            return Ok(None);
+        };
+        child_spelled_as(children, folded, name).await
     }
 }
 
@@ -1617,6 +1732,7 @@ async fn is_nested_repository(root: Option<&Path>, path: &RelativePath) -> bool 
 }
 
 /// What removing a link's mount left in place, counted by why.
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub(crate) struct KeptEntries {
     untracked: usize,
@@ -1671,6 +1787,7 @@ impl KeptEntries {
 /// ([`InstanceOperationImpl::place_link`]).
 ///
 /// `root` is the working tree's, to tell a nested repository by.
+#[lore_macro::test_pub]
 pub(crate) async fn remove_link_mount(
     operation: &InstanceOperationImpl,
     filter: &Filter,
@@ -1857,13 +1974,7 @@ impl IncomingChanges {
     /// Whether a change the view keeps writes a node that `kept` stands in the way of
     /// ([`meets_kept_entry`]).
     fn writes_meet(&self, kept: &KeptEntry, filter: &Filter) -> bool {
-        let in_view = |write: &&NodeChange| {
-            !filter.excludes(
-                write.path(),
-                write.to.flags.is_directory(),
-                FilterMode::View,
-            )
-        };
+        let in_view = |write: &&NodeChange| writes_in_view(filter, write.path(), write.to.flags);
         let folded = kept.path.as_lowercase_str();
         if self
             .writes_at(folded)
@@ -2541,11 +2652,13 @@ pub enum Verdict {
 ///
 /// A caller that realizes every change it verified, which a merge does to build the staged state
 /// out of them, takes the change as this leaves it and disregards the answer, and says so in
-/// `realizes_every_change`. One that realizes only what the working tree still needs, which a
-/// sync does, acts on the answer. This changes no executable bit: [`verify_filesystem_for_changes`]
-/// carries the bits it answers [`Verdict::CarryMode`] for once every change has passed, where its
-/// caller asks for it ([`SyncVerifyArgs::carries_modes`]), and a caller realizing every change
-/// carries them in the realize.
+/// `realizes_every_change`, and is verified as if `forward_changes` were not set. One that
+/// realizes only what the working tree still needs, which a sync does, acts on the answer, and
+/// keeps the local work the change meets where `forward_changes` is set. This changes no
+/// executable bit: [`verify_filesystem_for_changes`] carries the bits it answers
+/// [`Verdict::CarryMode`] for once every change has passed, where its caller asks for it
+/// ([`SyncVerifyArgs::carries_modes`]), and a caller realizing every change carries them in the
+/// realize.
 ///
 /// A file found to hold the incoming content has its time recorded where it is older than the
 /// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads
@@ -2569,6 +2682,7 @@ pub async fn verify_filesystem(
     incoming: &IncomingChanges,
 ) -> Result<Verdict, SyncError> {
     lore_trace!("Verify path: {change:?}");
+    let keeps_local_work = forward_changes && !realizes_every_change;
     if let Some(source) = change.relocated_from()
         && change.from.flags.contains(NodeFlags::File)
         && Box::pin(moved_file_holds_local_work(
@@ -2582,7 +2696,7 @@ pub async fn verify_filesystem(
         ))
         .await?
     {
-        if forward_changes && !realizes_every_change {
+        if keeps_local_work {
             lore_info!("Keeping the locally modified file a move carries away: {source}");
             return Ok(Verdict::Drop);
         }
@@ -2596,7 +2710,7 @@ pub async fn verify_filesystem(
         && change.from.flags.is_directory()
         && Box::pin(respelling_meets_local_work(&operation, change)).await?
     {
-        if forward_changes && !realizes_every_change {
+        if keeps_local_work {
             lore_info!(
                 "Keeping the local work the rename of {} to {} would replace",
                 change.from.mapping.path,
@@ -2637,7 +2751,7 @@ pub async fn verify_filesystem(
             .await?
         {
             // A caller realizing every change would write over it whatever this answers.
-            if forward_changes && !realizes_every_change {
+            if keeps_local_work {
                 lore_info!("Keeping the symbolic link at {}", change.path());
                 return Ok(Verdict::Drop);
             }
@@ -2662,7 +2776,7 @@ pub async fn verify_filesystem(
                 Ok(Verdict::Realize)
             }
             _ => {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping modified file as locally deleted: {}",
                         change.path()
@@ -2742,7 +2856,7 @@ pub async fn verify_filesystem(
         // earlied out and verified the change.
         if !should_be_file || is_delete {
             if is_delete {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping deleted file as locally modified: {}",
                         change.path()
@@ -2760,7 +2874,7 @@ pub async fn verify_filesystem(
             // If this is a change from file to directory, there will have been a previous change
             // which deletes the existing file node which will have verified the filesystem
             // state already - just allow the new directory to be created
-            if forward_changes {
+            if keeps_local_work {
                 lore_info!(
                     "Keeping created directory as a locally modified file: {}",
                     change.path()
@@ -2797,7 +2911,7 @@ pub async fn verify_filesystem(
 
         match comparison {
             NodeComparison::Differs => {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping modified file as locally modified: {}",
                         change.path()
@@ -2868,7 +2982,7 @@ pub async fn verify_filesystem(
         // dealt with manually (we should not delete them and risk data loss!)
         // TODO(mjansson): Add early out path to compare to just get a boolean indicator
         //                 if there are changes or not - we don't want the actual changes
-        if forward_changes {
+        if keeps_local_work {
             lore_info!(
                 "Keeping modified/deleted file as a local directory: {}",
                 change.path()
@@ -2997,6 +3111,9 @@ impl MergeCurrent {
 /// ([`VerifiedChanges::kept`]). `subtrees` expands the subtree changes `changes` holds; a subtree
 /// change without `subtrees`, or beside a `state_stage`, is refused.
 ///
+/// `writes_nothing` leaves the working tree as it is: a dry run passes it, and so does a caller
+/// that only stages the changes, which the working tree takes in another way.
+///
 /// `merge_current` is, for a merge, what the working tree stands on, as a merge's changes start
 /// from its base; it is `None` for changes that start from the revision the working tree stands
 /// on.
@@ -3020,7 +3137,7 @@ pub(crate) fn realize_changes<'a>(
     kept: &'a [RelativePath],
     subtrees: Option<Arc<state::Subtrees>>,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     merge_current: Option<MergeCurrent>,
     emptied: Option<&'a EmptiedDirectories>,
     resets: bool,
@@ -3054,7 +3171,7 @@ pub(crate) fn realize_changes<'a>(
             repository: repository.clone(),
             operation: operation.clone(),
             state_stage: state_stage.clone(),
-            dry_run,
+            dry_run: writes_nothing,
             merge_current: merge_current.clone(),
             stats: stats.clone(),
         });
@@ -3093,7 +3210,7 @@ pub(crate) fn realize_changes<'a>(
             rx,
             consumer_operation,
             state_stage,
-            dry_run,
+            writes_nothing,
             RealizeMoves {
                 merge_current,
                 listings: HeldSpellings::default(),
@@ -3128,7 +3245,7 @@ pub(crate) fn realize_changes<'a>(
 
         remove_directories_moved_out_of(&operation, &changes, kept_directories).await;
         if let Some(emptied) = emptied
-            && !dry_run
+            && !writes_nothing
             && !repository.is_layer()
         {
             remove_emptied_directories(
@@ -3140,6 +3257,14 @@ pub(crate) fn realize_changes<'a>(
                 &stats,
             )
             .await;
+            if !repository.is_link()
+                && matches!(
+                    emptied,
+                    EmptiedDirectories::Excluded | EmptiedDirectories::Reset
+                )
+            {
+                create_emptied_kept_directories(&operation, &repository.filter, &changes).await;
+            }
         }
 
         Ok(())
@@ -3193,6 +3318,60 @@ async fn remove_directories_moved_out_of(
     }
 }
 
+/// Stages in `state_stage` the directories above the paths of `conflicts`, so that the node a
+/// conflict stages finds its parent where the current branch deleted it. The view filters them,
+/// but those of a conflict at one path the view excludes: [`realize_file_merge`] stages its
+/// incoming side past the view. A directory above both kinds is staged once in each pass.
+async fn stage_conflict_parents(
+    repository: &Arc<RepositoryContext>,
+    state_stage: &Arc<State>,
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<(), SyncError> {
+    let mut parent_paths = Vec::with_capacity(conflicts.len());
+    let mut past_view_parent_paths = Vec::new();
+    for (change_from, change_to) in conflicts {
+        let same_path = change_from.path() == change_to.path();
+        let paths = if same_path
+            && repository
+                .filter
+                .excludes_tree(change_to.path(), false, FilterMode::View)
+        {
+            &mut past_view_parent_paths
+        } else {
+            &mut parent_paths
+        };
+        if change_to.path().parent().is_some() {
+            paths.push(change_to.path().parent_path());
+        }
+        if !same_path && change_from.path().parent().is_some() {
+            parent_paths.push(change_from.path().parent_path());
+        }
+    }
+
+    for (paths, filter_mode) in [
+        (parent_paths, FilterMode::View),
+        (past_view_parent_paths, FilterMode::empty()),
+    ] {
+        for stage_path in expand_path_ancestors(paths) {
+            stage::stage_single_node(
+                repository.clone(),
+                state_stage.clone(),
+                stage_path,
+                Node {
+                    flags: NodeFlags::StagedMerge.bits(),
+                    ..Default::default()
+                },
+                Arc::default(),
+                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
+                filter_mode,
+            )
+            .await
+            .forward::<SyncError>("Failed to stage change")?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
@@ -3209,46 +3388,7 @@ pub async fn realize_conflicts(
     let ticker = progress_ticker(stats.clone());
 
     if let Some(state_stage) = state_stage.as_ref() {
-        // Collect all the paths we're realizing files into and ensure they exist
-        // They can be removed in case they were deleted but resolved as keep
-        let mut parent_paths: Vec<RelativePath> = Vec::with_capacity(conflicts.len());
-        for (change_from, change_to) in conflicts.iter() {
-            if let Some(parent) = change_to.path().parent() {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-            // Also ensure parent directories for source change path exist
-            // (needed for divergent move conflicts where paths differ)
-            if change_from.path() != change_to.path()
-                && let Some(parent) = change_from.path().parent()
-            {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-        }
-
-        // Deduplicate paths to avoid staging the same path twice
-        for stage_path in expand_path_ancestors(parent_paths) {
-            let node = Node {
-                flags: NodeFlags::StagedMerge.bits(),
-                ..Default::default()
-            };
-            stage::stage_single_node(
-                repository.clone(),
-                state_stage.clone(),
-                stage_path,
-                node,
-                Arc::default(),
-                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
-                FilterMode::View,
-            )
-            .await
-            .forward::<SyncError>("Failed to stage change")?;
-        }
+        stage_conflict_parents(&repository, state_stage, &conflicts).await?;
     }
 
     lore_debug!("Realize {} conflicts", conflicts.len());
@@ -3923,39 +4063,52 @@ async fn realize_delete(
     Ok(deleted)
 }
 
-/// Which directories a realize removes once its deletes and moves leave them empty. Each is one the
-/// view excludes, as one it keeps stays whatever it holds.
+/// Which directories a realize removes once its deletes and moves leave them empty.
 #[lore_macro::test_pub]
 #[derive(Clone, Copy)]
 pub(crate) enum EmptiedDirectories {
-    /// Those the view excludes, where it re-includes below a directory it excludes.
+    /// Those the view excludes, where it re-includes below a directory it excludes. One the view
+    /// keeps stays, as the walk that found the changes doesn't place directories, so no change
+    /// says whether the revision holds it empty.
     Excluded,
-    /// Those [`Excluded`](Self::Excluded) takes but the ones above a delete or a move's source in
-    /// a linked tree, the changes carrying the tree to another revision under one view, from a walk
-    /// marking a delete beside what the view places
+    /// Every one under a view, but those above a delete or a move's source in a linked tree, the
+    /// changes carrying the tree to another revision under one view, from a walk marking a delete
+    /// in a directory the view creates for itself
     /// ([`DiffFlags::PlacesDirectories`](state::DiffFlags::PlacesDirectories)).
     Unplaced,
-    /// Every one the view excludes, whether or not it re-includes below it: the realize carries the
-    /// tree to another view, or resets it to the target revision from the working tree.
+    /// Every one under a view, the changes carrying the tree to another view, from a walk marking
+    /// a delete in a directory the view creates for itself.
     Target,
+    /// Every one the view excludes, whether or not it re-includes below it, the changes resetting
+    /// the tree to the target revision from the working tree. One the view keeps stays, as for
+    /// [`Excluded`](Self::Excluded).
+    Reset,
 }
 
 /// Removes each directory below `floor` above a delete or a move's source in `changes`
-/// ([`emptied_directory_candidates`]) that is empty and that the view excludes, deepest first,
+/// ([`emptied_directory_candidates`]) that is empty and that `emptied` takes, deepest first,
 /// reporting each one removed. Each removal counts as a delete in `stats`, done and in total, and a
 /// progress event follows the last.
 ///
 /// A directory stays where something stays below it ([`StayingDirectories`]): a write in
-/// `changes` the view keeps, a file the walk found beside a delete, a directory the view keeps, or
-/// one still holding anything, a local file included, which an `rmdir` refusing it finds. One the
-/// disk doesn't hold keeps none above it. Under [`EmptiedDirectories::Unplaced`] a directory above
-/// a delete in a linked tree stays, as the link's mount does. `floor` is the root, or the mount of
-/// a layer, which stands whatever the view and is realized under the layer's context, so the
-/// layer's sync removes the directories below it rather than the realize. A realize under a link's
-/// context keeps every directory. Under a view without a rule re-including below a directory it
-/// excludes, no excluded directory is on disk to remove but under [`EmptiedDirectories::Target`],
-/// and with no view every directory stays. Ancestors a change shares with the one before it are
-/// gathered once, which sorted changes make the most of.
+/// `changes` the view keeps, a delete marked as in a directory the view creates for itself, or one
+/// still holding anything, a file placed or local included, which an `rmdir` refusing it finds. A
+/// directory the view names ([`Filter::creates_directory`]) stays too, whatever its deletes leave
+/// in it, as the changes mark only a delete directly in a directory, and not every delete of a
+/// file the view leaves out.
+/// One the disk doesn't hold keeps none above it. Under [`EmptiedDirectories::Excluded`] and
+/// [`EmptiedDirectories::Reset`] a directory the view keeps stays too, as it does on a provider
+/// that lists the revision's directories itself
+/// ([`InstanceOperationImpl::lists_revision_directories`]). Under
+/// [`EmptiedDirectories::Unplaced`] a directory above a delete in a linked tree stays, as the
+/// link's mount does. `floor` is the root, or the mount of a layer, which stands whatever the view
+/// and is realized under the layer's context, so the layer's sync removes the directories below it
+/// rather than the realize. A realize under a link's context keeps every directory. Where only
+/// excluded directories go, other than under [`EmptiedDirectories::Target`] and
+/// [`EmptiedDirectories::Reset`], and the view has no rule re-including below a directory it
+/// excludes, no excluded directory is on disk to remove, and with no view every directory stays.
+/// Ancestors a change shares with the one before it are gathered once, which sorted changes make
+/// the most of.
 #[lore_macro::test_pub]
 pub(crate) async fn remove_emptied_directories(
     operation: &InstanceOperationImpl,
@@ -3966,9 +4119,14 @@ pub(crate) async fn remove_emptied_directories(
     stats: &Arc<SyncRealizeStats>,
 ) {
     let filter = &repository.filter;
+    let keeps_kept = matches!(
+        emptied,
+        EmptiedDirectories::Excluded | EmptiedDirectories::Reset
+    ) || operation.lists_revision_directories();
     let nothing_to_remove = match emptied {
-        EmptiedDirectories::Target => filter.view.is_empty(),
-        _ => !filter.view.reincludes(),
+        EmptiedDirectories::Excluded => !filter.view.reincludes(),
+        EmptiedDirectories::Unplaced if keeps_kept => !filter.view.reincludes(),
+        _ => filter.view.is_empty(),
     };
     if repository.is_link() || nothing_to_remove {
         return;
@@ -3989,7 +4147,12 @@ pub(crate) async fn remove_emptied_directories(
         if *stays {
             continue;
         }
-        if !filter.excludes(directory, true, FilterMode::View) {
+        let stays = if keeps_kept {
+            !filter.excludes(directory, true, FilterMode::View)
+        } else {
+            filter.creates_directory(filter.exclusion_states(directory), directory, false)
+        };
+        if stays {
             staying.mark(index);
             continue;
         }
@@ -4017,6 +4180,61 @@ pub(crate) async fn remove_emptied_directories(
     }
     if removed {
         stats.send_progress();
+    }
+}
+
+/// Creates each directory a delete or a move's source in `changes` leaves holding nothing in the
+/// target revision, where the view keeps the directory: one holding only what the view leaves out,
+/// or directories holding only that, isn't on disk, and once the revision holds it empty the view
+/// creates it for itself ([`Filter::creates_directory`]). For the realizes whose walks don't place
+/// directories, [`EmptiedDirectories::Excluded`] and [`EmptiedDirectories::Reset`]; a walk placing
+/// them adds such a directory itself. Only the changes the walk reports reach it, so a walk that
+/// drops the deletes of entries the view leaves out creates nothing here. A file or link the view
+/// keeps leaves its directory on disk, so its directory isn't looked up; a vacated directory's is,
+/// as it may never have been on disk. A directory a lookup or a create fails for is left as it is.
+async fn create_emptied_kept_directories(
+    operation: &InstanceOperationImpl,
+    filter: &Filter,
+    changes: &[NodeChange],
+) {
+    if filter.view.is_empty() || operation.lists_revision_directories() {
+        return;
+    }
+    let mut previous = RelativePath::new();
+    for change in changes {
+        let vacated = match change.action {
+            change::FileAction::Delete => change.path(),
+            _ => match change.move_source() {
+                Some(source) => source,
+                None => continue,
+            },
+        };
+        let flags = change.from.flags;
+        let placed = if flags.contains(NodeFlags::Link) {
+            !filter.excludes_tree(vacated, true, FilterMode::View)
+        } else {
+            flags.contains(NodeFlags::File) && !filter.excludes(vacated, false, FilterMode::View)
+        };
+        if placed {
+            continue;
+        }
+        let directory = vacated.parent_path();
+        if directory.is_empty() || directory.as_str() == previous.as_str() {
+            continue;
+        }
+        previous = directory.clone();
+        if filter.excludes(&directory, true, FilterMode::View) {
+            continue;
+        }
+        let target = &change.to.mapping;
+        let emptied = target
+            .state
+            .find_node(target.repository.clone(), directory.as_str())
+            .await
+            .is_ok_and(|node| node.is_directory() && node.child().is_none());
+        if emptied && operation.create_dir_all(&directory).await.is_err() {
+            lore_debug!("Left the emptied directory {directory} uncreated");
+        }
     }
 }
 
@@ -4051,6 +4269,27 @@ impl StayingDirectories {
         }
     }
 
+    /// Marks the nearest of them at or above `path` that `filter`'s view keeps, and so each one
+    /// above it. In a linked tree this keeps the link's mount, which the realize can't tell from
+    /// the directories below it, and which the view keeps where it keeps anything in the tree.
+    fn mark_nearest_kept(&mut self, filter: &Filter, path: &str) {
+        let mut at = path;
+        while let Some(index) = self.nearest_at_or_above(at) {
+            if self.stays(index) {
+                return;
+            }
+            let directory = &self.directories[index].0;
+            if !filter.excludes(directory, true, FilterMode::View) {
+                self.mark(index);
+                return;
+            }
+            let Some((parent, _)) = at[..directory.as_str().len()].rsplit_once('/') else {
+                return;
+            };
+            at = parent;
+        }
+    }
+
     /// Marks the directory at `index` and each one above it, which sort after it.
     fn mark(&mut self, index: usize) {
         let (marked, above) = self.directories.split_at_mut(index + 1);
@@ -4069,12 +4308,14 @@ impl StayingDirectories {
     }
 
     /// Marks each directory at or above a write in `changes` the view keeps ([`keeps_write`]),
-    /// and each directory above a delete or a move's source the walk found something the view
-    /// places beside ([`change::Flags::KeptBeside`]). Under
+    /// and each directory above a delete or a move's source in a directory the walk found the view
+    /// creates for itself ([`change::Flags::KeptBeside`]). Under
     /// [`EmptiedDirectories::Unplaced`] it marks each directory above a delete or a move's source
-    /// in a linked tree as well, since the walk names no link's mount. A write is asked about only
-    /// below a directory not yet marked, and changes in one directory, adjacent in sorted changes,
-    /// look its candidate up once.
+    /// in a linked tree as well, since the walk names no link's mount. Under
+    /// [`EmptiedDirectories::Target`] it marks the nearest directory the view keeps above such a
+    /// change ([`Self::mark_nearest_kept`]), which keeps the link's mount. A write is asked about
+    /// only below a directory not yet marked, and changes in one directory, adjacent in sorted
+    /// changes, look its candidate up once.
     fn mark_writes(
         &mut self,
         filter: &Filter,
@@ -4082,9 +4323,21 @@ impl StayingDirectories {
         emptied: &EmptiedDirectories,
     ) {
         let mut previous: Option<(&str, Option<usize>)> = None;
+        let mut previous_linked: Option<&str> = None;
         for change in changes {
-            let in_link = matches!(emptied, EmptiedDirectories::Unplaced)
-                && change.from.mapping.repository.is_link();
+            let linked = change.from.mapping.repository.is_link();
+            if linked
+                && matches!(emptied, EmptiedDirectories::Target)
+                && let Some((parent, _)) = change
+                    .move_source()
+                    .or((change.action == change::FileAction::Delete).then(|| change.path()))
+                    .and_then(|vacated| vacated.as_str().rsplit_once('/'))
+                && previous_linked != Some(parent)
+            {
+                self.mark_nearest_kept(filter, parent);
+                previous_linked = Some(parent);
+            }
+            let in_link = matches!(emptied, EmptiedDirectories::Unplaced) && linked;
             if (in_link || change.flags.contains(change::Flags::KeptBeside))
                 && let Some((parent, _)) = change
                     .move_source()
@@ -4128,14 +4381,15 @@ impl StayingDirectories {
     }
 }
 
-/// Whether `filter`'s view keeps `write`, a change deleting nothing, at its path: a file, a link
-/// or a directory it keeps, which the realize places on disk whatever is written below it.
+/// Whether `filter`'s view keeps `write`, a change deleting nothing, at its path: a file or a link
+/// it keeps, which the realize places on disk. A directory the realize places stands on disk for
+/// itself or for what is placed below it, which a removal of a directory above it finds.
 fn keeps_write(filter: &Filter, write: &NodeChange) -> bool {
     let path = write.path();
     match write.to.flags.node_type() {
         LoreNodeType::File => !filter.excludes(path, false, FilterMode::View),
         LoreNodeType::Link => !filter.excludes_tree(path, true, FilterMode::View),
-        LoreNodeType::Directory => !filter.exclusion_states(path).excluded(FilterMode::View),
+        LoreNodeType::Directory => false,
     }
 }
 
@@ -4237,7 +4491,7 @@ fn sync_execute_modify_add(
     mut rx: mpsc::Receiver<SyncWorkItem>,
     operation: Arc<InstanceOperationImpl>,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     mut moves: RealizeMoves,
     view_filter: Arc<crate::filter::Filter>,
     stats: Arc<SyncRealizeStats>,
@@ -4257,7 +4511,7 @@ fn sync_execute_modify_add(
                 item.change,
                 item.node,
                 state_stage.clone(),
-                dry_run,
+                writes_nothing,
                 view_filter.clone(),
                 stats.clone(),
             )
@@ -4486,25 +4740,34 @@ async fn local_mode(
     Ok(held.unwrap_or(mode))
 }
 
-/// Rewrites a mount whose link node moved to another subtree of the repository it points at.
+/// Creates the mount of the link `node` where the view names it, or for a link now mounting another
+/// repository where [`create_link_mount`] says, and rewrites a mount whose link node moved to
+/// another subtree of the repository it points at.
 ///
 /// The diff reports such a move as the link node alone, so the content the mount exposes has to be
 /// carried here. For a merge, whose change starts from its base, `merge_current` holds what the
 /// mount shows ([`mount_shown`]).
 async fn realize_moved_mount(
     operation: &Arc<InstanceOperationImpl>,
+    view_filter: &Filter,
     change: &NodeChange,
     node: &Node,
     merge_current: Option<&MergeCurrent>,
 ) -> Result<(), SyncError> {
+    let path = change.path();
+    let mount_states = view_filter.exclusion_states(path);
+    let other_repository =
+        change.from.is_link() && change.from.address.context != node.address.context;
+    if !other_repository && view_filter.creates_directory(mount_states, path, false) {
+        create_directory(operation, path).await?;
+    }
     if !change.from.is_link() {
         return Ok(());
     }
 
     let repository = change.to.mapping.repository.clone();
     // Another repository's subtree shares nothing with the one it replaces, so it is cloned afresh.
-    if change.from.address.context != node.address.context {
-        let path = change.path();
+    if other_repository {
         let (current, staged) = merge_current
             .map(|current| current.roots(&change.from.mapping.repository))
             .unzip();
@@ -4530,10 +4793,7 @@ async fn realize_moved_mount(
         let Some(link) = link else {
             return Ok(());
         };
-        operation
-            .create_dir_all(path)
-            .await
-            .forward::<SyncError>("Failed recreating the link directory")?;
+        create_link_mount(view_filter, mount_states, operation, &link, node, path).await?;
         return Box::pin(clone_opened_link(link, operation, node, path)).await;
     }
 
@@ -4745,8 +5005,8 @@ async fn recover_refused_move(
 /// realized before it carried it to ([`RealizeMoves::moved_source`]), and adds a directory it moves
 /// to them. The rename creates the directory `to` lands in where it is missing
 /// ([`InstanceOperationImpl::rename_creating_parent`]): a directory the realize adds stands on disk
-/// only as the parent of what lands in it, unless the realize creates it ahead of what it holds
-/// ([`creates_directory_ahead`]). Where the rename fails, it takes the entry the working
+/// only as the parent of what lands in it, unless the realize creates it for itself
+/// ([`Filter::creates_directory`]). Where the rename fails, it takes the entry the working
 /// tree holds the source in under another spelling, where `view_filter` holds the source
 /// ([`rename_held_spelling`]), and otherwise recovers as [`recover_refused_move`] describes,
 /// counting a rename left undone in `kept`.
@@ -4770,7 +5030,7 @@ async fn rename_move_source(
         Err(refused) => {
             let respelled = !view_filter.excludes(
                 from,
-                !change.from.flags.contains(NodeFlags::File),
+                change.from.flags.is_directory_or_link(),
                 FilterMode::View,
             ) && rename_held_spelling(operation, change, moves, source, to).await;
             respelled
@@ -4805,69 +5065,6 @@ pub(crate) fn report_kept_renames(kept: &KeptRenames) {
     }
 }
 
-/// Whether a write of the working tree creates the directory `node_id` of `state`, at `path` with
-/// the view verdict `states`, ahead of what it holds: `filter`'s view keeps the directory
-/// ([`FilterStates::creates_directory`]) and none of its entries is a file or directory the view
-/// keeps. One with such an entry is created as a parent: of the first file written below it, or of
-/// the first directory below it created ahead. Without a view, a directory is created ahead of what
-/// it holds only where it is empty.
-///
-/// Where the view excludes everything below the directory ([`Filter::view_hides_below`]), its
-/// entries are not read.
-#[lore_macro::test_pub]
-pub(crate) async fn creates_directory_ahead(
-    filter: &Filter,
-    state: &Arc<State>,
-    repository: &Arc<RepositoryContext>,
-    node_id: NodeID,
-    node: &Node,
-    path: &RelativePath,
-    states: FilterStates,
-) -> Result<bool, state::StateError> {
-    if !states.creates_directory() || node.child().is_none() {
-        return Ok(states.creates_directory());
-    }
-    if filter.view.is_empty() {
-        return Ok(false);
-    }
-    if filter.view_hides_below(states, path) {
-        return Ok(true);
-    }
-    let mut children =
-        StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node_id).await?;
-    let mut child_path = path.push_into_buf("");
-    while let Some((_, child, name)) = children.next().await? {
-        if child.is_link() {
-            continue;
-        }
-        child_path.push(name);
-        if keeps_entry(filter, states, &child_path, &child) {
-            return Ok(false);
-        }
-        child_path.pop();
-    }
-    Ok(true)
-}
-
-/// Whether `filter`'s view keeps the file or directory `child` at `path` below a directory with the
-/// view verdict `states`, by the verdict on `child` itself: a directory it keeps is one it creates
-/// ([`FilterStates::creates_directory`]).
-pub(crate) fn keeps_entry(
-    filter: &Filter,
-    states: FilterStates,
-    path: &impl FilterPath,
-    child: &Node,
-) -> bool {
-    let (_, reason) = filter.child_exclude_reason(
-        states,
-        path,
-        child.is_directory(),
-        FilterMode::View,
-        Scope::Node,
-    );
-    reason.is_none() && (child.is_file() || child.is_directory())
-}
-
 /// Realizes on disk a node a change adds, modifies or moves, and stages it in `state_stage` when
 /// given.
 ///
@@ -4886,7 +5083,7 @@ fn realize_change_modify_add<'a>(
     change: NodeChange,
     node: Node,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     view_filter: Arc<crate::filter::Filter>,
     stats: Arc<SyncRealizeStats>,
 ) -> impl Future<Output = Result<(), SyncError>> + 'a {
@@ -4906,7 +5103,7 @@ fn realize_change_modify_add<'a>(
         // link is written to a provider holding its state, which serves the link from its node:
         // the link is placed there, and taken away from where it moves from.
         let held_link = node.is_link() && operation.holds_state();
-        if held_link && !dry_run {
+        if held_link && !writes_nothing {
             if let Some(from_path) = change.move_source() {
                 operation.place_link(from_path, None, false).await?;
             }
@@ -4917,17 +5114,11 @@ fn realize_change_modify_add<'a>(
         let write_to_disk = if node.is_link() {
             !held_link && !view_filter.excludes_tree(path, true, FilterMode::View)
         } else if node.is_directory() {
-            creates_directory_ahead(
-                &view_filter,
-                &change.to.mapping.state,
-                &change.to.mapping.repository,
-                change.to.mapping.node,
-                &node,
-                path,
+            view_filter.creates_directory(
                 view_filter.exclusion_states(path),
+                path,
+                node.child().is_none(),
             )
-            .await
-            .forward::<SyncError>("Reading the entries of a directory")?
         } else {
             !view_filter.excludes(path, false, FilterMode::View)
         };
@@ -4953,7 +5144,7 @@ fn realize_change_modify_add<'a>(
             ..node
         };
 
-        let renamed = if !dry_run
+        let renamed = if !writes_nothing
             && !held_link
             && change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
@@ -4978,20 +5169,22 @@ fn realize_change_modify_add<'a>(
             if node.is_link() && change.action == change::FileAction::Add {
                 Box::pin(realize_added_link(
                     &repository,
+                    &view_filter,
                     &operation,
                     &node,
                     path,
-                    dry_run,
+                    writes_nothing,
                 ))
                 .await?;
             } else {
-                if !dry_run {
+                if !writes_nothing && !node.is_link() {
                     create_directory(&operation, path).await?;
                 }
                 // Boxed: a mount moves rarely, and its realize would grow every change's future.
-                if node.is_link() && !dry_run {
+                if node.is_link() && !writes_nothing {
                     Box::pin(realize_moved_mount(
                         &operation,
+                        &view_filter,
                         &change,
                         &node,
                         moves.merge_current.as_ref(),
@@ -4999,7 +5192,7 @@ fn realize_change_modify_add<'a>(
                     .await?;
                 }
             }
-        } else if node.is_file() && !dry_run && write_to_disk {
+        } else if node.is_file() && !writes_nothing && write_to_disk {
             if content_is_in_place(&change, renamed) {
                 if !change.flags.is_local_mode() {
                     carry_file_mode(&operation, path, change.from.mode, realized.mode).await?;
@@ -5051,16 +5244,24 @@ async fn create_directory(
     Ok(())
 }
 
-/// Clones the link `node` adds at `path` into a mount created there, once the repository it pins
-/// is reached and its pinned revision read, so a link that can't be reached leaves no mount behind.
-/// A linked repository that refuses the caller is left out, as a clone leaves it.
+/// Clones the link `node` adds at `path` into its mount, once the repository it pins is reached and
+/// its pinned revision read, so a link that can't be reached leaves no mount behind. The mount is
+/// created as [`create_link_mount`] says. A linked repository that refuses the caller is left out,
+/// as a clone leaves it.
+///
+/// A realize that `writes_nothing` leaves the link out. On a dry run of the command, it still
+/// reaches the repository, to fail where the command would on a link it can't reach.
 async fn realize_added_link(
     repository: &Arc<RepositoryContext>,
+    view_filter: &Filter,
     operation: &Arc<InstanceOperationImpl>,
     node: &Node,
     path: &RelativePath,
-    dry_run: bool,
+    writes_nothing: bool,
 ) -> Result<(), SyncError> {
+    if writes_nothing && !execution_context().globals().dry_run() {
+        return Ok(());
+    }
     let Some(link) = crate::link::skip_denied(
         (node.address.context.into(), path.as_str()),
         open_pinned_link(repository, node, path),
@@ -5069,10 +5270,39 @@ async fn realize_added_link(
     else {
         return Ok(());
     };
-    if !dry_run {
+    if writes_nothing {
+        return Ok(());
+    }
+    let mount_states = view_filter.exclusion_states(path);
+    create_link_mount(view_filter, mount_states, operation, &link, node, path).await?;
+    clone_opened_link(link, operation, node, path).await
+}
+
+/// Creates the mount at `path` of the link `node`, whose pinned revision `link` holds, where the
+/// view creates it for itself, as it creates a directory ([`Filter::creates_directory`]): the view
+/// keeps the mount, and the linked tree is empty or the view names the mount. Any other mount
+/// stands on disk only as the parent of what the clone of the linked tree writes below it, as a
+/// clone leaves it.
+///
+/// `view_filter` is the instance's view, which a merge's walk context doesn't carry, and
+/// `mount_states` its verdict at `path`.
+async fn create_link_mount(
+    view_filter: &Filter,
+    mount_states: FilterStates,
+    operation: &Arc<InstanceOperationImpl>,
+    link: &OpenedLink,
+    node: &Node,
+    path: &RelativePath,
+) -> Result<(), SyncError> {
+    let root = link
+        .state
+        .node(link.context.clone(), node.child)
+        .await
+        .forward::<SyncError>("Failed to read the linked tree")?;
+    if view_filter.creates_directory(mount_states, path, root.child().is_none()) {
         create_directory(operation, path).await?;
     }
-    clone_opened_link(link, operation, node, path).await
+    Ok(())
 }
 
 /// The repository a link pins, connected to and read at the pinned revision.
@@ -5139,7 +5369,7 @@ async fn clone_opened_link(
         stats: Arc::default(),
         modified_times: operation.modified_times(),
     };
-    let clone_states = context.filter.mount_states(path);
+    let clone_states = context.filter.exclusion_states(path);
     clone::clone_node(clone_ctx, storage, path.clone(), node.child, clone_states)
         .await
         .forward_with::<SyncError, _>(|| format!("Failed to fetch the link at {path}"))
@@ -5160,12 +5390,12 @@ pub(crate) async fn relink_moved_node(
     to_path: &RelativePath,
     is_merge: bool,
 ) -> Result<NodeID, SyncError> {
-    let new_parent_id = state_stage
-        .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
-        .await
-        .forward::<SyncError>("Failed to stage change")?
-        .identity()
-        .node;
+    let new_parent_id = staged_own_node(
+        state_stage
+            .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
+            .await
+            .forward::<SyncError>("Failed to stage change")?,
+    )?;
 
     let from_name = from_path.name();
     let to_name = to_path.name();
@@ -5252,32 +5482,39 @@ pub(crate) async fn stage_destination_ancestors(
     Ok(())
 }
 
+/// The node `found` names in the staged tree it was looked up in. A lookup that crossed a link names
+/// a node of the linked tree, which a change staged in the tree searched never reaches.
+fn staged_own_node(found: FoundNode) -> Result<NodeID, SyncError> {
+    found
+        .own_node()
+        .ok_or_else(|| SyncError::internal("staging a change below a link"))
+}
+
 /// Stages in `state_stage` the delete `change` realizes, as a merge stages it where `is_merge`
 /// says: the node at its path, where the staged tree holds one, staged for deletion, and a link
 /// taken out of the link registry.
+#[lore_macro::test_pub]
 pub(crate) async fn stage_realized_delete(
     repository: &Arc<RepositoryContext>,
     state_stage: &Arc<State>,
     change: &NodeChange,
     is_merge: bool,
 ) -> Result<(), SyncError> {
-    let node_link = match state_stage
+    let node = match state_stage
         .locate_node(repository.clone(), change.path().as_str())
         .await
     {
-        Ok(found) => found.identity(),
+        Ok(found) if !found.is_valid() => return Ok(()),
+        Ok(found) => staged_own_node(found)?,
         Err(e) if e.is_node_not_found() => return Ok(()),
         Err(err) => return Err(err).forward::<SyncError>("Failed to stage change"),
     };
-    if !node_link.is_valid() {
-        return Ok(());
-    }
 
     stage::stage_delete(
         repository.clone(),
         state_stage.clone(),
         change.path().clone(),
-        node_link.node,
+        node,
         if is_merge {
             NodeFlags::StagedMerge
         } else {
@@ -5291,11 +5528,7 @@ pub(crate) async fn stage_realized_delete(
 
     if change.from.is_link() {
         state_stage
-            .link_remove_if_present(
-                repository.clone(),
-                change.from.address.context.into(),
-                node_link.node,
-            )
+            .link_remove_if_present(repository.clone(), change.from.address.context.into(), node)
             .await
             .forward::<SyncError>("Failed to remove link from the link registry")?;
     }
@@ -5315,6 +5548,7 @@ pub(crate) async fn stage_realized_delete(
 /// make the future of every change staged as large as its own.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn stage_realized_change<'a>(
     repository: &'a Arc<RepositoryContext>,
@@ -5328,12 +5562,12 @@ pub(crate) fn stage_realized_change<'a>(
         if change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
         {
-            let from_node = state_stage
-                .locate_node(repository.clone(), from_path.as_str())
-                .await
-                .forward::<SyncError>("Failed to stage change")?
-                .identity()
-                .node;
+            let from_node = staged_own_node(
+                state_stage
+                    .locate_node(repository.clone(), from_path.as_str())
+                    .await
+                    .forward::<SyncError>("Failed to stage change")?,
+            )?;
             relink_moved_node(
                 state_stage,
                 repository,
@@ -5512,12 +5746,18 @@ fn realize_file_merge(
         let mut conflict = true;
         let mut size = 0;
 
-        let in_view = !view_filter.excludes_tree(change_to.path(), false, FilterMode::View);
+        let at_mount = change_from.to.is_link() || change_to.to.is_link();
+        let in_view = !view_filter.excludes_tree(
+            change_to.path(),
+            at_mount && !change_to.to.flags.contains(NodeFlags::File),
+            FilterMode::View,
+        );
 
         // A view-excluded path has no working-tree file, so there is nothing to
         // compare and no merge result to edit. Adopt the incoming side, recorded
-        // with the same flag `merge resolve theirs` sets.
-        let take_theirs = !in_view;
+        // with the same flag `merge resolve theirs` sets, except at a link mount,
+        // where adopting a side would add or remove a link unasked.
+        let take_theirs = !in_view && !at_mount;
         if take_theirs {
             conflict = false;
         }
@@ -5541,9 +5781,17 @@ fn realize_file_merge(
             }
 
             if let Some(state_stage) = &state_stage {
+                // The change's own context carries no view filter, so a
+                // view-excluded node reaches the staged state instead of being
+                // filtered out of it.
+                let (stage_repository, working_tree) = if in_view {
+                    (&repository, Some(&*operation))
+                } else {
+                    (&change_to.to.mapping.repository, None)
+                };
                 let staged_size = stage_merged_file(
-                    &repository,
-                    &operation,
+                    stage_repository,
+                    working_tree,
                     state_stage,
                     change_from,
                     change_to,
@@ -5854,8 +6102,9 @@ async fn merge_file_in_view(
     Ok((size, resolved))
 }
 
-/// Stages [`merged_file_node`] and records a conflict on `state_stage` where one is left. Removes
-/// the file where the conflict deletes it. Returns the node's size.
+/// Stages [`merged_file_node`] in `repository`'s context and records a conflict on `state_stage`
+/// where one is left. Where the conflict deletes the file, removes it from `working_tree` where
+/// given. Returns the node's size.
 ///
 /// A deletion at a path this branch lacks is staged as an add taken back: the node is added
 /// staged for deletion, carrying `StagedAdd` beside `StagedDelete`, so that staging the file the
@@ -5866,7 +6115,7 @@ async fn merge_file_in_view(
 #[allow(clippy::too_many_arguments)]
 async fn stage_merged_file(
     repository: &Arc<RepositoryContext>,
-    operation: &InstanceOperationImpl,
+    working_tree: Option<&InstanceOperationImpl>,
     state_stage: &Arc<State>,
     change_from: &NodeChange,
     change_to: &NodeChange,
@@ -5900,21 +6149,15 @@ async fn stage_merged_file(
         "Staging conflict node in target state with flags {:x}",
         node.flags
     );
-    let takes_deletion = take_theirs && !change_from.to.mapping.node.is_valid_node_id();
-    if conflict && !takes_deletion && !change_to.to.mapping.node.is_valid_node_id() {
-        operation.remove(change_to.path()).await?;
+    if let Some(working_tree) = working_tree
+        && conflict
+        && !change_to.to.mapping.node.is_valid_node_id()
+    {
+        working_tree.remove(change_to.path()).await?;
     }
 
-    // The change's own context carries no view filter, so a
-    // view-excluded node reaches the staged state instead of being
-    // filtered out of it.
-    let stage_repository = if take_theirs {
-        change_to.to.mapping.repository.clone()
-    } else {
-        repository.clone()
-    };
     stage::stage_single_node(
-        stage_repository,
+        repository.clone(),
         state_stage.clone(),
         change_to.path().clone(),
         node,

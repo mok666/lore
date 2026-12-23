@@ -33,10 +33,17 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
-from error_types import LoreException, NotAuthenticatedError
+from error_types import (
+    NOT_AUTHORIZED,
+    NOT_SUPPORTED,
+    LoreException,
+    NotAuthenticatedError,
+    NotFound,
+)
 from grpc_probe import REVISION_INFO, STORAGE_QUERY, call, repository_metadata
 from protobuf_wire import (
     encode_bytes_field,
+    encode_string_field,
     field_int,
     field_message,
     parse_fields,
@@ -53,6 +60,7 @@ from test_forwarded_requests import (
     repository_get_by_name_request,
     repository_name_in_response,
 )
+from test_repository_rename import remote_repository, remote_url_of
 from mock_auth_server import (
     USER1,
     USER2,
@@ -764,10 +772,35 @@ PARTITION_SCOPED_PROBES = (
 )
 
 SUBSCRIBE = "/lore.notification.NotificationService/Subscribe"
+REPOSITORY_RENAME = "/lore.repository.v1.RepositoryService/RepositoryRename"
 
 
 def grpc_target(remote_url: str) -> str:
     return remote_url.removeprefix("lore://").rstrip("/")
+
+
+def rename_status(auth_env, owner, name: str) -> grpc.StatusCode:
+    """The status the server answers a `RepositoryRename` of `owner`'s
+    repository to `name`, sent under the owner's login token as the CLI sends
+    it."""
+    request = encode_bytes_field(
+        1, bytes.fromhex(owner.resource_id.removeprefix("urc-"))
+    ) + encode_string_field(2, name)
+    status, _, details = call(
+        grpc_target(auth_env.remote_url),
+        REPOSITORY_RENAME,
+        request,
+        metadata=(("authorization", f"Bearer {owner.login_token}"),),
+    )
+    logger.info("RepositoryRename to %s: %s %s", name, status, details)
+    return status
+
+
+def server_name(owner) -> str:
+    """The name the server holds for `owner`'s repository, looked up by ID."""
+    return remote_repository(
+        owner.repo, remote_url_of(owner.repo, owner.repo.get_id())
+    )["name"]
 
 
 def subscribe_code(target: str, repo_id_hex: str, token: str) -> grpc.StatusCode:
@@ -1257,6 +1290,60 @@ def test_cli_admin_grant_releases_anothers_lock(auth_env, make_actor):
 
 
 @pytest.mark.smoke
+def test_cli_repository_rename_is_refused_to_a_member_without_admin(
+    auth_env, make_actor
+):
+    """`lore repository rename` takes the permission a delete takes: a member
+    with `read` and `write` who did not create the repository is refused, and
+    the repository keeps its name."""
+    owner = provision_owner(auth_env, make_actor, "user1", USER1)
+    member = provision_member(
+        auth_env, make_actor, owner, "member-rename", ("read", "write")
+    )
+
+    with pytest.raises(LoreException) as refused:
+        member.repo.repository_rename(f"{owner.repo.name}-renamed")
+
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
+    # `admin` passes the check the member failed and reaches the registry,
+    # which cannot rename here, so the refusal above is the rename's
+    # permission check and not the connection's.
+    admin = provision_member(
+        auth_env, make_actor, owner, "member-rename-admin", ("read", "write", "admin")
+    )
+    with pytest.raises(LoreException) as past_the_check:
+        admin.repo.repository_rename(f"{owner.repo.name}-renamed")
+    assert past_the_check.value.returncode == NOT_SUPPORTED, past_the_check.value
+    [data] = parse_jsonl(
+        owner.repo.repository_info(owner.repo.remote_path, json=True),
+        "repositoryData",
+    )
+    assert data["name"] == owner.repo.name
+
+
+@pytest.mark.smoke
+def test_repository_rename_on_a_rebac_registry_calls_no_registry(auth_env, make_actor):
+    """`RebacApi`, the registry of a server with `auth_url` and no `user_url`,
+    has no rename operation: the server answers `UNIMPLEMENTED` without a
+    registry call, and the repository keeps its name."""
+    mock = auth_env.mock
+    owner = provision_owner(auth_env, make_actor, "rebac-rename", USER1)
+    registry_methods = ("CreateResource", "DeleteResource", "RepositoryRename")
+    calls_before = {method: mock.calls[method] for method in registry_methods}
+    new_name = f"{owner.repo.name}-renamed"
+
+    with pytest.raises(LoreException) as refused:
+        owner.repo.repository_rename(new_name)
+
+    assert refused.value.returncode == NOT_SUPPORTED, refused.value
+    assert rename_status(auth_env, owner, new_name) == grpc.StatusCode.UNIMPLEMENTED
+    assert {method: mock.calls[method] for method in registry_methods} == calls_before
+    assert server_name(owner) == owner.repo.name
+    with pytest.raises(NotFound):
+        owner.repo.repository_info(remote_url_of(owner.repo, new_name))
+
+
+@pytest.mark.smoke
 def test_cli_push_and_sync_follow_the_grant(auth_env, make_actor):
     """Push and sync — the revision and storage paths a user actually
     exercises — succeed for a granted member and are refused by the server
@@ -1352,7 +1439,7 @@ def test_cli_notification_subscribe_follows_the_grant(auth_env, make_actor):
             identity_token=unscoped,
             access_token=unscoped,
         )
-    assert refused.value.returncode == 17, refused.value
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
 
 
 # ---------------------------------------------------------------------------

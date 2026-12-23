@@ -15,6 +15,7 @@ described below) to ensure `LORE_CONTEXT` propagation.
 | `lore_spawn!(joinset, "name", task)` | Spawn named task into JoinSet |
 | `lore_spawn_blocking!(task)` | Spawn a short blocking OS call onto the core blocking pool, with context. Not for CPU work: see [Where work runs](#where-work-runs) |
 | `lore_spawn_guarded!(task)` | Spawn task that must complete before runtime shutdown |
+| `lore_spawn_nocontext!(task)`, `lore_spawn_core_nocontext!(task)`, `lore_spawn_net_nocontext!(task)` | Spawn a task that reads no context and belongs to no call, on the current, core or net runtime |
 | `lore_drain_tasks!(tasks, err)` | Drain JoinSet, propagate first error |
 | `lore_limit_drain_tasks!(tasks, max, err)` | Non-blocking drain with bounded concurrency |
 
@@ -72,6 +73,10 @@ hyper's default DNS resolver all call `spawn_blocking`, and clippy can't see tho
 
 ## Parallel tasks
 
+Join every task a function spawns before the function returns, on every return path. A task that nothing joins, waited
+for through a counter or a notification instead, is a defect. Only a task spawned to keep running in the background
+outlives the function that spawned it, and that is rare.
+
 Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for simple
 parallel operations with first-error semantics. When you need to process individual results, drain the JoinSet manually
 with `join_next().await`.
@@ -85,14 +90,24 @@ dropped.
 When its owner is dropped, detach rather than abort a task that must not stop part way, such as a request that isn't
 cancel safe. A dropped `JoinHandle` detaches its task, so one such task needs no wrapper. Where an owner can await more
 than one such task, spawn them into a `DetachingJoinSet` (from `lore_base::runtime`), which detaches its tasks when
-dropped.
+dropped. The owner still joins them before it returns: they are detached only where the owner is dropped first. Other
+tasks go in a `JoinSet`, which aborts them when dropped.
+
+A panic aborts the process: the shipped build's profile, `release-lto`, sets `panic = "abort"`. So no task
+carries a guard against a panic, and no test checks what a panic that unwinds leaves.
 
 Stop request work through the request's cancellation rather than by aborting its tasks. A spawned task inherits the
 cancellation with `LORE_CONTEXT`. See [Cancellation](async-futures.md#9-cancellation).
 
+A C API call completes only once every task spawned under its context has ended. Spawn a task that belongs to the
+process rather than to the call, such as a connection's refresher or a delayed flush, outside the call's context: under
+`lore_base::runtime::outside_call`, or, for a task that reads no context, with `lore_spawn_nocontext!`,
+`lore_spawn_net_nocontext!` or `lore_spawn_core_nocontext!`. The rules for cancelling a client call, and the audit a
+command makes before it honors a cancel, are in [Client calls](async-futures.md#client-calls).
+
 ## Error handling
 
-Map `JoinError` (task panics/cancellations) to your error type via `.internal("...")` — it is a foreign error. Use `lore_drain_tasks!` as shorthand
+Map `JoinError`, the error of a task aborted, to your error type via `.internal("...")` — it is a foreign error. Use `lore_drain_tasks!` as shorthand
 for collecting the first error from a JoinSet while allowing all tasks to complete.
 
 ## Crate-specific patterns

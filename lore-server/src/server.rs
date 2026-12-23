@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use clap::Parser;
@@ -33,11 +34,16 @@ use lore_base::version::LORE_LIBRARY_VERSION;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
 use lore_revision::store::composite::CompositeStore;
 use lore_revision::store::composite::CompositeStoreBuilder;
+use lore_revision::store::composite::FreeSpace;
 use lore_revision::store::remote::RemoteImmutableStore;
 use lore_revision::store::remote::RemoteMutableStore;
 use lore_storage::FlushOptions;
@@ -51,10 +57,12 @@ use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
 use lore_storage::local::store_lock::StoreHold;
 use lore_telemetry::execution_state::ServerExecutionState;
 use lore_telemetry::user_agent_filter::UserAgentFilter;
+use lore_transport::quic::chunking::Held;
 use lore_transport::quic::client;
 use lore_transport::quic::client::ClientCerts;
 use lore_transport::quic::client::STREAM_COUNT;
 use lore_transport::quic::client::ServiceClient;
+use lore_transport::quic::command_header::COMMAND_HEADER_SIZE_V4;
 use lore_transport::quic::storage_service::client::StorageClient;
 use lore_transport::set_fallback_user_agent_product;
 use lore_transport::user_agent_with_component;
@@ -94,6 +102,8 @@ use crate::http::LoreHttpServer;
 use crate::http::security_headers::ContentTypePolicy;
 use crate::http::server::LoreHttpServerSettings;
 use crate::http::server::PresignSettings;
+use crate::lock::LockStores;
+use crate::lock::causal::CausalStore;
 use crate::plugins;
 use crate::plugins::PluginRegistry;
 use crate::plugins::traits::NotificationPluginContext;
@@ -112,6 +122,8 @@ use crate::quic::replication_store_service::client_container::ClientContainerCon
 use crate::quic::replication_store_service::server::ReplicationStoreService;
 use crate::quic::storage_service::StorageService;
 use crate::quic::stream_handler::AdmissionLimits;
+use crate::quic::stream_handler::HeldLimitTooLow;
+use crate::quic::stream_handler::HeldLimits;
 use crate::quic::stream_handler::StreamHandler;
 use crate::server_config::ServerConfig;
 use crate::settings::CompositeStoreSettings;
@@ -121,6 +133,7 @@ use crate::settings::HttpSettings;
 use crate::settings::ImmutableStoreSettings;
 use crate::settings::LocalImmutableStoreSettings;
 use crate::settings::LocalMutableStoreSettings;
+use crate::settings::LockStoreSettings;
 use crate::settings::MutableStoreSettings;
 use crate::settings::NotificationSettings;
 use crate::settings::QuicSettings;
@@ -130,6 +143,7 @@ use crate::settings::ReplicationMode;
 use crate::settings::Settings;
 use crate::settings::default_authorization_timeout_seconds;
 use crate::store::replica_factory::ReplicationStoreTargetFactory;
+use crate::store::replicated_store::ReplicatedResponseObserver;
 use crate::store::replicated_store::ReplicatedStore;
 use crate::store::resolve_plugin_config_with_fallback;
 use crate::telemetry::OtelTokioRuntimeMetrics;
@@ -381,6 +395,29 @@ impl From<QuicSettings> for QuinnConfigBuilder {
     }
 }
 
+/// The header and largest payload of one message of the public endpoint's storage protocols,
+/// which share a maximum chunk size.
+#[lore_macro::test_pub]
+const PUBLIC_WHOLE_MESSAGE: usize =
+    COMMAND_HEADER_SIZE_V4 + lore_transport::quic::storage_service::MAX_CHUNK_SIZE;
+
+/// The stream held caps `settings` names for the public endpoint, refused as
+/// [`HeldLimits::checked`] refuses them for [`PUBLIC_WHOLE_MESSAGE`].
+#[lore_macro::test_pub]
+fn stream_held_limits(settings: &QuicSettings) -> Result<HeldLimits, HeldLimitTooLow> {
+    HeldLimits {
+        unauthorized: Held {
+            bytes: settings.unauthorized_stream_held_bytes_limit,
+            chunks: settings.unauthorized_stream_held_chunks_limit,
+        },
+        authorized: Held {
+            bytes: settings.authorized_stream_held_bytes_limit,
+            chunks: settings.authorized_stream_held_chunks_limit,
+        },
+    }
+    .checked(PUBLIC_WHOLE_MESSAGE as u64)
+}
+
 /// Requests a connection may hold in handling, defaulting to the capacity of its streams' pools.
 fn connection_inflight_limit(settings: &QuicSettings, process_limit: usize) -> usize {
     settings.connection_inflight_limit.unwrap_or_else(|| {
@@ -513,7 +550,7 @@ async fn launch_grpc_server(
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
@@ -537,7 +574,7 @@ async fn launch_grpc_server(
     let addr =
         SocketAddr::from_str(format!("{}:{}", grpc_settings.host, grpc_settings.port).as_str())?;
 
-    let locks = lock_store.is_some() && service_settings.lock_service.enabled;
+    let locks = lock_stores.legacy.is_some() && service_settings.lock_service.enabled;
 
     info!(
         "Starting Lore GRPC Server: {}, Auth: {} Locks: {}",
@@ -569,7 +606,7 @@ async fn launch_grpc_server(
     narrow_environment_to_stores(
         &mut environment,
         immutable_store.max_query_batch(),
-        lock_store.as_deref(),
+        lock_stores.legacy.as_deref(),
     );
 
     GrpcServerBuilder::new()
@@ -577,7 +614,7 @@ async fn launch_grpc_server(
         .with_feature(feature, branch_list_reads)
         .with_immutable_store(immutable_store, local_store, local_tier)
         .with_mutable_store(mutable_store)
-        .with_lock_store(lock_store)
+        .with_lock_stores(lock_stores)
         .with_notification(notification_sender, notification_service)
         .with_hook_dispatcher(hook_dispatcher)
         .with_tls_config(cert_path, key_path, cert_chain_path)?
@@ -836,6 +873,7 @@ struct QuicPublicStreamHandler {
 }
 
 impl QuicPublicStreamHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         immutable_store: Arc<dyn ImmutableStore>,
         local_store: Arc<dyn ImmutableStore>,
@@ -843,6 +881,7 @@ impl QuicPublicStreamHandler {
         token_verification: TokenVerification,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         limits: AdmissionLimits,
+        held_limits: HeldLimits,
         user_agent_filter: Arc<UserAgentFilter>,
     ) -> Self {
         let mut service_store = ServiceStore::default();
@@ -861,11 +900,10 @@ impl QuicPublicStreamHandler {
                         local_store.clone(),
                         mutable_store.clone(),
                     );
-                    Box::new(StreamHandler::new(
-                        Arc::new(storage_protocol),
-                        context,
-                        limits,
-                    )) as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(storage_protocol), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder
             };
 
@@ -898,8 +936,10 @@ impl QuicPublicStreamHandler {
                         user_agent_filter.clone(),
                         crate::protocol::storage::session::SessionMap::default(),
                     );
-                    Box::new(StreamHandler::new(Arc::new(v4_service), context, limits))
-                        as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(v4_service), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder,
             );
         }
@@ -986,10 +1026,12 @@ impl ConfiguredImmutableStore {
     }
 }
 
+/// `local_free_space` is the reading of the volume a composite store's local tier is on.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<ConfiguredImmutableStore> {
     let mode = &settings.immutable_store.mode;
 
@@ -999,8 +1041,14 @@ async fn configure_immutable_store_via_plugin(
             .composite
             .as_ref()
             .ok_or(anyhow!("Missing composite store settings"))?;
-        let composite =
-            configure_composite_store(registry, composite_settings, settings, topology).await?;
+        let composite = configure_composite_store(
+            registry,
+            composite_settings,
+            settings,
+            topology,
+            local_free_space,
+        )
+        .await?;
         return Ok(ConfiguredImmutableStore {
             local_tier: Some(composite.local()),
             store: composite,
@@ -1096,40 +1144,56 @@ async fn configure_mutable_store_via_plugin(
     }
 }
 
-fn configure_lock_store_via_plugin(
+/// The lock stores `lock_store` names: none for mode `none` or no settings, the in-memory stores
+/// for mode `local`, and otherwise the plugin's, whose causal store is absent where the plugin
+/// provides none.
+#[lore_macro::test_pub]
+fn configure_lock_stores(
     registry: &PluginRegistry,
-    settings: &Settings,
-) -> Result<Option<Arc<dyn LockStore>>> {
-    if let Some(lock_settings) = &settings.lock_store {
-        let mode = &lock_settings.mode;
+    lock_store: Option<&LockStoreSettings>,
+    plugins: &HashMap<String, toml::Value>,
+) -> Result<LockStores> {
+    let Some(lock_settings) = lock_store else {
+        return Ok(LockStores::default());
+    };
+    let mode = &lock_settings.mode;
 
-        // The only way to opt out of a store `default.toml` sets.
-        if mode == store_mode::NONE {
-            info!("No lock store configured, LockService will not register");
-            return Ok(None);
-        }
-
-        if mode == store_mode::LOCAL {
-            info!("Creating local (in-memory) lock store");
-            let store = crate::lock::store::LocalLockStore::default();
-            return Ok(Some(Arc::new(store)));
-        }
-
-        // All other modes use the plugin system
-        let plugin_config =
-            resolve_plugin_config_with_fallback(&settings.plugins, mode, "lock_store")
-                .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
-
-        info!(mode, "Creating lock store via plugin system");
-
-        let store = registry
-            .create_lock_store(mode, &plugin_config)
-            .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
-
-        return Ok(Some(store));
+    // The only way to opt out of a store `default.toml` sets.
+    if mode == store_mode::NONE {
+        info!("No lock store configured, LockService will not register");
+        return Ok(LockStores::default());
     }
 
-    Ok(None)
+    if mode == store_mode::LOCAL {
+        info!("Creating local (in-memory) lock stores");
+        let causal = crate::lock::causal::LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+        return Ok(LockStores {
+            legacy: Some(Arc::new(crate::lock::store::LocalLockStore::default())),
+            causal: Some(CausalStore::Local(Arc::new(causal))),
+        });
+    }
+
+    // All other modes use the plugin system
+    let plugin_config = resolve_plugin_config_with_fallback(plugins, mode, "lock_store")
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+
+    info!(mode, "Creating lock store via plugin system");
+
+    let legacy = registry
+        .create_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
+    let causal = registry
+        .create_causal_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create causal lock store plugin '{mode}': {e}"))?;
+
+    Ok(LockStores {
+        legacy: Some(legacy),
+        causal: causal.map(CausalStore::Plugin),
+    })
 }
 
 static LOCAL_STORE: OnceLock<Weak<dyn ImmutableStore>> = OnceLock::new();
@@ -1252,7 +1316,7 @@ fn local_store_locations(
     if immutable.mode == store_mode::COMPOSITE
         && let Some(composite) = immutable.composite.as_ref()
     {
-        let tiers = std::iter::once(("immutable composite local", &composite.local))
+        let tiers = std::iter::once((COMPOSITE_LOCAL_TIER_LABEL, &composite.local))
             .chain(
                 composite
                     .durable
@@ -1287,6 +1351,18 @@ fn local_store_locations(
     );
 
     stores
+}
+
+/// The label of the composite immutable store's local tier.
+const COMPOSITE_LOCAL_TIER_LABEL: &str = "immutable composite local";
+
+/// Where the composite immutable store's local tier is written, if the server writes one.
+#[lore_macro::test_pub]
+fn composite_local_tier_path(stores: &[LocalStoreLocation]) -> Option<PathBuf> {
+    stores
+        .iter()
+        .find(|store| store.reaches_disk && store.label == COMPOSITE_LOCAL_TIER_LABEL)
+        .map(|store| store.path.clone())
 }
 
 /// The store paths the disk space monitor watches.
@@ -1521,11 +1597,12 @@ fn configure_remote_immutable_store(
     ))
 }
 
-/// The factory of a replicated store's clients, each connecting to the remote as `settings`
-/// configure it.
+/// The factory of a replicated store's clients in `slot`, each connecting to the remote as
+/// `settings` configure it.
 #[lore_macro::test_pub]
 fn replicated_client_factory(
     settings: &ReplicatedStoreSettings,
+    slot: usize,
 ) -> client_container::QuicClientFactory {
     let certs = if let Some(setting_certs) = &settings.certs {
         let setting_certs = setting_certs.clone();
@@ -1561,6 +1638,12 @@ fn replicated_client_factory(
     factory.transport_config.initial_cwnd = Some(settings.initial_cwnd_bytes.get());
     factory.transport_config.congestion_algorithm = settings.congestion_algorithm;
     factory.user_agent = Some(user_agent_with_component("replicated-immutable-store"));
+    factory.response_observer = Some(Arc::new(ReplicatedResponseObserver::new(
+        slot,
+        settings
+            .slow_response_threshold_ms
+            .map(Duration::from_millis),
+    )));
     factory
 }
 
@@ -1573,15 +1656,13 @@ async fn configure_replicated_immutable_store(
         "Wiring up replicated immutable store"
     );
 
-    let factory = replicated_client_factory(settings);
-
     let container_config = ClientContainerConfig {
         regenerate_retry_policy: (&settings.regenerate_retry).into(),
         connection_lost_sleep: Duration::from_secs(1),
     };
 
     let store = ReplicatedStore::new(
-        Arc::new(factory),
+        |slot| Arc::new(replicated_client_factory(settings, slot)),
         container_config,
         settings.num_clients,
         Duration::from_secs(settings.periodic_client_refresh_secs.get()),
@@ -1612,10 +1693,30 @@ async fn configure_composite_store(
     settings: &CompositeStoreSettings,
     global_settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<Arc<CompositeStore>> {
     info!("Wiring up Composite store");
 
-    let mut composite_store_builder = CompositeStoreBuilder::default()
+    let mut composite_store_builder = CompositeStoreBuilder::default();
+    if let Some(min_free_bytes) = settings.local_cache_min_free_bytes {
+        if global_settings
+            .server
+            .local_store_monitor
+            .check_interval_seconds
+            == 0
+        {
+            warn!(
+                min_free_bytes,
+                "The composite store's local_cache_min_free_bytes is set, but the local store \
+                 monitor is off, so free space is never read and the local tier is written \
+                 whatever its free space. Set server.local_store_monitor.check_interval_seconds \
+                 above 0."
+            );
+        }
+        composite_store_builder = composite_store_builder
+            .with_local_cache_floor(local_free_space.clone(), min_free_bytes);
+    }
+    composite_store_builder = composite_store_builder
         .with_cache_metadata(
             settings.cache_metadata.unwrap_or_default(),
             settings.cache_metadata_semaphore_size,
@@ -1718,6 +1819,7 @@ async fn configure_composite_store(
         factory.slow_response_threshold = factory_settings
             .slow_response_threshold_ms
             .map(Duration::from_millis);
+        factory.num_clients = factory_settings.num_clients;
 
         composite_store_builder = composite_store_builder.with_replica_builder(Arc::new(factory));
     }
@@ -2134,6 +2236,27 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     let local_stores = local_store_locations(&settings.immutable_store, &settings.mutable_store);
     report_local_store_locations(&local_stores);
+    let local_free_space = Arc::new(FreeSpace::default());
+    let composite_local_tier = composite_local_tier_path(&local_stores);
+    if composite_local_tier.is_none()
+        && settings.immutable_store.mode == store_mode::COMPOSITE
+        && let Some(min_free_bytes) = settings
+            .immutable_store
+            .composite
+            .as_ref()
+            .and_then(|composite| composite.local_cache_min_free_bytes)
+    {
+        warn!(
+            min_free_bytes,
+            "The composite store's local_cache_min_free_bytes is set, but its local tier is not a \
+             local store with a path in [immutable_store.composite.local.local], so its free \
+             space is never read and the local tier is written whatever its free space."
+        );
+    }
+    let published_free_space = composite_local_tier
+        .map(|path| (path, local_free_space.clone()))
+        .into_iter()
+        .collect();
 
     #[cfg(feature = "seeding")]
     {
@@ -2191,7 +2314,13 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let ConfiguredImmutableStore {
         store: immutable_store,
         local_tier,
-    } = configure_immutable_store_via_plugin(&plugin_registry, &settings, topology.clone()).await?;
+    } = configure_immutable_store_via_plugin(
+        &plugin_registry,
+        &settings,
+        topology.clone(),
+        &local_free_space,
+    )
+    .await?;
 
     let mutable_store =
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
@@ -2199,10 +2328,15 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
+        published_free_space,
         &settings.server.local_store_monitor,
     );
 
-    let lock_store = configure_lock_store_via_plugin(&plugin_registry, &settings)?;
+    let lock_stores = configure_lock_stores(
+        &plugin_registry,
+        settings.lock_store.as_ref(),
+        &settings.plugins,
+    )?;
 
     let connection_close_timeout =
         Duration::from_secs(settings.server.connection_close_timeout_seconds as u64);
@@ -2331,6 +2465,16 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     });
 
     if !is_maintenance {
+        if let Some(auth) = settings.server.auth.as_ref()
+            && let Some(jwt_verifier) = jwt_verifier.clone()
+        {
+            let max_age = auth.jwk.clone().unwrap_or_default().max_age();
+            lore_spawn!(
+                endpoints,
+                jwt_verifier.refresh_keys(max_age, _shutdown_rx.clone())
+            );
+        }
+
         // Subscribe authorizes from the request body, so its check is made in
         // the handler rather than by the partition-access layer. It is the
         // same kind of check either way, so it answers to the same
@@ -2385,7 +2529,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
-            let lock_store = lock_store.clone();
+            let lock_stores = lock_stores.clone();
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
@@ -2407,7 +2551,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 local_immutable_store,
                 local_tier,
                 mutable_store,
-                lock_store,
+                lock_stores,
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
@@ -2443,7 +2587,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let user_agent_filter = user_agent_filter.clone();
                 let immutable_store = immutable_store.clone();
                 let mutable_store = mutable_store.clone();
-                let lock_store = lock_store.clone();
+                let lock_store = lock_stores.legacy.clone();
                 let notification_sender = notification.clone();
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
@@ -2498,6 +2642,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         && let Some(quic_settings) = settings.server.quic.as_ref()
         && quic_settings.enabled
     {
+        let held_limits = stream_held_limits(quic_settings).context("[server.quic]")?;
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
@@ -2550,6 +2695,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     token_verification,
                     repository_authorizer,
                     limits,
+                    held_limits,
                     user_agent_filter,
                 )),
                 frequency,

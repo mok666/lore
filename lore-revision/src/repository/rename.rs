@@ -18,10 +18,12 @@ use crate::protocol;
 /// can have stopped after its checks passed, which the same rename, run again, completes.
 #[error_set]
 pub enum RenameError {
+    Cancelled,
     InvalidArguments,
     InvalidPath,
     NoRemote,
     NotFound,
+    AlreadyExists,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -39,6 +41,9 @@ pub enum RenameError {
 /// call's repository path. Without it, the rename addresses the repository of that instance. A
 /// name is resolved to an ID before the rename, which addresses the repository by ID. A
 /// `RepositoryRenameIncomplete` names the repository by its full URL and ID.
+///
+/// A rename needs the remote, so under `--offline` a rename to a valid name fails with `NoRemote`
+/// before it contacts the remote.
 pub async fn rename(
     repository_url: Option<&str>,
     name: &str,
@@ -48,6 +53,11 @@ pub async fn rename(
         return Err(RenameError::from(InvalidArguments {
             reason: format!("'{name}' is not a valid repository name"),
         }));
+    }
+    if execution_context().globals().offline() {
+        let mut error = RenameError::from(NoRemote);
+        error.push_context("repository rename needs the remote, and --offline is set");
+        return Err(error);
     }
 
     let (remote_url, reference) = rename_target(

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::lore_spawn_net;
 use lore_base::retry::Retry;
 use lore_base::retry::retry;
@@ -33,6 +34,39 @@ pub fn connect<'a>(
     repository: crate::lore::RepositoryId,
 ) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + 'a {
     connect_over(remote_url, identity, repository, None, None)
+}
+
+/// [`connect`], giving up the wait for a connect at a cancel of the current call, with
+/// `Cancelled`. A connection the connection cache holds is taken at once. Otherwise the connect runs
+/// as the library's work ([`shared_connect`]), to its end whether or not the call waits for it, and
+/// caches the connection it establishes.
+#[lore_macro::test_pub]
+pub(crate) async fn connect_unless_cancelled(
+    remote_url: &str,
+    identity: &str,
+    repository: RepositoryId,
+) -> Result<Arc<Connection>, ProtocolError> {
+    let cached = {
+        let execution = crate::lore::execution_context();
+        let globals = execution.globals();
+        lore_transport::connection::cached_connection(
+            remote_url,
+            identity,
+            globals.identity_token(),
+            globals.access_token(),
+            globals.auth_mode,
+        )
+    };
+    if let Some(connection) = cached {
+        take_server_compression_mode(&connection);
+        return Ok(connection);
+    }
+    let remote_url = remote_url.to_string();
+    let identity = identity.to_string();
+    unless_cancelled(shared_connect(async move {
+        connect(&remote_url, &identity, repository).await
+    }))
+    .await?
 }
 
 /// [`connect`], asking for `storage_connections` storage connections where it opens a new
@@ -97,21 +131,22 @@ pub type Connect = fn(
 #[lore_macro::test_pub]
 pub(crate) type RemoteFuture = Shared<BoxFuture<'static, Result<Arc<Connection>, ProtocolError>>>;
 
-/// `connect` run as a task of its own on the network runtime and shared by every caller awaiting
-/// it, so it runs to its end whichever of them drop.
+/// `connect` run as a task of its own on the network runtime, outside the call that starts it, and
+/// shared by every caller awaiting it, so it runs to its end whichever of them drop.
 pub(crate) fn shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {
-    let handle = lore_spawn_net!(connect);
+    let handle = lore_base::runtime::outside_call(|| lore_spawn_net!(connect));
     async move { joined(handle).await }.boxed().shared()
 }
 
-/// [`shared_connect`] started by its first poll rather than now, and run in the `LORE_CONTEXT` of
-/// this call whichever task polls it first.
+/// [`shared_connect`] started by its first poll rather than now, and run outside this call, in the
+/// `LORE_CONTEXT` [`lore_base::runtime::outside_call`] gives it, whichever task polls it first.
+#[lore_macro::test_pub]
 pub(crate) fn lazy_shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {
-    let context = lore_base::runtime::try_lore_context();
+    let context = lore_base::runtime::outside_call(lore_base::runtime::try_lore_context);
     async move {
         let handle = match context {
             Some(context) => {

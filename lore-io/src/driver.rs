@@ -19,7 +19,7 @@
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
 //! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`,
-//! `names_one_entry` and `compare_symlinks` run on the syscall pool, and
+//! `names_one_entry`, `symlink_stat_pair` and `compare_symlinks` run on the syscall pool, and
 //! `remove_dir_all_in_background` on a thread of its own.
 //!
 //! There is no trait, and none is needed to make that complete: adding a variant to
@@ -243,6 +243,8 @@ impl IoDriver {
         }
     }
 
+    /// Opens the file at `path` with `options`. An open that only reads runs on the syscall pool
+    /// as a read, at a read's priority, and any other as a write.
     pub async fn open(
         &self,
         path: impl AsRef<Path>,
@@ -252,12 +254,22 @@ impl IoDriver {
         let path = path.as_ref().to_path_buf();
         #[cfg(all(feature = "test-util", target_family = "windows"))]
         let refused_writes = crate::unbuffered::test_util::refused_open(&path, options)?;
-        let file = match &*self.inner {
-            DriverInner::Psync(driver) => driver.open(std_options, path).await?,
-            #[cfg(target_os = "linux")]
-            DriverInner::Uring(driver) => driver.open(std_options, path).await?,
-            #[cfg(target_family = "windows")]
-            DriverInner::Iocp(driver) => driver.open(std_options, path).await?,
+        let file = if options.only_reads() {
+            match &*self.inner {
+                DriverInner::Psync(driver) => driver.open_to_read(std_options, path).await?,
+                #[cfg(target_os = "linux")]
+                DriverInner::Uring(driver) => driver.open_to_read(std_options, path).await?,
+                #[cfg(target_family = "windows")]
+                DriverInner::Iocp(driver) => driver.open_to_read(std_options, path).await?,
+            }
+        } else {
+            match &*self.inner {
+                DriverInner::Psync(driver) => driver.open(std_options, path).await?,
+                #[cfg(target_os = "linux")]
+                DriverInner::Uring(driver) => driver.open(std_options, path).await?,
+                #[cfg(target_family = "windows")]
+                DriverInner::Iocp(driver) => driver.open(std_options, path).await?,
+            }
         };
         let file = IoFile::new(self.clone(), Arc::new(file));
         #[cfg(all(feature = "test-util", target_family = "windows"))]
@@ -286,12 +298,19 @@ impl IoDriver {
     /// For header-then-body access patterns: when the file fits in the
     /// head, the caller is done after one dispatch; otherwise the
     /// returned handle serves the follow-up positional reads.
+    ///
+    /// `options` must only read ([`OpenOptions::only_reads`]): the dispatch runs on the syscall
+    /// pool as a read.
     pub async fn open_read_head(
         &self,
         path: impl AsRef<Path>,
         options: &OpenOptions,
         head_len: usize,
     ) -> std::io::Result<(IoFile, std::fs::Metadata, Bytes)> {
+        debug_assert!(
+            options.only_reads(),
+            "the head read runs on the syscall pool as a read"
+        );
         let std_options = options.to_std();
         let path = path.as_ref().to_path_buf();
         let (file, metadata, head) = match &*self.inner {
@@ -491,6 +510,24 @@ impl IoDriver {
         to: impl Into<PathBuf>,
     ) -> std::io::Result<Option<bool>> {
         PsyncDriver.names_one_entry(from.into(), to.into()).await
+    }
+
+    /// `from` and `to` described as [`Self::symlink_stat`] describes them, neither followed, and
+    /// whether the two are one entry, read in one job on the syscall pool, which takes both paths
+    /// in one allocation. `to` is read first, and a path names nothing where its
+    /// stat fails as [`std::io::ErrorKind::NotFound`]; any other failure of either stat is the
+    /// answer. One entry is one name's entry, a symbolic link as the link itself: the same device
+    /// and inode numbers on Unix, read with the stat, and the same volume serial number and file
+    /// ID on Windows, read through a handle opened on the reparse point itself once both stats
+    /// have found an entry.
+    pub async fn symlink_stat_pair(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> std::io::Result<crate::StatPair> {
+        PsyncDriver
+            .symlink_stat_pair(crate::psync::PathPair::new(from, to))
+            .await
     }
 
     /// How `from` and `to` compare as symbolic links, neither followed: [`Symlinks::OneEntry`]

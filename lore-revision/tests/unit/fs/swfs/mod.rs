@@ -13,6 +13,8 @@ mod frozen_files;
 mod frozen_snapshot;
 mod handle_gate;
 mod hold;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod init_values;
 mod keep_unwritten;
 mod listing_fixture;
 mod modified_tree;
@@ -23,6 +25,7 @@ mod operation_lock;
 mod operation_reads;
 mod panic_guard;
 mod paths;
+mod prefetch;
 mod read_files;
 mod realize;
 mod renamed_at_risk;

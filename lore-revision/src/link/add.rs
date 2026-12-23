@@ -12,7 +12,6 @@ use super::LinkError;
 use crate::branch;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
-use crate::errors::is_refusal;
 use crate::event;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FileInfo;
@@ -114,22 +113,28 @@ pub async fn add(
     let holders = chain.holder_ids();
     link::refuse_link_into_holder(&link, &holders, &link_path).await?;
 
+    let innermost_mounts = chain
+        .innermost_mounts()
+        .await
+        .forward::<LinkError>("Failed resolving the mounts of the repository holding the link")?;
     let inner_repository = chain.innermost.repository.clone();
     let inner_state = chain.innermost.state.clone();
     let remainder_path = chain.remainder_path.clone();
 
-    let mounted = inner_state
+    let rows: Vec<_> = inner_state
         .link_list(inner_repository.clone())
         .await
         .forward::<LinkError>("Failed reading the link registry")?
         .into_iter()
-        .find(|row| row.repository() == link.id);
+        .filter(|row| row.repository() == link.id)
+        .collect();
+    let held: Vec<_> = rows.iter().map(|row| row.signature()).collect();
+    let mounted = rows.first().copied();
 
     let resolve_pin = async |pin: Option<String>| match pin {
-        Some(pin) => link::resolve_pin(link.clone(), pin)
+        Some(pin) => link::resolve_pin(link.clone(), pin, &link_path, &held)
             .await
-            .map(Some)
-            .forward_with::<LinkError, _>(|| link::unreachable(link.id)),
+            .map(Some),
         None => Ok(None),
     };
     let (link_revision, base_branch, branching) = if let Some(row) = mounted {
@@ -137,6 +142,8 @@ pub async fn add(
             &link,
             row,
             pin,
+            &link_path,
+            &held,
             disable_branching,
             chain.owner_branch(current_branch),
         )
@@ -164,9 +171,16 @@ pub async fn add(
             let (parent_latest, parent) = default_branch_latest(&link, &link_remote).await?;
             let pinned = match pinned {
                 Err(err) if err.is_revision_not_found() => Some(
-                    pin_on_created_branch(&repository, &link, current_branch, parent, pin)
-                        .await?
-                        .ok_or(err)?,
+                    pin_on_created_branch(
+                        &repository,
+                        &link,
+                        &link_path,
+                        current_branch,
+                        parent,
+                        pin,
+                    )
+                    .await?
+                    .ok_or(err)?,
                 ),
                 pinned => pinned?,
             };
@@ -278,7 +292,7 @@ pub async fn add(
             link.clone(),
             resolved_source_path,
             &clone_path,
-            Some(&chain.innermost.path),
+            &innermost_mounts,
             crate::node::INVALID_NODE,
             link::SameFolder::Refuse,
         )
@@ -436,9 +450,8 @@ pub async fn add(
             },
             ..Default::default()
         };
-        let link_node = stage::stage_single_node(
-            inner_repository.clone(),
-            inner_state.clone(),
+        let link_node = stage::stage_single_node_below(
+            chain.innermost.clone(),
             remainder_path.clone().freeze(),
             node,
             Arc::default(),
@@ -481,7 +494,7 @@ pub async fn add(
         .send();
 
         let stats = Arc::new(CloneStats::default());
-        let clone_states = link.filter.mount_states(&clone_path);
+        let clone_states = link.filter.exclusion_states(&clone_path);
         let clone_ctx = CloneContext {
             repository: link.clone(),
             state: link_state,
@@ -714,11 +727,14 @@ async fn create_link_mount(
 
 /// The pin a new mount of a repository the parent already mounts takes, on the branch `row`, one
 /// of its rows, resolves to: the committed revision its mounts are built on. Refuses a `pin`
-/// resolving to another revision, and `disable_branching` where its mounts follow branches.
+/// resolving to another revision, and `disable_branching` where its mounts follow branches. `held`
+/// are the mounts' pins, and the link is added at `link_path`.
 async fn mounted_pin(
     link: &Arc<RepositoryContext>,
     row: LinkReference,
     pin: Option<String>,
+    link_path: &RelativePath,
+    held: &[Hash],
     disable_branching: bool,
     parent_branch: BranchId,
 ) -> Result<(Hash, BranchId), LinkError> {
@@ -736,20 +752,20 @@ async fn mounted_pin(
         .await
         .forward_with::<LinkError, _>(|| link::unreachable(link.id))?
         .committed_revision();
-    if let Some(pin) = pin {
-        let (pinned, _) = link::resolve_pin(link.clone(), pin)
-            .await
-            .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
-        if pinned != revision {
-            return Err(InvalidArguments {
-                reason: format!(
-                    "linked repository {} is already mounted at {revision}; every mount of it \
-                     pins the same revision",
-                    link.id
-                ),
-            }
-            .into());
+    let Some(pin) = pin else {
+        return Ok((revision, row.resolve_branch(parent_branch)));
+    };
+    let held: Vec<_> = held.iter().copied().chain([revision]).collect();
+    let (pinned, _) = link::resolve_pin(link.clone(), pin, link_path, &held).await?;
+    if pinned != revision {
+        return Err(InvalidArguments {
+            reason: format!(
+                "linked repository {} is already mounted at {revision}; every mount of it pins \
+                 the same revision",
+                link.id
+            ),
         }
+        .into());
     }
     Ok((revision, row.resolve_branch(parent_branch)))
 }
@@ -760,6 +776,7 @@ async fn mounted_pin(
 async fn pin_on_created_branch(
     repository: &Arc<RepositoryContext>,
     link: &Arc<RepositoryContext>,
+    link_path: &RelativePath,
     branch: BranchId,
     parent: BranchId,
     pin: Option<String>,
@@ -785,42 +802,13 @@ async fn pin_on_created_branch(
     let (revision, _named) = revision::resolve_revision(
         link.clone(),
         format!("@{target}"),
-        Some(parent),
+        revision::ImpliedBranch::Given(parent),
         execution_context().globals().search_location(),
     )
     .await
     .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+    link::refuse_revision_of_another(link, revision, link_path, &[]).await?;
     Ok(Some((revision, parent)))
-}
-
-async fn default_branch(link: &Arc<RepositoryContext>) -> Result<BranchId, LinkError> {
-    let metadata_failed = || format!("Failed to load metadata of linked repository {}", link.id);
-    let hash = match repository::metadata_hash(link.clone()).await {
-        Ok(hash) => hash,
-        Err(err) => {
-            // `metadata_hash` reports any failure of its remote query as the local miss, which
-            // hides a refusal of the caller's credentials.
-            let answer = async {
-                link.remote()
-                    .await?
-                    .repository()
-                    .await?
-                    .query(Some(link.id), None)
-                    .await
-            }
-            .await;
-            return match answer {
-                Err(refusal) if is_refusal(&refusal) => {
-                    Err(refusal).forward_with::<LinkError, _>(metadata_failed)
-                }
-                _ => Err(err).forward_with::<LinkError, _>(metadata_failed),
-            };
-        }
-    };
-    let metadata = repository::metadata(link.clone(), hash)
-        .await
-        .forward_with::<LinkError, _>(metadata_failed)?;
-    Ok(metadata.default_branch)
 }
 
 /// How `link add` treats the branch of this repository in the linked repository.
@@ -844,7 +832,11 @@ async fn default_branch_latest(
     link: &Arc<RepositoryContext>,
     link_remote: &Arc<Connection>,
 ) -> Result<(Hash, BranchId), LinkError> {
-    let default_branch_id = default_branch(link).await?;
+    let default_branch_id = repository::default_branch(link)
+        .await
+        .forward_with::<LinkError, _>(|| {
+            format!("Failed to load metadata of linked repository {}", link.id)
+        })?;
     let latest = branch::load_remote_latest(link_remote.clone(), link.id, default_branch_id)
         .await
         .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;

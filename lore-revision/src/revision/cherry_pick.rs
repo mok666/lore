@@ -176,7 +176,6 @@ pub(crate) async fn cherry_pick(
 
     let target_revision = state_current.revision();
 
-    // Get target revision number for begin event
     let source_state = State::deserialize(repository.clone(), revision)
         .await
         .forward::<MergeError>("deserializing source state")?;
@@ -184,7 +183,9 @@ pub(crate) async fn cherry_pick(
     let source_revision = source_state.revision();
     let base_revision = source_state.parent_self();
 
-    lore_info!("Starting cherry-pick of revision {target_revision}");
+    lore_info!(
+        "Starting cherry-pick of revision {source_revision} onto revision {target_revision}"
+    );
     event::LoreEvent::CherryPickStartBegin(LoreCherryPickStartBeginEventData {
         branch: current_branch,
         revision: source_revision,
@@ -315,10 +316,12 @@ pub(crate) async fn cherry_pick_restart(
         .await
         .forward::<MergeError>("loading staged revision metadata")?;
 
-    let state_merge =
-        State::deserialize(repository.clone(), state_staged_metadata.cherry_picked_from)
-            .await
-            .forward::<MergeError>("deserializing cherry-picked-from state")?;
+    let cherry_picked_from = state_staged_metadata.cherry_picked_from.ok_or_else(|| {
+        MergeError::internal("The cherry-pick in progress has no valid cherry-picked-from revision")
+    })?;
+    let state_merge = State::deserialize(repository.clone(), cherry_picked_from)
+        .await
+        .forward::<MergeError>("deserializing cherry-picked-from state")?;
 
     let include_same = true;
     let diff = revision::diff3_collect(

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lore_base::error::Disconnected;
 use lore_base::error::NotFound;
 use lore_base::types::Address;
@@ -523,12 +524,22 @@ pub(crate) async fn counted_client_stores() -> (ClientStores, Arc<CountingStore>
     let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
         .await
         .expect("in-memory stores should be creatable");
+    counted_stores_over(immutable, mutable)
+}
+
+/// Client stores over `immutable` and `mutable`, the immutable store counting the reads reaching
+/// `immutable`.
+pub(crate) fn counted_stores_over(
+    immutable: Arc<dyn ImmutableStore>,
+    mutable: Arc<dyn MutableStore>,
+) -> (ClientStores, Arc<CountingStore>) {
     let counting = Arc::new(CountingStore {
         inner: immutable,
         payloads: AtomicUsize::new(0),
         queries: AtomicUsize::new(0),
         failing: AtomicBool::new(false),
         failing_hashes: Mutex::new(Vec::new()),
+        failing_query: Mutex::new(None),
         durable_only: AtomicBool::new(false),
     });
     (stores_over(counting.clone(), mutable), counting)
@@ -593,13 +604,15 @@ pub(crate) struct Reads {
 
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
 /// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
-/// names. After [`Self::report_durable_only`] it answers each query as a server's store does.
+/// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
+/// query [`Self::fail_query_of`] names fails once its gate opens.
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
     payloads: AtomicUsize,
     queries: AtomicUsize,
     failing: AtomicBool,
     failing_hashes: Mutex<Vec<Hash>>,
+    failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
     durable_only: AtomicBool,
 }
 
@@ -623,6 +636,29 @@ impl CountingStore {
             .lock()
             .expect("the failing hashes are never poisoned")
             .extend(hashes);
+    }
+
+    /// Answer the next query naming `address` with `Disconnected` once `gate` completes.
+    pub(crate) fn fail_query_of(&self, address: Address, gate: BoxFuture<'static, ()>) {
+        *self
+            .failing_query
+            .lock()
+            .expect("the failing query is never poisoned") = Some((address, gate));
+    }
+
+    /// The gate of the failing query, taken where `addresses` names its address.
+    fn failing_query_gate(&self, addresses: &[Address]) -> Option<BoxFuture<'static, ()>> {
+        let mut failing = self
+            .failing_query
+            .lock()
+            .expect("the failing query is never poisoned");
+        if failing
+            .as_ref()
+            .is_some_and(|(address, _)| addresses.contains(address))
+        {
+            return failing.take().map(|(_, gate)| gate);
+        }
+        None
     }
 
     /// Answer each query from now on with what it holds as durable and none of it as held
@@ -692,6 +728,10 @@ impl ImmutableStore for CountingStore {
         results: &mut [StoreMatchResult],
     ) -> Result<(), StoreError> {
         self.queries.fetch_add(addresses.len(), Ordering::Relaxed);
+        if let Some(gate) = self.failing_query_gate(addresses) {
+            gate.await;
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner
             .clone()
             .query(partition, addresses, results)
@@ -856,7 +896,44 @@ pub(crate) fn client_on_storage(
     remote: Arc<PagedRemote>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, Some(remote), storage))
+    viewing_client_on_storage(stores, remote, storage, Arc::default())
+}
+
+/// A client context on `stores` with no remote, as an offline instance holds, under the view and
+/// ignore rules of `filter`.
+pub(crate) fn viewing_offline_client(
+    stores: &ClientStores,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(stores, None, Vec::new(), (filter, None)))
+}
+
+/// [`client_on_storage`] under the view and ignore rules of `filter`.
+pub(crate) fn viewing_client_on_storage(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    viewing_client_at(stores, remote, storage, (filter, None))
+}
+
+/// [`viewing_client_on_storage`] of an instance at `paths`, where given.
+pub(crate) fn viewing_client_at(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(
+        stores,
+        Some(remote),
+        storage,
+        (filter, paths),
+    ))
 }
 
 /// A client context on `stores` that holds a write token, with `remote` as its remote or none.
@@ -866,13 +943,20 @@ pub(crate) fn writing_client_on(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, remote, Vec::new()).with_write_token(in_memory::token()))
+    Arc::new(
+        client_context(stores, remote, Vec::new(), (Arc::default(), None))
+            .with_write_token(in_memory::token()),
+    )
 }
 
 fn client_context(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
 ) -> RepositoryContext {
     let repository_id = lore_revision::lore::RepositoryId::default();
     let remote = match remote {
@@ -885,13 +969,13 @@ fn client_context(
         None => RemoteState::Offline,
     };
     RepositoryContext::new_with_state(
-        None,
+        paths,
         stores.immutable.clone(),
         stores.mutable.clone(),
         repository_id,
         lore_revision::instance::InstanceId::default(),
         remote,
-        Arc::default(),
+        filter,
         None,
     )
 }

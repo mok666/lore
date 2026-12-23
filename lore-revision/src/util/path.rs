@@ -26,10 +26,10 @@ pub fn starts_with_drive(text: &str) -> bool {
 }
 
 /// Whether a filesystem on some platform resolves `name` to somewhere other than an entry of its
-/// own: across a separator; to a drive, where it opens with a character and a colon; or, on
-/// Windows, to another entry, where it ends in a dot or a space, which Windows drops, or in a
-/// colon, or names a `$` stream type, as `a.` and `a::$DATA` name the file `a` and `...` the
-/// directory holding it.
+/// own: across a separator; at a NUL, where a C string ends, as `a\0b` names `a`; to a drive,
+/// where it opens with a character and a colon; or, on Windows, to another entry, where it ends in
+/// a dot or a space, which Windows drops, or in a colon, or names a `$` stream type, as `a.` and
+/// `a::$DATA` name the file `a` and `...` the directory holding it.
 ///
 /// Any other colon opens a named stream of a file beside it on NTFS, or a name NTFS refuses.
 pub fn resolves_elsewhere(name: &str) -> bool {
@@ -75,9 +75,9 @@ struct NameScan {
 
 impl NameScan {
     /// Takes the name's next byte, and answers whether that byte makes the name resolve
-    /// elsewhere: a separator, or a `$` after a colon.
+    /// elsewhere: a separator, a NUL, or a `$` after a colon.
     fn refuses(&mut self, byte: u8) -> bool {
-        let refused = byte == b'/' || byte == b'\\' || (self.after_colon && byte == b'$');
+        let refused = matches!(byte, b'/' | b'\\' | 0) || (self.after_colon && byte == b'$');
         self.after_colon = byte == b':';
         refused
     }
@@ -1306,6 +1306,14 @@ impl PartialEq for RelativePath {
     }
 }
 
+impl Eq for RelativePath {}
+
+impl Hash for RelativePath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 impl AsRef<str> for RelativePath {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -1493,6 +1501,15 @@ impl RelativePathBuf {
     pub fn reserve(&mut self, additional: usize) {
         self.path.reserve(additional);
         self.path_lower.reserve(additional);
+    }
+
+    /// Holds `path`, copying both of its views into the strings this buffer already has, so a
+    /// buffer reused for path after path grows only for a longer one.
+    pub fn assign(&mut self, path: &RelativePath) {
+        self.path.clear();
+        self.path.push_str(path.as_str());
+        self.path_lower.clear();
+        self.path_lower.push_str(path.as_lowercase_str());
     }
 
     /// Reset both `path` and `path_lower` to empty.

@@ -12,6 +12,7 @@ use crate::grpc::carries_branch_advanced;
 
 #[error_set(clone)]
 pub enum ProtocolError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -28,6 +29,7 @@ pub enum ProtocolError {
 /// push onto a branch latest that has moved on.
 #[error_set(clone)]
 pub enum BranchPushError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -53,6 +55,7 @@ impl From<ProtocolError> for BranchPushError {
 /// refuses, and a rename the remote can have stopped after its checks passed.
 #[error_set(clone)]
 pub enum RepositoryRenameError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -63,6 +66,7 @@ pub enum RepositoryRenameError {
     NoRemote,
     NotSupported,
     Oversized,
+    AlreadyExists,
     InvalidArguments,
     RepositoryRenameIncomplete,
 }
@@ -79,6 +83,7 @@ impl From<ProtocolError> for RepositoryRenameError {
 ///
 /// `UNIMPLEMENTED` is a remote that cannot rename repositories: a server without the RPC, or one
 /// whose registry has no rename. `INVALID_ARGUMENT` is a name the server or its registry refuses.
+/// `ALREADY_EXISTS` is a name held by another repository or disallowed by the registry.
 ///
 /// `ABORTED`, `INTERNAL`, `CANCELLED` and `DEADLINE_EXCEEDED` are `RepositoryRenameIncomplete`,
 /// as *Order of a rename* and *Failure after the registry accepted* in the repository rename LEP
@@ -112,6 +117,12 @@ pub(crate) fn repository_rename_error(
         tonic::Code::InvalidArgument => RepositoryRenameError::from(InvalidArguments {
             reason: status.message().to_string(),
         }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(RepositoryRenameError::from(AlreadyExists), &status)
+        }
+        tonic::Code::Cancelled if cancelled_unsent(&status) => {
+            RepositoryRenameError::from(ProtocolError::from(status))
+        }
         tonic::Code::Aborted
         | tonic::Code::Internal
         | tonic::Code::Cancelled
@@ -129,6 +140,7 @@ pub(crate) fn repository_rename_error(
 /// holds already, and a request the remote refuses for its arguments or the scope's state.
 #[error_set(clone)]
 pub enum ScopeRequestError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -155,6 +167,7 @@ impl From<tonic::Status> for ProtocolError {
     fn from(value: tonic::Status) -> Self {
         match value.code() {
             tonic::Code::Unavailable | tonic::Code::Unknown => ProtocolError::from(Disconnected),
+            tonic::Code::Cancelled if cancelled_unsent(&value) => ProtocolError::from(Disconnected),
             tonic::Code::Unauthenticated => {
                 with_remote_reason(ProtocolError::from(NotAuthenticated), &value)
             }
@@ -180,6 +193,18 @@ impl From<tonic::Status> for ProtocolError {
     }
 }
 
+/// The hyper errors in the source chain of `status`.
+pub(crate) fn hyper_errors(status: &tonic::Status) -> impl Iterator<Item = &hyper::Error> {
+    std::iter::successors(std::error::Error::source(status), |&error| error.source())
+        .filter_map(|error| error.downcast_ref::<hyper::Error>())
+}
+
+/// Whether hyper cancelled the call `status` reports before handing it to a connection, as it does
+/// for a call queued on a connection that closes before taking it.
+fn cancelled_unsent(status: &tonic::Status) -> bool {
+    hyper_errors(status).any(hyper::Error::is_canceled)
+}
+
 /// The error of a branch push the remote answered with `status`: `FAILED_PRECONDITION` with the
 /// details of Lore Server's refusal of a push onto a branch latest that has moved, a push that
 /// isn't a fast-forward or a fast-forward merge that conflicts
@@ -189,7 +214,7 @@ impl From<tonic::Status> for ProtocolError {
 #[lore_macro::test_pub]
 pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
     if status.code() == tonic::Code::FailedPrecondition && carries_branch_advanced(&status) {
-        return with_remote_reason(BranchPushError::from(BranchAdvanced), &status);
+        return with_remote_reason(BranchPushError::from(BranchAdvanced::SYNC), &status);
     }
     BranchPushError::from(ProtocolError::from(status))
 }
@@ -247,6 +272,7 @@ impl From<ProtocolError> for tonic::Status {
                 tonic::Status::new(tonic::Code::Unavailable, msg)
             }
             ProtocolError::NotSupported(_) => tonic::Status::new(tonic::Code::Unimplemented, msg),
+            ProtocolError::Cancelled(_) => tonic::Status::new(tonic::Code::Cancelled, msg),
             ProtocolError::NoRemote(_) | ProtocolError::Internal(_) => {
                 tonic::Status::new(tonic::Code::Internal, msg)
             }

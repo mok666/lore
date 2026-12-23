@@ -90,11 +90,11 @@ def unstaged_actions(repo: "Lore", path: str) -> list[tuple[str, str]]:
     return [(entry["path"], entry["action"]) for entry in unstaged_entries(repo, path)]
 
 
-def status_paths(repo: "Lore", flag: str) -> list[str]:
+def status_paths(repo: "Lore", flag: str, offline: bool = False) -> list[str]:
     """The paths `status` reports with `flag` set, sorted."""
     return sorted(
         entry["path"]
-        for entry in parse_status_json(repo.status(json=True))
+        for entry in parse_status_json(repo.status(json=True, offline=offline))
         if entry.get(flag)
     )
 
@@ -106,6 +106,23 @@ def read_text(repo: "Lore", path: str) -> str:
 
 def is_executable(repo: "Lore", path: str) -> bool:
     return bool(os.stat(os.path.join(repo.path, path)).st_mode & stat.S_IXUSR)
+
+
+def assert_merges_agree(control: "Lore", merged: "Lore"):
+    """The merge `merged` made under a view leaves the tree the merge `control`
+    made with no view leaves."""
+    output = control.revision_diff(
+        merged.branch_info().local_latest, target=control.branch_info().local_latest
+    )
+    differences = [
+        line
+        for line in output.splitlines()
+        if line[:2] in {"A ", "M ", "D ", "V ", "C "}
+    ]
+    assert not differences, (
+        "the merge under the view left a tree other than the merge with no view:\n"
+        + output
+    )
 
 
 def view_file(scratch_dir, name: str, rules: list[str]) -> str:
@@ -274,3 +291,16 @@ def shared_stores_listed_outside_the_service(
     output = listed.stdout + listed.stderr
     assert listed.returncode == 0, output
     return parse_shared_store_list(listed.stdout), output
+
+
+def without_lines(output: str, listed: str) -> list[str]:
+    """The lines of `output` without the lines of `listed`, which `output` holds in order."""
+    remaining = listed.splitlines()
+    kept = []
+    for line in output.splitlines():
+        if remaining and line == remaining[0]:
+            remaining.pop(0)
+        else:
+            kept.append(line)
+    assert not remaining, f"{remaining} missing from:\n{output}"
+    return kept

@@ -93,15 +93,18 @@ pub(crate) async fn update(
 
     // If a pin is specified, attempt to resolve it
     let (link_revision, link_branch) = if let Some(pin) = pin {
-        link::resolve_pin(link.clone(), pin)
-            .await
-            .forward_with::<LinkError, _>(unreachable)?
+        let held: Vec<_> = rows.iter().map(|row| row.signature()).collect();
+        link::resolve_pin(link.clone(), pin, &link_path, &held).await?
     } else {
-        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, resolved_branch)
+        let read_branch =
+            branch::link_read_branch(&inner_repository, &link, &link_reference, owner_branch)
+                .await
+                .forward_with::<LinkError, _>(unreachable)?;
+        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, read_branch)
             .await
             .forward_with::<LinkError, _>(unreachable)?;
 
-        lore_debug!("Using latest {link_latest} of current branch {resolved_branch} as link pin");
+        lore_debug!("Using latest {link_latest} of branch {read_branch} as link pin");
 
         // A zero remote latest, or a walk that cannot decide, updates as before.
         let position = if link_latest.is_zero()
@@ -122,14 +125,14 @@ pub(crate) async fn update(
         let link_revision = match position {
             None | Some(HistoryPosition::OnHistory) => link_latest,
             Some(HistoryPosition::Ahead) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_info!(
                     "Link '{link_path}' is ahead of remote branch '{branch}': its pin {current_link_revision} holds revisions not pushed yet. Push to publish them."
                 );
                 current_link_revision
             }
             Some(HistoryPosition::Diverged) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_warn!(
                     "Link '{link_path}' and remote branch '{branch}' have diverged: the pin {current_link_revision} holds revisions not pushed, and the remote branch has new ones. Updating would drop the unpushed revisions from the working tree; they stay reachable as {current_link_revision}. To drop them, run `lore --force link update {link_path}`, or pick a revision with `lore link update {link_path} --pin <revision>`."
                 );
@@ -208,7 +211,7 @@ pub(crate) async fn update(
         else {
             continue;
         };
-        let mount_path = chain.innermost.path.join(below.as_str());
+        let mount_path = chain.innermost.path_below(&below);
         if let Some(mount) = moved
             .iter()
             .find(|mount| mount.link_node == row.local_node())
@@ -221,24 +224,29 @@ pub(crate) async fn update(
     // The staged state is stored before the operation that realizes the new pin finalizes: an
     // SWFS instance serves the link from what is stored then (ADR-00042).
     with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
-        link::realize_resolved_link_pins_in_operation(&operation, repository.clone(), &pins)
-            .await?;
-
-        // Fold nested link revisions up into the top-level state (no-op if flat).
+        let verified = link::verify_resolved_link_pins(&operation, &pins).await?;
         link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
-        link::serve_outermost_link(&operation, &chain).await?;
-
         state_staged.reparent_onto(state_current.revision());
-
-        // Serialize the staged state
         let signature = state_staged
             .serialize(repository.clone(), token)
             .await
             .forward::<LinkError>("Failed to serialize state")?;
-
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<LinkError>("Failed to serialize anchor")
+        async {
+            link::apply_verified_link_pins(&operation, repository.clone(), &pins, verified)
+                .await?;
+            link::serve_outermost_link(&operation, &chain).await?;
+            crate::instance::store_staged_anchor(&repository, signature)
+                .await
+                .forward::<LinkError>("Failed to serialize anchor")
+        }
+        .await
+        .inspect_err(|_| {
+            for mount_path in &mount_paths {
+                lore_warn!(
+                    "The link at '{mount_path}' may be partly updated and still pins {current_link_revision}. Run `lore reset {mount_path}` to restore it."
+                );
+            }
+        })
     })
     .await?;
 

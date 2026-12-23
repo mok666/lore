@@ -625,6 +625,17 @@ class Lore:
             **kwargs,
         )
 
+    def repository_rename(
+        self, name: str, url: str | None = None, **kwargs: Unpack[GlobalOptions]
+    ):
+        """Rename a repository to `name`. `url` is a full URL, or a bare name or
+        ID; without it, the rename addresses this instance's repository."""
+        return self.run(
+            ["repository", "rename", "--name", name]
+            + ([url] if url is not None else []),
+            **kwargs,
+        )
+
     def repository_verify(
         self,
         path: str | None = None,
@@ -649,7 +660,7 @@ class Lore:
             ["repository", "dump"]
             + (["--path", self._fix_path(path)] if path else [])
             + (["--revision", revision] if revision else [])
-            + (["--max-depth", max_depth] if max_depth else []),
+            + (["--max-depth", str(max_depth)] if max_depth else []),
             **kwargs,
         )
 
@@ -991,13 +1002,19 @@ class Lore:
         target: str | None = None,
         source: str | None = None,
         auto_resolve: bool = False,
+        file_diff: bool = False,
+        context: int | None = None,
+        ignore_space_at_eol: bool = False,
+        ignore_space_change: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
             ["branch", "diff"]
             + ([target] if target else [])
             + (["--source", source] if source else [])
-            + (["--auto-resolve"] if auto_resolve else []),
+            + (["--auto-resolve"] if auto_resolve else [])
+            + (["--file-diff"] if file_diff else [])
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -1268,6 +1285,10 @@ class Lore:
         target: str | None = None,
         paths: str | list[str] | Path | list[Path] | None = None,
         targets: str | None = None,
+        file_diff: bool = False,
+        context: int | None = None,
+        ignore_space_at_eol: bool = False,
+        ignore_space_change: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         if paths is not None:
@@ -1277,7 +1298,9 @@ class Lore:
             + ([source] if source else [])
             + (["--target", target] if target else [])
             + ([item for path in paths for item in ("--path", path)] if paths else [])
-            + (["--targets", targets] if targets else []),
+            + (["--targets", targets] if targets else [])
+            + (["--file-diff"] if file_diff else [])
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -1639,6 +1662,21 @@ class Lore:
             **kwargs,
         )
 
+    def file_unmergeable(
+        self,
+        verb: str,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        """Runs `lore file unmergeable <verb>`, `verb` one of `set`, `clear`, `auto` and
+        `show`, on `paths`, or on the paths the targets file `targets` lists."""
+        return self.run(
+            ["file", "unmergeable", verb]
+            + (["--targets", targets] if targets else self._fix_paths(paths)),
+            **kwargs,
+        )
+
     def file_stage(
         self,
         paths: str | list[str] | Path | list[Path] | None = None,
@@ -1825,9 +1863,7 @@ class Lore:
             + (["--target", target] if target else [])
             + (["--targets", targets] if targets else [])
             + (["--diff3"] if diff3 else [])
-            + (["--context", str(context)] if context is not None else [])
-            + (["--ignore-space-at-eol"] if ignore_space_at_eol else [])
-            + (["--ignore-space-change"] if ignore_space_change else []),
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -3095,6 +3131,16 @@ class Lore:
     def generate_id():
         repo_id = uuid.uuid4().hex
         return repo_id
+
+    @staticmethod
+    def _display_flags(
+        context: int | None, ignore_space_at_eol: bool, ignore_space_change: bool
+    ) -> list[str]:
+        return (
+            (["--context", str(context)] if context is not None else [])
+            + (["--ignore-space-at-eol"] if ignore_space_at_eol else [])
+            + (["--ignore-space-change"] if ignore_space_change else [])
+        )
 
     def _fix_path(self, file: str | Path) -> str:
         if os.path.isabs(file):

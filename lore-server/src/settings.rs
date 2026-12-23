@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::env;
+use std::fmt::Write as _;
 use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use config::Config;
+use config::ValueKind;
 use lore_base::runtime::TokioSettings;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_base::version::LORE_LIBRARY_VERSION;
@@ -37,6 +39,8 @@ use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
 use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
+use crate::quic::stream_handler::DEFAULT_AUTHORIZED_STREAM_HELD;
+use crate::quic::stream_handler::DEFAULT_UNAUTHORIZED_STREAM_HELD;
 use crate::store::replica_factory::ReplicaFactorySettings;
 use crate::tls::CertificateSettings;
 use crate::topology::TopologySettings;
@@ -130,6 +134,10 @@ impl Settings {
     /// Every on-disk file is optional, so the server still starts from the
     /// built-in defaults (and environment variables) even when the config
     /// directory is absent.
+    ///
+    /// The returned hash fingerprints the merged configuration as written, before
+    /// deserialization. It includes unknown keys and the `RUST_LOG` log filter. Equal
+    /// configurations produce the same hash on every load.
     pub fn load(
         config_path: Option<&str>,
         environment: Option<&str>,
@@ -173,17 +181,57 @@ impl Settings {
             settings_builder.add_source(config::Environment::with_prefix("lore").separator("__"));
 
         let settings = settings_builder.build()?;
+        let mut canonical = String::new();
+        // The log filter comes from outside the configuration, but it changes what the server does.
+        let log_filter = env::var("RUST_LOG").unwrap_or_default();
+        write_canonical(&settings.cache, &mut canonical)
+            .and_then(|()| write!(canonical, "RUST_LOG={log_filter:?}"))
+            .expect("writing to a String cannot fail");
+        // Settings are case-sensitive, so their hash is too.
+        let settings_hash = hash::hash_string_bytes(canonical.as_bytes());
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
         validate_auth_config(&settings)?;
-        let settings_string = format!("{settings:?}");
-        let settings_hash = hash::hash_string(&settings_string);
 
         // Logger isn't configured yet.
-        println!("Loaded config: {settings_string}");
+        println!("Loaded config: {settings:?}");
 
         Ok((settings, settings_hash))
+    }
+}
+
+/// Writes `value` to `out` with every table's keys in sorted order, so the text depends on the
+/// configuration alone and not on the order its tables iterate in.
+fn write_canonical(value: &config::Value, out: &mut String) -> std::fmt::Result {
+    match &value.kind {
+        ValueKind::Nil => out.write_str("nil"),
+        ValueKind::Boolean(value) => write!(out, "{value}"),
+        ValueKind::I64(value) => write!(out, "{value}"),
+        ValueKind::I128(value) => write!(out, "{value}"),
+        ValueKind::U64(value) => write!(out, "{value}"),
+        ValueKind::U128(value) => write!(out, "{value}"),
+        ValueKind::Float(value) => write!(out, "{value:?}"),
+        ValueKind::String(value) => write!(out, "{value:?}"),
+        ValueKind::Array(items) => {
+            out.write_char('[')?;
+            for item in items {
+                write_canonical(item, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char(']')
+        }
+        ValueKind::Table(table) => {
+            let mut entries: Vec<_> = table.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| key.as_str());
+            out.write_char('{')?;
+            for (key, value) in entries {
+                write!(out, "{key:?}=")?;
+                write_canonical(value, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char('}')
+        }
     }
 }
 
@@ -415,7 +463,7 @@ fn trace_config_error_to_config(err: TraceConfigError) -> config::ConfigError {
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
-    /// Optional JWK override. Verification is enabled by `[server.auth]`.
+    /// Optional JWK settings. Verification is enabled by `[server.auth]`.
     /// If this or its `endpoint` is absent, the JWKS endpoint is
     /// resolved through OIDC discovery against `jwt_issuer`.
     pub jwk: Option<JWKServiceSettings>,
@@ -679,7 +727,7 @@ pub struct QuicSettings {
     /// server sends on it: `bbr` or `cubic`. When unset, the public endpoint uses BBR and the
     /// internal endpoint Cubic.
     pub congestion_algorithm: Option<CongestionAlgorithm>,
-    /// Keep below a threshold for whatever Load Balancer sits infront of the server
+    /// Keep below a threshold for whatever Load Balancer sits in front of the server
     /// or is expecting responses. If request handlers exceed this reasonable threshold
     /// then assume something has gone wrong and return a timeout response so we can get metrics
     /// and clients don't hang forever
@@ -699,6 +747,38 @@ pub struct QuicSettings {
     /// logs it as slow. Unset, no response is logged. The log is rate limited; the response metrics
     /// record every response either way.
     pub slow_send_threshold_ms: Option<u64>,
+    /// Bytes a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_bytes_limit")]
+    pub unauthorized_stream_held_bytes_limit: u64,
+    /// As `unauthorized_stream_held_bytes_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_bytes_limit")]
+    pub authorized_stream_held_bytes_limit: u64,
+    /// Chunks a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message in chunks of 1024 bytes. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_chunks_limit")]
+    pub unauthorized_stream_held_chunks_limit: u64,
+    /// As `unauthorized_stream_held_chunks_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_chunks_limit")]
+    pub authorized_stream_held_chunks_limit: u64,
+}
+
+fn default_unauthorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_authorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_unauthorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.chunks
+}
+
+fn default_authorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.chunks
 }
 
 /// Only Lore servers connect to the internal endpoint, so its connections start with the window
@@ -881,7 +961,7 @@ pub struct LocalStoreMonitorSettings {
 impl Default for LocalStoreMonitorSettings {
     fn default() -> Self {
         Self {
-            check_interval_seconds: 30,
+            check_interval_seconds: 10,
             low_space_threshold_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
@@ -1044,6 +1124,10 @@ pub struct CompositeStoreSettings {
     /// milliseconds, at least 1. Absent uses
     /// [`DEFAULT_ROUND_ROBIN_TRY_LIMIT`](lore_revision::store::composite::DEFAULT_ROUND_ROBIN_TRY_LIMIT).
     pub round_robin_try_limit_ms: Option<NonZeroU64>,
+    /// Free space, in bytes, on the local tier's volume below which the composite store stops
+    /// writing to the local tier what it reads, stores and copies. The reading is the one
+    /// `[server.local_store_monitor]` takes. Absent writes whatever the free space.
+    pub local_cache_min_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1163,6 +1247,11 @@ pub struct ReplicatedStoreSettings {
     /// it drained.
     #[serde(default = "default_replicated_store_congestion_algorithm")]
     pub congestion_algorithm: CongestionAlgorithm,
+    /// How long a response from the remote may take to start arriving after its request, which
+    /// includes the remote's handling and the round trip, or to arrive once started, or a request
+    /// may wait to be written, before the response is logged as slow. Unset, no response is
+    /// logged. The log is rate limited; the response metrics record every response either way.
+    pub slow_response_threshold_ms: Option<u64>,
 }
 
 fn default_replicated_store_congestion_algorithm() -> CongestionAlgorithm {

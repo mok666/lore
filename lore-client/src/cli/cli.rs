@@ -53,12 +53,14 @@ pub struct LoreCli {
     #[clap(global = true, long, short, action)]
     pub force: bool,
 
-    /// Dry run mode, only report what would have been changed and perform no changes to local file system
+    /// Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
     #[clap(global = true, long, action)]
     pub dry_run: bool,
 
-    /// Enable machine-readable json output
-    #[clap(global = true, hide = true, long, short, action)]
+    /// Write the command's events as JSON instead of formatted text: one object per line, with
+    /// the event's name in `tagName` and its fields in `data`. Turns off pagination. `lore
+    /// completions` and `lore logfile info` always write text
+    #[clap(global = true, long, short, action)]
     pub json: bool,
 
     /// Disable pagination

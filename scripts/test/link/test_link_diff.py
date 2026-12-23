@@ -3,6 +3,9 @@
 
 import pytest
 from link_helpers import (
+    DEFAULT_LINK_MOUNT,
+    DEFAULT_LINKED_FILE,
+    DEFAULT_PARENT_FILE,
     add_a_link,
     changed_paths,
     changes_at_mount,
@@ -14,7 +17,7 @@ from link_helpers import (
     remove_link,
     update_link,
 )
-from test_utils import status_by_path, unstaged_actions
+from test_utils import status_by_path, unstaged_actions, without_lines
 from thin_client import (
     ACTION_ADD,
     ACTION_DELETE,
@@ -539,6 +542,44 @@ def test_thin_client_tree_discriminates_tracking_from_pinned(
 
 
 @pytest.mark.smoke
+def test_thin_client_tree_at_a_mount_lists_what_the_root_lists_below_it(
+    new_lore_repo, lore_grpc_target
+):
+    """A tree scoped to a mount, of a whole linked repository or of a folder
+    in it, lists the linked entries the tree from the root lists below that
+    mount, in the linked repository's partition."""
+    files = {"inner.txt": "inner\n", "dir/deep.txt": "deep\n"}
+    whole = make_repo(new_lore_repo, files)
+    folder = make_repo(new_lore_repo, files)
+    repo = make_repo(new_lore_repo, {"own.txt": "own\n"})
+    repo.link_add("vendor/lib", whole.get_id(), "/")
+    repo.link_add("vendor/sub", folder.get_id(), "dir")
+    repo.commit()
+    repo.push()
+
+    repository_id, signature = wire_identity(repo)
+    root = revision_tree(lore_grpc_target, repository_id, signature).nodes
+    for mount, source, paths in [
+        (
+            "vendor/lib",
+            whole,
+            ["vendor/lib/dir", "vendor/lib/dir/deep.txt", "vendor/lib/inner.txt"],
+        ),
+        ("vendor/sub", folder, ["vendor/sub/deep.txt"]),
+    ]:
+        scoped = revision_tree(
+            lore_grpc_target, repository_id, signature, path_prefix=mount
+        ).nodes
+        assert sorted(node.path for node in scoped) == paths
+        assert {node.partition for node in scoped} == {source.get_id()}
+        assert [(node.path, node.node_type, node.partition) for node in scoped] == [
+            (node.path, node.node_type, node.partition)
+            for node in root
+            if node.path.startswith(f"{mount}/")
+        ]
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     "how, action",
     [("added", ACTION_ADD), ("removed", ACTION_DELETE), ("moved", None)],
@@ -671,3 +712,33 @@ def test_thin_client_three_way_diff_partitions_pin_moved_over_unchanged_content(
         f"The moved pin names revisions of {link_repo.get_id()}, so the stream "
         f"must announce it, got {partitions}"
     )
+
+
+@pytest.mark.smoke
+def test_branch_diff_file_diff_patches_a_linked_file_the_source_branch_repins(
+    new_lore_repo,
+):
+    """A branch that repins a link to a revision editing a linked file gets that file's patch from
+    `lore branch diff --file-diff`, read from the linked repository: the patch `lore file diff
+    --diff3` prints from the target branch's latest to the source branch's."""
+    parent, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"linked.txt": "before\n"}
+    )
+    link_repo.write_commit_push("Edit the linked file", {"linked.txt": "after\n"})
+    pin = link_repo.branch_info().local_latest
+
+    parent.branch_create("feature-branch")
+    update_link(parent, DEFAULT_LINK_MOUNT, pin=pin)
+    feature = parent.revision_info().signature
+    parent.branch_switch("main")
+    parent.write_commit_push("Main changes", {DEFAULT_PARENT_FILE: "main\n"})
+    main = parent.revision_info().signature
+
+    listed = parent.branch_diff("main", source="feature-branch")
+    patched = parent.branch_diff("main", source="feature-branch", file_diff=True)
+    patches = parent.file_diff(
+        DEFAULT_LINKED_FILE, source=main, target=feature, diff3=True
+    )
+
+    assert "-before" in patches and "+after" in patches, patches
+    assert without_lines(patched, listed) == patches.splitlines(), patched

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch;
@@ -203,6 +204,14 @@ pub struct LoreBranchDiffArgs {
     pub path: LoreString,
     /// Attempt to auto resolve conflicts
     pub auto_resolve: u8,
+    /// Send each listed file's patch, where it has one, after the file's event
+    pub file_diff: u8,
+    /// Number of unchanged context lines per unified-diff hunk
+    pub context_lines: u32,
+    /// Treat lines that differ only in trailing whitespace as equal
+    pub ignore_whitespace_eol: u8,
+    /// Collapse runs of internal whitespace to a single space for comparison
+    pub ignore_whitespace_inline: u8,
 }
 
 /// Computes the diff between two branches, reporting changed and conflicting files.
@@ -229,6 +238,7 @@ pub struct LoreBranchDiffArgs {
 /// | [`LoreEvent::BranchDiffChangeEnd`](crate::interface::LoreEvent::BranchDiffChangeEnd) | Emitted after all changed files have been reported |
 /// | [`LoreEvent::BranchDiffConflictBegin`](crate::interface::LoreEvent::BranchDiffConflictBegin) | Emitted before the list of conflicting files begins |
 /// | [`LoreEvent::BranchDiffConflict`](crate::interface::LoreEvent::BranchDiffConflict) | Emitted for each file that has a conflict between the two branches |
+/// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted after a file's `BranchDiffChange` or `BranchDiffConflict` event with its patch, when `file_diff` is set and the file has a patch |
 /// | [`LoreEvent::BranchDiffConflictEnd`](crate::interface::LoreEvent::BranchDiffConflictEnd) | Emitted after all conflict files have been reported |
 /// | [`LoreEvent::BranchDiffEnd`](crate::interface::LoreEvent::BranchDiffEnd) | Emitted after all diff results have been streamed |
 pub fn diff(
@@ -239,19 +249,40 @@ pub fn diff(
     dispatch_call(globals, args, callback, diff_local)
 }
 
+/// Runs [`diff`] in this process. The path with patches is boxed: only a call with `file_diff` set
+/// takes it, once per call.
 fn diff_local(
     globals: LoreGlobalArgs,
     args: LoreBranchDiffArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, diff, move |repository, args| {
-        lore_revision::branch::diff::diff(
-            repository,
-            args.source.to_string(),
-            args.target.to_string(),
-            args.path.to_string(),
-            args.auto_resolve != 0,
-        )
+        let source = args.source.to_string();
+        let target = args.target.to_string();
+        let path = args.path.to_string();
+        let auto_resolve = args.auto_resolve != 0;
+        if args.file_diff == 0 {
+            Either::Left(lore_revision::branch::diff::diff(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+            ))
+        } else {
+            Either::Right(Box::pin(lore_revision::branch::diff::diff_with_patches(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+                crate::file::diff_options(
+                    args.context_lines,
+                    args.ignore_whitespace_eol,
+                    args.ignore_whitespace_inline,
+                ),
+            )))
+        }
     })
 }
 
@@ -1142,6 +1173,7 @@ fn protect_local(
         args,
         protect,
         move |repository, _token, args| async move {
+            branch::require_online_for_protect()?;
             let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
 
             branch::protect(repository, branch.id).await
@@ -1198,6 +1230,7 @@ fn unprotect_local(
         args,
         unprotect,
         move |repository, _token, args| async move {
+            branch::require_online_for_protect()?;
             let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
 
             branch::unprotect(repository, branch.id).await
@@ -1233,6 +1266,10 @@ pub struct LoreBranchArchiveArgs {
 /// The current branch is refused with `DeleteCurrent`. A layer or link that fails to archive
 /// the branch is logged as a warning naming its repository, and the call does not fail for it.
 ///
+/// A dry run makes the same checks and archives nothing, locally, on the remote, or in a layer or
+/// link. It reads the remote to tell whether the remote holds the branch, and fails where the
+/// remote can't answer, as the archive would, without the event.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -1249,7 +1286,7 @@ pub struct LoreBranchArchiveArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchArchive`](crate::interface::LoreEvent::BranchArchive) | Emitted when the branch has been successfully archived |
+/// | [`LoreEvent::BranchArchive`](crate::interface::LoreEvent::BranchArchive) | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 pub fn archive(
     globals: LoreGlobalArgs,
     args: LoreBranchArchiveArgs,
@@ -1295,13 +1332,15 @@ async fn archive_impl(
     }
 
     lore_debug!("Attempt archive of local branch");
-    let local_archive = branch::delete(repository.clone(), branch.id).await;
-
-    let remote_archive = if execution_context().globals().local() {
-        Ok(())
-    } else {
-        archive_on_remote(&repository, branch.id).await
+    let remote = || {
+        if execution_context().globals().local() {
+            Either::Left(std::future::ready(Ok(false)))
+        } else {
+            Either::Right(branch::archive_remote(&repository, branch.id))
+        }
     };
+    let (local_archive, remote_archive) =
+        branch::archive_reporting(repository.clone(), branch.id, remote).await;
 
     // Runs even when the outer archive failed, so that a repeat of a partially
     // applied archive still converges on the layers and links.
@@ -1314,33 +1353,6 @@ async fn archive_impl(
     local_archive?;
     remote_archive?;
     cascade
-}
-
-/// Archives `branch` on the remote of `repository`. A repository with no remote, or whose remote
-/// does not have the branch, has nothing to archive there.
-async fn archive_on_remote(
-    repository: &RepositoryContext,
-    branch: BranchId,
-) -> Result<(), BranchError> {
-    lore_debug!(
-        "Attempt archive of branch {branch} on the remote of {}",
-        repository.id
-    );
-    let archive = match repository
-        .remote()
-        .await
-        .forward::<BranchError>("Failed to connect to remote")
-    {
-        Ok(remote) => branch::delete_remote(remote, repository.id, branch).await,
-        Err(err) => Err(err),
-    };
-    match archive {
-        Err(err) if err.is_no_remote() || err.is_branch_not_found() => {
-            lore_debug!("No remote branch to archive: {err}");
-            Ok(())
-        }
-        archive => archive,
-    }
 }
 
 /// A layer or link is a separate repository owning its own branch lifecycle, and
@@ -1432,7 +1444,9 @@ async fn archive_links(
 
 /// A repository that never had the branch, or has no remote, has nothing to archive, which is the
 /// cascade converging rather than a failure, so it is not reported. Any other failure is a
-/// warning naming the repository: the outer archive stands.
+/// warning naming the repository: the outer archive stands. A dry run archives nothing, locally
+/// or on a remote.
+#[lore_macro::test_pub]
 async fn archive_in_repositories(repositories: Vec<Arc<RepositoryContext>>, branch: BranchId) {
     let archive_remote = !execution_context().globals().local();
 
@@ -1447,7 +1461,7 @@ async fn archive_in_repositories(repositories: Vec<Arc<RepositoryContext>>, bran
             );
         }
 
-        if archive_remote && let Err(err) = archive_on_remote(&repository, branch).await {
+        if archive_remote && let Err(err) = branch::archive_remote(&repository, branch).await {
             lore_warn!(
                 "Failed to archive branch {branch} on the remote of repository {}: {err}",
                 repository.id
@@ -1701,7 +1715,9 @@ pub struct LoreBranchMetadataSetArgs {
     pub branch: LoreString,
     /// Metadata keys to set (parallel with `values`/`formats`)
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key (decoded per the matching `formats` entry)
+    /// Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value type for each key, one per key
     pub formats: LoreArray<LoreMetadataType>,

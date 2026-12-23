@@ -573,13 +573,7 @@ async fn created_path(
         .node_path_below(start.repository.clone(), created, start.node)
         .await
         .forward::<StageError>("Failed to resolve the path of a shared ancestor")?;
-    Ok(below.map(|below| {
-        if start.path.is_empty() {
-            below
-        } else {
-            RelativePath::new_from_clean_parts(start.path.as_str(), below.as_str())
-        }
-    }))
+    Ok(below.map(|below| start.path_below(&below)))
 }
 
 /// What a stage's targets name a child of, in a directory enclosing the current target.
@@ -1008,17 +1002,24 @@ async fn mark_through_provider_diff(
 ///   the fast path and relies on prior notifications or `status --scan`
 ///   calls to keep dirty flags accurate. Over a provider that holds its state
 ///   in a `State`, whose diff is exact, the stage first marks them through
-///   that diff, so nothing prior is needed. When [`StageOptions::scan`] is
-///   `true`, or the stage is forced, the directory is walked recursively on the
-///   filesystem, every contained file is reconciled, and the dirty flags are
-///   disregarded.
+///   that diff, so nothing prior is needed, and [`StageOptions::scan`] adds
+///   nothing to it. Over any other provider when [`StageOptions::scan`] is
+///   `true`, and over every provider when the stage is forced, the directory is
+///   walked recursively on the filesystem, every contained file is reconciled,
+///   and the dirty flags are disregarded.
 pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
     mut options: StageOptions,
 ) -> Result<Hash, StageError> {
-    options.scan |= execution_context().globals().force();
+    let forced = execution_context().globals().force();
+    // A provider that holds its state finds every change below a path through its diff, so a
+    // scan asked for resolves as a stage without one does, from what the diff marks, and walks
+    // no directory the diff found unchanged. A forced stage still walks: it takes what the
+    // filters leave out of the diff, and restages what is unchanged. Over such a provider `scan`
+    // is therefore set for a forced stage alone, which is how the stage below tells the two apart.
+    options.scan = forced || (options.scan && !repository.file_system().holds_state());
     let (state_current, state_staged, _branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
@@ -1700,6 +1701,21 @@ pub async fn stage_promoted_moves_of_call(
         ),
     };
     stage_promoted_moves(repository, state.built_on(), state).await
+}
+
+/// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
+/// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
+/// queues one.
+pub(crate) async fn stage_queued_promoted_moves(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<(), StageError> {
+    if !state.holds_promoted_moves() {
+        return Ok(());
+    }
+    Box::pin(stage_promoted_moves_of_call(repository, state, None))
+        .await
+        .map(drop)
 }
 
 /// Stages the move of `directory`, marked dirty as moved, whole: it and each node below it that

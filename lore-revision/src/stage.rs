@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::future::Future;
 use std::ops::BitAnd;
 use std::path::Path;
@@ -39,6 +40,7 @@ use crate::interface::LoreArray;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
+use crate::link::Mount;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -49,6 +51,7 @@ use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -676,11 +679,7 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
             }
         };
 
-        let full_relative_path = if base.path.is_empty() {
-            remainder_path.clone()
-        } else {
-            RelativePath::new_from_clean_parts(base.path.as_str(), remainder_path.as_str())
-        };
+        let full_relative_path = base.path_below(&remainder_path);
 
         let staged_info = if let Some(info) = resolved_info {
             Some(info)
@@ -785,6 +784,7 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
                     options,
                     &stats,
                     link_tracker.as_ref(),
+                    prefixes.as_deref(),
                 )
                 .await?
             {
@@ -1472,7 +1472,7 @@ async fn resolve_ambiguous(
     if let Some(below) = found.held.as_ref().and_then(|held| held.below(&base.path)) {
         return Ok(RelativePath::new_from_clean_parts(below, ""));
     }
-    let ambiguous = util::fs::AmbiguousSpelling(base.path.join(remainder.as_str()));
+    let ambiguous = util::fs::AmbiguousSpelling(base.path_below(remainder));
     lore_error!("{ambiguous}");
     Err(StageError::internal(ambiguous.to_string()))
 }
@@ -1857,7 +1857,7 @@ async fn tree_spelled_path(
             .parent;
     }
     if at != base.node {
-        return Ok(base.path.join(remainder.as_str()));
+        return Ok(base.path_below(remainder));
     }
     let mut spelled = base.path.clone();
     for name in names.iter().rev() {
@@ -1907,10 +1907,7 @@ async fn recorded_directory_spelling(
         return Ok(spelling);
     }
     let settled = settle_spellings(operation, parent, &spellings, Some(name), case_change).await?;
-    checked.record_settled(parent.as_str(), hash::hash_string(name), &settled);
-    let spelling = util::fs::DirectorySpelling::Settled(parent.join(&settled).as_str().to_owned());
-    checked.record_directory_spelling(directory, spelling.clone());
-    Ok(spelling)
+    Ok(checked.record_settled_directory(directory, parent.join(&settled).as_str()))
 }
 
 /// The spellings of the directory `name` the directory `parent` on disk holds, from its listing as
@@ -2231,6 +2228,11 @@ impl StageDescent {
     /// either side is left to the commit, which takes the deletion of a node marked dirty as
     /// deleted beside a staged one of its name.
     ///
+    /// A directory the case option unified with the tree's spelling on disk is recorded as settled
+    /// at the path it then stands at in `checked`, the stage's record, where given
+    /// ([`util::fs::ResolvedPrefixes::record_settled_directory`]), so no later lookup of the stage
+    /// settles it again from a listing read before.
+    ///
     /// Its own future: inline, what a step holds across its awaits would be reserved in the
     /// directory walk's state of [`stage_filesystem_path_reaching`].
     #[allow(clippy::too_many_arguments)]
@@ -2243,6 +2245,7 @@ impl StageDescent {
         options: StageOptions,
         stats: &Arc<StageStats>,
         link_tracker: Option<&Arc<crate::link::LinkTracker>>,
+        checked: Option<&util::fs::ResolvedPrefixes>,
     ) -> Result<Option<NodeLink>, StageError> {
         while !remainder_path.is_empty() {
             let is_final_component = remainder_path.parent().is_none();
@@ -2306,6 +2309,7 @@ impl StageDescent {
                 added,
                 prepended: _,
                 marked_added,
+                unified,
             } = stage_node_from_metadata(
                 operation,
                 NodeMapping {
@@ -2349,6 +2353,15 @@ impl StageDescent {
                     .forward::<StageError>("Failed to resolve node name")?;
                 self.absolute_path.push(&*final_name);
                 self.relative_path.push(&final_name);
+            }
+            if unified
+                && current_info.is_dir()
+                && let Some(checked) = checked
+            {
+                checked.record_settled_directory(
+                    self.relative_path.as_str(),
+                    self.relative_path.as_str(),
+                );
             }
 
             let parent = (self.node, self.states);
@@ -2451,10 +2464,66 @@ impl StageDescent {
     }
 }
 
+/// [`stage_single_node_below`] from `state`'s root, for a path spelled from the top-level
+/// repository instance root.
 #[lore_macro::test_pub]
-pub(crate) async fn stage_single_node(
+pub(crate) fn stage_single_node(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
+    relative_path: RelativePath,
+    node: Node,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    filter_mode: FilterMode,
+) -> impl Future<Output = Result<NodeLink, StageError>> + Send {
+    stage_node_below(
+        repository,
+        state,
+        ROOT_NODE,
+        0,
+        relative_path,
+        node,
+        stats,
+        link_tracker,
+        filter_mode,
+    )
+}
+
+/// Stages `node` at `remainder_path`, spelled below `base.node`. The filter reads the working-tree
+/// path, `base.path` joined with `remainder_path`.
+#[inline]
+pub(crate) fn stage_single_node_below(
+    base: NodeMapping,
+    remainder_path: RelativePath,
+    node: Node,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    filter_mode: FilterMode,
+) -> impl Future<Output = Result<NodeLink, StageError>> + Send {
+    debug_assert!(!remainder_path.is_empty());
+    let relative_path = base.path_below(&remainder_path);
+    stage_node_below(
+        base.repository,
+        base.state,
+        base.node,
+        base.path.len() as u32,
+        relative_path,
+        node,
+        stats,
+        link_tracker,
+        filter_mode,
+    )
+}
+
+/// Stages `node` at the working-tree path `relative_path`, whose part past its first `from_len`
+/// bytes is spelled below `from_node` of `state`. An offset rather than that part as a path, which
+/// the future would hold to its end.
+#[allow(clippy::too_many_arguments)]
+async fn stage_node_below(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    from_node: NodeID,
+    from_len: u32,
     relative_path: RelativePath,
     node: Node,
     stats: Arc<StageStats>,
@@ -2478,17 +2547,23 @@ pub(crate) async fn stage_single_node(
     if !force
         && repository
             .filter
-            .emit_excludes(&relative_path, !node.is_file(), filter_mode)
+            .emit_excludes(&relative_path, node.is_directory_or_link(), filter_mode)
     {
         lore_trace!("Path excluded by filter: {}", relative_path.as_str());
         return Ok(NodeLink::invalid());
     }
 
-    let mut parent_path = relative_path.clone();
-    parent_path.pop();
-
+    let parent_path = relative_path.parent_path();
+    let parent_below = parent_path
+        .as_str()
+        .get(from_len as usize..)
+        .unwrap_or_default();
     let base_node = state
-        .locate_node(repository.clone(), parent_path.as_str())
+        .locate_node_below(
+            repository.clone(),
+            from_node,
+            parent_below.trim_start_matches('/'),
+        )
         .await
         .forward_with::<StageError, _>(|| format!("Invalid path {parent_path}"))?;
     if !base_node.is_valid_or_root() {
@@ -2903,7 +2978,8 @@ async fn stage_delete_replaced(
 }
 
 /// Stages the deletion of the node `node_id` at `relative_path`, and of everything below a
-/// directory this call marks, with the stage's own `node_flags`.
+/// directory this call marks, with the stage's own `node_flags`. A link below that directory leaves
+/// the link registry; the caller drops the row of `node_id` itself where it is a link.
 #[lore_macro::test_pub]
 pub(crate) async fn stage_delete(
     repository: Arc<RepositoryContext>,
@@ -2936,15 +3012,24 @@ pub(crate) async fn stage_delete(
                 .await
                 .forward::<StageError>("Failed to list directory node children")?;
 
-        while let Some((child_node_id, _child_node, child_name)) =
-            children
-                .next()
-                .await
-                .forward::<StageError>("Failed to list directory node children")?
+        while let Some((child_node_id, child_node, child_name)) = children
+            .next()
+            .await
+            .forward::<StageError>("Failed to list directory node children")?
         {
             // Takes the name by value so its block read lock ends here, rather than reaching the
             // delete of the child below (see NodeNameLock docs).
             let child_path = relative_path.join(child_name);
+            if child_node.is_link() {
+                // Boxed: only a link reaches it, and inline it would sit in every delete's future.
+                Box::pin(state.link_remove_if_present(
+                    repository.clone(),
+                    child_node.address.context.into(),
+                    child_node_id,
+                ))
+                .await
+                .forward::<StageError>("Failed to remove link")?;
+            }
             stage_delete_recurse(
                 repository.clone(),
                 state.clone(),
@@ -3157,10 +3242,13 @@ impl AbsentChildren {
 /// A mount stays absent while the linked repository cannot be read, so the link stays. A node the
 /// view leaves out is not on disk, so its absence alone deletes nothing. The ignore file has no say
 /// over a node the tree tracks, and leaves out only an add marked dirty, which was never staged. A
-/// directory the working tree held, one the view keeps ([`FilterStates::creates_directory`]) or
-/// one holding a node it held, is staged as deleted with everything below it, what the filter
-/// leaves out included, which committing drops with it, and one the view keeps and hides everything
-/// below ([`Filter::view_hides_below`]) is staged so at once, what it holds unread. Where
+/// directory the working tree held, one the view creates for itself
+/// ([`Filter::creates_directory`]) or one holding a node it held, is staged as deleted with
+/// everything below it, what the filter leaves out included, which committing drops with it. One
+/// holding entries the view hides all of ([`Filter::view_hides_below`]) is staged as deleted where
+/// the view names it, and otherwise was never on disk, and is answered so, either way without
+/// reading what it holds, unless `keeps_partial`: the rule the scan's
+/// `hides_all_it_holds` applies, asked of the view before the node is read. Where
 /// `keeps_partial`, as in a tree that registers a link, and in a directory that may hold a pending
 /// merge's change ([`holds_pending_merge_change`]), a directory stays with every directory on its
 /// path wherever staging keeps or leaves out a node below it, as [`AbsentChildren`] says. A node
@@ -3199,11 +3287,25 @@ fn stage_absent_delete(
         }
 
         let keeps_partial = keeps_partial || holds_pending_merge_change(&state, held);
-        if held.is_directory()
-            && (keeps_partial
-                || !states.creates_directory()
-                || !repository.filter.view_hides_below(states, &relative_path))
+        let hides_below = held.is_directory()
+            && !keeps_partial
+            && repository.filter.view_hides_below(states, &relative_path);
+        let named_hiding_below = hides_below
+            && repository
+                .filter
+                .creates_directory(states, &relative_path, false);
+        if hides_below
+            && !named_hiding_below
+            && state
+                .node(repository.clone(), node_id)
+                .await
+                .forward::<StageError>("Failed to read the absent directory")?
+                .child()
+                .is_some()
         {
+            return Ok(Absence::NeverHeld);
+        }
+        if held.is_directory() && !named_hiding_below {
             match stage_absent_children(
                 &repository,
                 &state,
@@ -3320,7 +3422,11 @@ async fn stage_absent_children(
     {
         return Ok(Absence::NeverHeld);
     }
-    Ok(settled.settle(states.creates_directory()))
+    Ok(settled.settle(
+        repository
+            .filter
+            .creates_directory(states, relative_path, !had_child),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4571,7 +4677,9 @@ async fn stage_child_directory(
             link_relative_path.push(&node_name);
         }
 
-        let link_states = linked_repository.filter.mount_states(&link_relative_path);
+        let link_states = linked_repository
+            .filter
+            .exclusion_states(&link_relative_path);
 
         let result = stage_directory_recurse(
             operation.clone(),
@@ -4701,6 +4809,10 @@ pub(crate) struct StagedChild {
     /// Whether the stage found the child's node marked dirty as added and not staged, as a dirty
     /// mark of a type change leaves the node it adds beside the node it replaces.
     pub marked_added: bool,
+    /// Whether the stage unified the spelling the file system holds the child under with the
+    /// tree's, as the case option asks: renamed or merged into the tree's under `Keep`, or the
+    /// tree's merged into it under `Rename`.
+    pub unified: bool,
 }
 
 impl StagedChild {
@@ -4712,6 +4824,7 @@ impl StagedChild {
             prepended: false,
             added: false,
             marked_added: false,
+            unified: false,
         }
     }
 }
@@ -4733,8 +4846,8 @@ pub(crate) async fn unify_case(
         })
 }
 
-/// Stages the deletion of the node `replaced` of `state`, a child of `directory`, whose node is at
-/// `node_index` of `block`, which the file system holds as the other kind under `name`, before
+/// Stages the deletion of the node `replaced` of `state`, a child of `directory`, held in `block`,
+/// which the file system holds as the other kind under `name`, before
 /// the node of that kind is added in its place: under the spelling the stage takes for it
 /// ([`settle_retyped_spelling`]), which `name` is set to.
 ///
@@ -4743,7 +4856,6 @@ pub(crate) async fn unify_case(
 async fn stage_retyped<const WALKED: bool>(
     operation: &InstanceOperationImpl,
     block: &NodeBlock,
-    node_index: usize,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     replaced: NodeID,
@@ -4753,12 +4865,12 @@ async fn stage_retyped<const WALKED: bool>(
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
 ) -> Result<(), StageError> {
-    let node = block.node(node_index);
+    let node = block.node(Node::index(replaced));
     let link = node.is_link().then(|| node.address.context.into());
     if let Some(taken) = settle_retyped_spelling::<WALKED>(
         operation,
         block,
-        node_index,
+        replaced,
         directory,
         name,
         options.case_change,
@@ -4781,7 +4893,7 @@ async fn stage_retyped<const WALKED: bool>(
     .await
 }
 
-/// The spelling a stage takes for the node at `node_index` of `block`, a child of `directory`
+/// The spelling a stage takes for the node `node` of `block`, a child of `directory`
 /// that the file system holds as the other kind, a file for a directory or a directory for a
 /// file, under `observed`: `None` where it is `observed`. Where the file system holds spellings of
 /// the name other than `observed`, the tree's among them or not, that are not of the kind it holds
@@ -4798,13 +4910,13 @@ async fn stage_retyped<const WALKED: bool>(
 async fn settle_retyped_spelling<const WALKED: bool>(
     operation: &InstanceOperationImpl,
     block: &NodeBlock,
-    node_index: usize,
+    node: NodeID,
     directory: &RelativePath,
     observed: &str,
     case_change: StageCaseChange,
 ) -> Result<Option<String>, StageError> {
     let tracked = block
-        .node_name_ref(node_index)
+        .node_name_ref(node)
         .forward::<StageError>("Failed to resolve node name")?
         .to_string();
     let mut spellings = if WALKED {
@@ -5003,10 +5115,16 @@ async fn leaves_out_listed_merge_copy(
 /// a newly staged add has, so the commit reads the file, as it reads a merged file in view. An
 /// empty file leaves a zero hash with size 0, which the commit takes from the node as it stands,
 /// and the file's mode with it. The file ID and the merge bits stay, and a staged add or move, a
-/// merge's included, keeps its action. A file marked dirty as moved and not staged is staged as
-/// moved, whether or not its content changed ([`State::staged_edit_flags`]). A directory marked dirty
-/// as moved and not staged takes a bare staged bit, outside a merge, which the caller stages as the
-/// directory's whole move once its walks are done ([`crate::file::stage::stage_promoted_moves`]).
+/// merge's included, keeps its action. Any other file a forced stage takes past the view
+/// ([`crate::commit::forced_past_the_view`]) has its content hash dropped as well, its content
+/// changed or not, so the commit reads it from the working tree and records it as deleted where
+/// the working tree holds none. A file committed empty and staged empty holds no hash to drop, so
+/// its record is the one a decision alone leaves, and the commit keeps it where the working tree
+/// holds none ([`crate::commit::keeps_committed_content`]). A file marked dirty as moved and not
+/// staged is staged as moved, whether or not its content changed ([`State::staged_edit_flags`]).
+/// A directory marked dirty as moved and not staged takes a bare staged bit, outside a merge,
+/// which the caller stages as the directory's whole move once its walks are done
+/// ([`crate::file::stage::stage_promoted_moves`]).
 ///
 /// A kind change reads the directory for every spelling of `name` and settles them
 /// ([`settle_retyped_spelling`]); a walk, which has settled them already, stages through
@@ -5096,6 +5214,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: false,
             added: false,
             marked_added: false,
+            unified: false,
         });
     }
 
@@ -5236,7 +5355,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 Box::pin(stage_retyped::<WALKED>(
                     operation,
                     &block,
-                    node_index,
                     repository.clone(),
                     state.clone(),
                     found_node_id,
@@ -5351,6 +5469,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: true,
             added: info.is_dir(),
             marked_added: false,
+            unified: false,
         });
     }
 
@@ -5398,7 +5517,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
     // avoid deadlocking on the RwLock.
     let case_mismatch = {
         let node_name = block
-            .node_name_ref(node_index)
+            .node_name_ref(node_link.node)
             .forward::<StageError>("Failed to resolve node name")?;
         if *name != *node_name {
             Some(node_name.to_string())
@@ -5407,6 +5526,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         }
     };
 
+    let mut unified = false;
     if let Some(node_name) = case_mismatch {
         match options.case_change {
             StageCaseChange::Keep => {
@@ -5422,6 +5542,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 let to_path = relative_path.join(&name);
 
                 unify_case(operation, &from_path, &to_path).await?;
+                unified = true;
             }
             StageCaseChange::Rename => {
                 // Stage a rename operation, updating the repository to match the file system
@@ -5445,6 +5566,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                         "Case rename: old path {old_path} still exists alongside {new_path}, unifying file system"
                     );
                     unify_case(operation, &old_path, &new_path).await?;
+                    unified = true;
                 }
 
                 from_path = Some(relative_path.join(&node_name).to_string());
@@ -5509,6 +5631,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         // filesystem entry was staged for deletion above, and a new one added.
         let mut write_content = false;
         let mut resolves_merge = false;
+        let mut drops_hash = false;
 
         if !info.is_dir() {
             debug_assert!(node.is_file(), "a file entry over a node of another kind");
@@ -5540,6 +5663,13 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             } else if was_dirty_add || dirty_moved_file {
                 maybe_content_modified = true;
             }
+            drops_hash = force
+                && crate::commit::forced_past_the_view(&node, options.node_flags, || {
+                    repository
+                        .filter
+                        .child_excludes_tree(parent_states, &node_path, false, FilterMode::View)
+                        .1
+                });
         } else if node.mode != 0 {
             debug_assert!(!node.is_file(), "a directory entry over a file node");
             write_content = true;
@@ -5555,7 +5685,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             || options.node_flags.contains(NodeFlags::StagedMerge)
             || node.is_staged_merge_unresolved()
         {
-            if write_content {
+            if write_content || drops_hash {
                 let changed = state.node_change_in_place(
                     &block,
                     node_link.node,
@@ -5570,6 +5700,8 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                                 held.mode
                             };
                             held.set_content(Address::default(), info.size(), mode);
+                        } else if drops_hash {
+                            held.set_content(Address::default(), info.size(), held.mode);
                         } else {
                             held.set_size(info.size());
                         }
@@ -5642,6 +5774,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         prepended: false,
         added,
         marked_added: node.is_dirty_add() && !node.is_staged(),
+        unified,
     })
 }
 
@@ -5688,13 +5821,16 @@ pub(crate) async fn merge_parent_revision(
     Ok(match merge_parent {
         MergeParent::Mine => state.parents()[0],
         MergeParent::Theirs => state.parents()[1],
-        MergeParent::CherryPick => {
-            state
-                .revision_metadata(repository.clone())
-                .await
-                .forward::<StageError>("Failed to deserialize revision state")?
-                .cherry_picked_from
-        }
+        MergeParent::CherryPick => state
+            .revision_metadata(repository.clone())
+            .await
+            .forward::<StageError>("Failed to deserialize revision state")?
+            .cherry_picked_from
+            .ok_or_else(|| {
+                StageError::internal(
+                    "The cherry-pick in progress has no valid cherry-picked-from revision",
+                )
+            })?,
         MergeParent::Revert => {
             // For revert "theirs", we want the content that the revert would produce,
             // which is the PARENT of the reverted revision (i.e., the state before the change)
@@ -5702,7 +5838,12 @@ pub(crate) async fn merge_parent_revision(
                 .revision_metadata(repository.clone())
                 .await
                 .forward::<StageError>("Failed to deserialize revision state")?
-                .reverted_from;
+                .reverted_from
+                .ok_or_else(|| {
+                    StageError::internal(
+                        "The revert in progress has no valid reverted-from revision",
+                    )
+                })?;
             let reverted_state = State::deserialize(repository.clone(), reverted_from)
                 .await
                 .forward::<StageError>("Failed to deserialize revision state")?;
@@ -5769,10 +5910,23 @@ impl MergeSides {
 
 /// The state a resolve walks: the parent repository's, or a linked repository's, whose resolver
 /// restores files only.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 enum ResolveScope {
     Parent,
     InsideLink,
+    /// The merge staged in a repository the parent links, which the mount shows: a conflict at a
+    /// link mount it holds is settled whole, as one of the parent's is, and walks are spelled
+    /// where the working tree shows them.
+    ShownAt(Mount),
+}
+
+/// Whether `node` carries a merge conflict, one not yet resolved where `unresolved_only`.
+fn holds_conflict(node: &Node, unresolved_only: bool) -> bool {
+    if unresolved_only {
+        node.is_staged_merge_unresolved()
+    } else {
+        node.is_staged_merge_conflict()
+    }
 }
 
 struct MergeInProgress {
@@ -5811,6 +5965,36 @@ impl ResolveRefusal {
         Self {
             merge: self.merge.clone(),
             scope: ResolveScope::InsideLink,
+        }
+    }
+
+    /// This refusal, of the merge staged in a repository the parent links, for a walk over that
+    /// repository's state, which `mount` shows ([`ResolveScope::ShownAt`]). Refusals of one merge
+    /// share the sides they read.
+    pub(crate) fn shown_at(&self, mount: Mount) -> Self {
+        Self {
+            merge: self.merge.clone(),
+            scope: ResolveScope::ShownAt(mount),
+        }
+    }
+
+    /// Where the working tree shows `path`, a path of the repository of the merge.
+    fn shown_path(&self, path: &RelativePath) -> RelativePath {
+        match &self.scope {
+            ResolveScope::ShownAt(shown) => shown.spell(path),
+            ResolveScope::Parent | ResolveScope::InsideLink => None,
+        }
+        .unwrap_or_else(|| path.clone())
+    }
+
+    /// The path of the repository of the merge at `path`, where the working tree shows it, for
+    /// the conflicts at link mounts a resolve settles whole. `None` where this refusal settles
+    /// none there.
+    fn held_path(&self, path: &RelativePath) -> Option<RelativePath> {
+        match &self.scope {
+            ResolveScope::Parent => Some(path.clone()),
+            ResolveScope::ShownAt(shown) => shown.source_of(path),
+            ResolveScope::InsideLink => None,
         }
     }
 
@@ -5872,8 +6056,9 @@ impl ResolveRefusal {
             .is_ok())
     }
 
-    /// Whether `node`, which the staged state holds at `path`, carries a conflict at a link mount
-    /// of the parent repository, one not yet resolved where `unresolved_only`. A resolve settles it
+    /// Whether `node`, which the staged state holds at `path`, where the working tree shows it,
+    /// carries a conflict at a link mount of the parent repository, or of a repository it links
+    /// that this refusal shows, one not yet resolved where `unresolved_only`. A resolve settles it
     /// whole, with [`MountResolve`].
     async fn is_mount_conflict(
         &self,
@@ -5881,33 +6066,35 @@ impl ResolveRefusal {
         path: &RelativePath,
         unresolved_only: bool,
     ) -> Result<bool, StageError> {
-        let conflicted = if unresolved_only {
-            node.is_staged_merge_unresolved()
-        } else {
-            node.is_staged_merge_conflict()
-        };
-        Ok(self.scope == ResolveScope::Parent && conflicted && self.mounted_at(path).await?)
+        if !holds_conflict(node, unresolved_only) {
+            return Ok(false);
+        }
+        match self.held_path(path) {
+            Some(held) => self.mounted_at(&held).await,
+            None => Ok(false),
+        }
     }
 
-    /// Whether the staged state holds a conflict at a link mount at `path`, as
-    /// [`Self::is_mount_conflict`] describes.
+    /// Whether the staged state holds a conflict at a link mount at `path`, where the working tree
+    /// shows it, as [`Self::is_mount_conflict`] describes.
     pub(crate) async fn is_mount_conflict_at(
         &self,
         path: &RelativePath,
         unresolved_only: bool,
     ) -> Result<bool, StageError> {
-        if !self.mounted_at(path).await? {
-            return Ok(false);
-        }
-        let (repository, state) = (&self.merge.repository, &self.merge.state);
-        let Some((_, node)) = staged_nodes_at(repository, state, path)
-            .await?
-            .into_iter()
-            .next()
-        else {
+        let Some(held) = self.held_path(path) else {
             return Ok(false);
         };
-        self.is_mount_conflict(&node, path, unresolved_only).await
+        if !self.mounted_at(&held).await? {
+            return Ok(false);
+        }
+        Ok(
+            staged_nodes_at(&self.merge.repository, &self.merge.state, &held)
+                .await?
+                .into_iter()
+                .next()
+                .is_some_and(|(_, node)| holds_conflict(&node, unresolved_only)),
+        )
     }
 
     /// Checks the conflicts at `mounts` for a resolve to `merge_parent` against the working tree,
@@ -5948,7 +6135,11 @@ impl ResolveRefusal {
                 }
                 let held = revision::mount_node_change_state(repository, held, &mount).await;
                 Box::pin(refuse_losing_mount_work(
-                    operation, repository, &nodes, &held, &mount,
+                    operation,
+                    repository,
+                    &nodes,
+                    &held,
+                    (&mount, &self.shown_path(&mount)),
                 ))
                 .await?;
                 Some((
@@ -5959,6 +6150,11 @@ impl ResolveRefusal {
             checked.push(MountSide { mount, replaced });
         }
         Ok(MountResolve {
+            merge: self.merge.clone(),
+            shown: match &self.scope {
+                ResolveScope::ShownAt(shown) => shown.clone(),
+                ResolveScope::Parent | ResolveScope::InsideLink => Mount::root(),
+            },
             merge_parent,
             chosen_branch: chosen_branch.unwrap_or_default(),
             mounts: checked,
@@ -5988,8 +6184,12 @@ impl ResolveRefusal {
     fn at_node(&self, node: &Node, path: &RelativePath) -> Option<NotSupported> {
         match self.scope {
             ResolveScope::Parent => None,
-            ResolveScope::InsideLink if node.is_link() => Some(self.nested_mount_conflict(path)),
-            ResolveScope::InsideLink => Some(self.inside_link_conflict(path)),
+            ResolveScope::InsideLink | ResolveScope::ShownAt(_) if node.is_link() => {
+                Some(self.nested_mount_conflict(path))
+            }
+            ResolveScope::InsideLink | ResolveScope::ShownAt(_) => {
+                Some(self.inside_link_conflict(path))
+            }
         }
     }
 
@@ -6056,6 +6256,28 @@ impl ResolveRefusal {
         (!target.is_file()).then(|| self.inside_link_conflict(path))
     }
 
+    /// The state of the side a resolve to `merge_parent` restores, where it holds a folder at
+    /// `mount`, which the link there replaced, the merge carrying the folder's changes into it.
+    async fn folder_restored_at(
+        &self,
+        merge_parent: MergeParent,
+        mount: &RelativePath,
+    ) -> Result<Option<Arc<State>>, StageError> {
+        let restored = &self
+            .sides()
+            .await?
+            .restored_and_replaced(merge_parent)
+            .0
+            .state;
+        let node = restored
+            .own_node_at(self.merge.repository.clone(), mount.as_str())
+            .await
+            .forward::<StageError>("Failed to read the node at a link mount")?;
+        Ok(node
+            .is_some_and(|(_, node)| node.is_directory())
+            .then(|| restored.clone()))
+    }
+
     fn inside_mount_conflict(&self, mount: &RelativePath) -> NotSupported {
         NotSupported {
             operation: format!(
@@ -6108,9 +6330,10 @@ impl ResolveRefusal {
 }
 
 /// What [`collect_merge_paths`] collected below a node.
-#[derive(Default)]
-pub(crate) struct StagedMergePaths {
+pub(crate) struct StagedMergePaths<T = ()> {
     pub(crate) files: Vec<RelativePath>,
+    /// What [`collect_merge_paths_keeping`] kept of each of `files`.
+    pub(crate) kept: Vec<T>,
     /// Whether a node collected carries a merge conflict.
     pub(crate) holds_conflict: bool,
     /// The mount and the mounted node of each link met, whose paths are resolved in the linked
@@ -6118,6 +6341,18 @@ pub(crate) struct StagedMergePaths {
     pub(crate) links: Vec<(RelativePath, NodeLink)>,
     /// The conflicts at link mounts met, which a resolve settles whole.
     pub(crate) mounts: Vec<RelativePath>,
+}
+
+impl<T> Default for StagedMergePaths<T> {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            kept: Vec::new(),
+            holds_conflict: false,
+            links: Vec::new(),
+            mounts: Vec::new(),
+        }
+    }
 }
 
 /// Which nodes [`collect_merge_paths`] collects.
@@ -6151,6 +6386,27 @@ pub(crate) fn collect_merge_paths(
     walk: MergeWalk,
     refusal: Option<ResolveRefusal>,
 ) -> Pin<Box<dyn Future<Output = Result<StagedMergePaths, StageError>> + Send>> {
+    collect_merge_paths_keeping(
+        repository,
+        state,
+        node_id,
+        base_path,
+        walk,
+        refusal,
+        |_, _| (),
+    )
+}
+
+/// [`collect_merge_paths`], keeping `keep` of each file's node.
+pub(crate) fn collect_merge_paths_keeping<T: Send + 'static>(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+    base_path: RelativePath,
+    walk: MergeWalk,
+    refusal: Option<ResolveRefusal>,
+    keep: fn(NodeID, &Node) -> T,
+) -> Pin<Box<dyn Future<Output = Result<StagedMergePaths<T>, StageError>> + Send>> {
     Box::pin(async move {
         let block = state
             .block(repository.clone(), NodeBlock::index(node_id))
@@ -6185,6 +6441,7 @@ pub(crate) fn collect_merge_paths(
             }
             return Ok(StagedMergePaths {
                 files: vec![base_path],
+                kept: vec![keep(node_id, &node)],
                 holds_conflict: node.is_staged_merge_conflict(),
                 ..StagedMergePaths::default()
             });
@@ -6207,24 +6464,30 @@ pub(crate) fn collect_merge_paths(
                 .await
                 .forward::<StageError>("Failed deserializing state node block")?;
 
-        while let Some((child_id, _child_node, child_name)) = children
+        while let Some((child_id, child_node, child_name)) = children
             .next()
             .await
             .forward::<StageError>("Failed deserializing state node block")?
         {
+            // A merge stages each node it merges, and the directories above it.
+            if !child_node.is_staged() {
+                continue;
+            }
             let child_path = base_path.push_into_buf(&child_name).freeze();
             // Release the block read lock before recursing (see NodeNameLock docs).
             drop(child_name);
-            let mut child = collect_merge_paths(
+            let mut child = collect_merge_paths_keeping(
                 repository.clone(),
                 state.clone(),
                 child_id,
                 child_path,
                 walk,
                 refusal.clone(),
+                keep,
             )
             .await?;
             collected.files.append(&mut child.files);
+            collected.kept.append(&mut child.kept);
             collected.holds_conflict |= child.holds_conflict;
             collected.links.append(&mut child.links);
             collected.mounts.append(&mut child.mounts);
@@ -6237,6 +6500,7 @@ pub(crate) fn collect_merge_paths(
         {
             return Ok(StagedMergePaths {
                 files: vec![base_path],
+                kept: vec![keep(node_id, &node)],
                 holds_conflict: true,
                 ..collected
             });
@@ -6245,10 +6509,12 @@ pub(crate) fn collect_merge_paths(
     })
 }
 
-/// Conflicts at link mounts of the parent repository that a resolve settles whole, each checked
-/// against the working tree, to apply once every other path the resolve names passed its
-/// refusals.
+/// Conflicts at link mounts of the merge of one repository, which `shown` shows, that a resolve
+/// settles whole, each checked against the working tree, to settle once every other path the
+/// resolve names passed its refusals.
 pub(crate) struct MountResolve {
+    merge: Arc<MergeInProgress>,
+    shown: Mount,
     merge_parent: MergeParent,
     /// The branch the side the resolve takes was committed on, where it replaces any mount.
     chosen_branch: BranchId,
@@ -6270,17 +6536,31 @@ struct ResolveBranches {
 }
 
 /// The branches the links a resolve took need to land on, to create once the staged state is
-/// stored.
+/// stored, with those the links it took inside linked repositories need.
 pub(crate) struct MissingLinkBranches {
     branches: Vec<branch::merge::MissingBranch>,
     resolve: ResolveBranches,
+    nested: Vec<(Arc<RepositoryContext>, MissingLinkBranches)>,
 }
 
 impl MissingLinkBranches {
+    /// Adds `nested`, the branches the links a resolve took inside each repository need.
+    pub(crate) fn absorb(&mut self, nested: Vec<(Arc<RepositoryContext>, MissingLinkBranches)>) {
+        self.nested.extend(nested);
+    }
+
+    /// Creates the branches, those inside each linked repository first.
     pub(crate) async fn create(
         self,
         repository: &Arc<RepositoryContext>,
     ) -> Result<(), StageError> {
+        link::try_join_links(
+            self.nested
+                .into_iter()
+                .map(async |(holder, missing)| Box::pin(missing.create(&holder)).await)
+                .collect(),
+        )
+        .await?;
         if self.branches.is_empty() || execution_context().globals().dry_run() {
             return Ok(());
         }
@@ -6302,23 +6582,33 @@ impl MountResolve {
         self.mounts.is_empty()
     }
 
-    /// Settles each conflict to the side the resolve takes. Mine keeps what the merge staged. A
-    /// side the working tree does not hold replaces it there and in the staged state `state`, as a
-    /// merge applying that side's change would: a link it holds is mounted with its row, as the
-    /// parent's branch, `branch`, stores it.
-    pub(crate) async fn apply(
+    /// Whether settling the conflicts replaces a side the working tree holds.
+    fn replaces(&self) -> bool {
+        self.mounts.iter().any(|mount| mount.replaced.is_some())
+    }
+
+    /// Settles each conflict to the side the resolve takes, in the staged state of the merge, on
+    /// `branch`. Mine keeps what the merge staged. A side the working tree does not hold replaces
+    /// it, as a merge applying that side's change would: a link it holds is mounted with its row,
+    /// as `branch` stores it, and a following link lands as a merge bringing it in does. A linked
+    /// repository's merge is settled in its staged state alone, and the conflicts that landing
+    /// leaves come back to write once the caller realizes the repository's pin.
+    pub(crate) async fn settle(
         self,
         operation: &Arc<InstanceOperationImpl>,
-        repository: &Arc<RepositoryContext>,
-        state: &Arc<State>,
         token: &RepositoryWriteToken,
         branch: BranchId,
-    ) -> Result<MissingLinkBranches, StageError> {
-        let side = match self.merge_parent {
-            MergeParent::Mine => NodeFlags::StagedMergeMine,
-            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => {
-                NodeFlags::StagedMergeTheirs
-            }
+    ) -> Result<(MissingLinkBranches, branch::merge::LandedConflicts), StageError> {
+        let (repository, state) = (&self.merge.repository, &self.merge.state);
+        let (side, warning) = match self.merge_parent {
+            MergeParent::Mine => (
+                NodeFlags::StagedMergeMine,
+                "this branch's side: the incoming change there is not taken",
+            ),
+            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => (
+                NodeFlags::StagedMergeTheirs,
+                "the incoming side: this branch's change there is not kept",
+            ),
         };
         let mut missing = MissingLinkBranches {
             branches: Vec::new(),
@@ -6326,44 +6616,46 @@ impl MountResolve {
                 chosen: self.chosen_branch,
                 current: branch,
             },
+            nested: Vec::new(),
         };
-        // Each repository the links taken follow is merged once for all its mounts, as a merge
-        // bringing them in merges it.
-        let mut landing: Vec<(RepositoryId, Vec<link::IncomingLink>)> = Vec::new();
+        let mut landed = branch::merge::LandedConflicts::default();
+        let mut taken = Vec::new();
         for MountSide { mount, replaced } in &self.mounts {
             if let Some(replaced) = replaced
                 && let Some(link) = Box::pin(replace_mount(
                     operation,
-                    repository,
-                    state,
+                    (repository, state),
                     mount,
                     replaced,
                     missing.resolve,
                 ))
                 .await?
             {
-                let link_repository = link.link_reference.repository;
-                match landing.iter_mut().find(|(id, _)| *id == link_repository) {
-                    Some((_, mounts)) => mounts.push(link),
-                    None => landing.push((link_repository, vec![link])),
-                }
+                taken.push(link);
             }
         }
+        // Each repository the links taken follow is merged once for all its mounts, as a merge
+        // bringing them in merges it.
+        let landing = link::group_by(taken, |link| link.link_reference.repository);
         for (_, mounts) in landing {
-            if let Some(branch) = Box::pin(branch::merge::land_resolved_links(
-                repository,
+            let (branch, conflicts) = Box::pin(branch::merge::land_resolved(
+                (repository, state),
                 token,
-                state,
                 mounts,
-                missing.resolve.chosen,
-                missing.resolve.current,
+                (missing.resolve.chosen, missing.resolve.current),
+                &self.shown,
             ))
             .await
-            .forward::<StageError>("Failed to merge the resolved links' repository")?
-            {
-                missing.branches.push(branch);
-            }
+            .forward::<StageError>("Failed to merge the resolved links' repository")?;
+            missing.branches.extend(branch);
+            landed.absorb(conflicts);
         }
+        if !repository.is_link() {
+            Box::pin(std::mem::take(&mut landed).realize())
+                .await
+                .forward::<StageError>("Failed to write the resolved links' conflicts")?;
+        }
+        let warns = !execution_context().globals().dry_run();
         for MountSide { mount, .. } in &self.mounts {
             for (node_id, node) in staged_nodes_at(repository, state, mount).await? {
                 let action = NodeFlags::from_bits_retain(node.flags) & NodeFlags::ActionBits;
@@ -6383,18 +6675,135 @@ impl MountResolve {
                     .await
                     .forward::<StageError>("Failed to mark the link mount conflict resolved")?;
             }
+            // A linked repository's paths are its own, not where the working tree shows them.
+            if warns && let Some(shown) = self.shown.spell(mount) {
+                lore_warn!("Resolved {shown} to {warning}");
+            }
         }
-        Ok(missing)
+        Ok((missing, landed))
     }
 }
 
-/// Replaces `held`, what the working tree and the staged state `state` hold at `mount`, with
-/// `chosen`, the side a resolve takes there. Answers the following link `chosen` holds, which is
-/// left to land. A dry run, which checked the resolve already, writes nothing.
+/// The conflicts at link mounts inside one linked repository that a resolve names through any of
+/// its mounts, settled in the repository's staged state, which the caller then pins.
+#[derive(Default)]
+pub(crate) struct LinkedMountResolves {
+    /// Each mount entered, with the conflicts named through it, by their path in the repository.
+    named: Vec<(Mount, Vec<RelativePath>)>,
+    /// `named` checked for the resolve, by mount.
+    checked: Vec<MountResolve>,
+    /// Whether settling replaced a side the working tree holds, which leaves every mount of the
+    /// pin behind it, for pinning the repository to realize.
+    realizes: bool,
+    /// The conflicts the links settling landed leave.
+    landed: branch::merge::LandedConflicts,
+}
+
+impl LinkedMountResolves {
+    /// Enters `mount`. The conflicts named through each mount are checked and settled in the order
+    /// the mounts were entered, and naming a conflict enters its mount.
+    pub(crate) fn enter(&mut self, mount: &Mount) {
+        self.named_through(mount);
+    }
+
+    /// Names the conflict at the link mount the working tree shows at `shown` through `mount`.
+    pub(crate) fn name(&mut self, mount: &Mount, shown: &RelativePath) {
+        if let Some(held) = mount.source_of(shown) {
+            self.named_through(mount).push(held);
+        }
+    }
+
+    fn named_through(&mut self, mount: &Mount) -> &mut Vec<RelativePath> {
+        let index = self
+            .named
+            .iter()
+            .position(|(entered, _)| entered.path == mount.path)
+            .unwrap_or_else(|| {
+                self.named.push((mount.clone(), Vec::new()));
+                self.named.len() - 1
+            });
+        &mut self.named[index].1
+    }
+
+    /// Checks the conflicts named for a resolve to `merge_parent`, against `refusal`, the refusal
+    /// of the repository's merge. A conflict two mounts show is settled once, through the first.
+    pub(crate) async fn check(
+        &mut self,
+        operation: &Arc<InstanceOperationImpl>,
+        refusal: &ResolveRefusal,
+        merge_parent: MergeParent,
+    ) -> Result<(), StageError> {
+        let mut named_before = HashSet::new();
+        for (shown, mut paths) in std::mem::take(&mut self.named) {
+            paths.retain(|path| named_before.insert(path.as_lowercase_str().to_owned()));
+            if paths.is_empty() {
+                continue;
+            }
+            let linked = refusal.shown_at(shown);
+            self.checked
+                .push(Box::pin(linked.check_mounts(operation, paths, merge_parent)).await?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.checked.is_empty()
+    }
+
+    /// Settles the conflicts checked, on `branch`, the repository's branch. Answers the branches
+    /// the links taken need, with the repository.
+    pub(crate) async fn settle(
+        &mut self,
+        operation: &Arc<InstanceOperationImpl>,
+        token: &RepositoryWriteToken,
+        branch: BranchId,
+    ) -> Result<Vec<(Arc<RepositoryContext>, MissingLinkBranches)>, StageError> {
+        let mut missing = Vec::with_capacity(self.checked.len());
+        for resolve in std::mem::take(&mut self.checked) {
+            self.realizes |= resolve.replaces();
+            let repository = resolve.merge.repository.clone();
+            let (branches, landed) = Box::pin(resolve.settle(operation, token, branch)).await?;
+            self.landed.absorb(landed);
+            missing.push((repository, branches));
+        }
+        Ok(missing)
+    }
+
+    /// Pins at `signature`, on `link_branch`, the mounts of `link_repository` in `state`, the
+    /// staged state of `repository`, that pinned `pinned`, realizing them where settling replaced a
+    /// side the working tree holds, and then writes the conflicts the links settling landed leave.
+    pub(crate) async fn repin_and_realize(
+        self,
+        operation: &Arc<InstanceOperationImpl>,
+        (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+        (link_repository, link_branch): (RepositoryId, BranchId),
+        (pinned, signature): (Hash, Hash),
+    ) -> Result<(), StageError> {
+        Box::pin(link::repin_staged_mounts(
+            state,
+            repository,
+            link_repository,
+            link_branch,
+            signature,
+            |row| row.signature == pinned,
+            self.realizes.then_some(operation),
+        ))
+        .await
+        .forward::<StageError>("Failed to update link pin")?;
+        self.landed
+            .realize()
+            .await
+            .forward::<StageError>("Failed to write the conflicts of the resolved links")
+    }
+}
+
+/// Replaces `held`, what the staged state `state` of `repository` holds at `mount`, with `chosen`,
+/// the side a resolve takes there, in the working tree too where `repository` is the one it holds.
+/// Answers the following link `chosen` holds, which is left to land. A dry run, which checked the
+/// resolve already, writes nothing.
 async fn replace_mount(
     operation: &Arc<InstanceOperationImpl>,
-    repository: &Arc<RepositoryContext>,
-    state: &Arc<State>,
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     mount: &RelativePath,
     (held, chosen): &(change::NodeChangeState, change::NodeChangeState),
     branches: ResolveBranches,
@@ -6429,6 +6838,8 @@ async fn replace_mount(
         mount,
     )
     .await?;
+    // A linked repository's change is staged alone, as its merge stages: its paths are spelled
+    // from its root, and the working tree takes the change with the repository's pin.
     crate::fs::realize::realize_changes(
         repository.clone(),
         operation.clone(),
@@ -6436,7 +6847,7 @@ async fn replace_mount(
         &[],
         None,
         Some(state.clone()),
-        false,
+        repository.is_link(),
         Some(crate::fs::realize::MergeCurrent {
             state: held.mapping.state.clone(),
             staged: Some(state.clone()),
@@ -6502,7 +6913,8 @@ async fn staged_nodes_at(
 
 /// The changes from `from` to `to` at and below `mount`, sorted by path, a link node among them
 /// rather than the files of the repository it links.
-async fn mount_changes(
+#[lore_macro::test_pub]
+pub(crate) async fn mount_changes(
     repository: &Arc<RepositoryContext>,
     from: &Arc<State>,
     to: &Arc<State>,
@@ -6529,9 +6941,7 @@ async fn mount_changes(
     .collect()
     .await
     .forward::<StageError>("Failed to compare the sides of a link mount conflict")?;
-    changes.retain(|change| {
-        change.to.mapping.repository.id == repository.id && mount.covers(change.path())
-    });
+    changes.retain(|change| change.belongs_to(repository.id) && mount.covers(change.path()));
     change::sort_by_path(&mut changes);
     Ok(changes)
 }
@@ -6545,7 +6955,7 @@ async fn refuse_losing_mount_work(
     repository: &Arc<RepositoryContext>,
     staged: &[(NodeID, Node)],
     held: &change::NodeChangeState,
-    mount: &RelativePath,
+    (mount, shown): (&RelativePath, &RelativePath),
 ) -> Result<(), StageError> {
     if held.is_link() {
         let Some((_, node)) = staged
@@ -6554,18 +6964,24 @@ async fn refuse_losing_mount_work(
         else {
             return Ok(());
         };
-        let shown = crate::fs::realize::open_mounted_tree(repository, node).await;
-        return link::remove::verify_no_local_changes_under_link(operation, shown, mount)
+        let tree = crate::fs::realize::open_mounted_tree(repository, node).await;
+        return link::remove::verify_no_local_changes_under_link(operation, tree, shown)
             .await
             .forward::<StageError>("Failed to check the link mount for local changes");
     }
     if held.mapping.node.is_valid_node_id() {
-        return refuse_losing_local_work(operation, repository, &held.mapping.state, mount).await;
+        return refuse_losing_local_work(
+            operation,
+            repository,
+            &held.mapping.state,
+            (mount, shown),
+        )
+        .await;
     }
     if operation
-        .file_info(mount)
+        .file_info(shown)
         .await
-        .forward_with::<StageError, _>(|| format!("Failed to describe {mount}"))?
+        .forward_with::<StageError, _>(|| format!("Failed to describe {shown}"))?
         .exists()
     {
         return Err(LocalModifications.into());
@@ -6591,7 +7007,7 @@ async fn store_chosen_link_row(
             .await
             .forward::<StageError>("Failed to read the link row at a mount")
     };
-    let (Some((chosen_row, _)), Some((staged_row, _))) =
+    let (Some((chosen_row, chosen_source)), Some((staged_row, _))) =
         tokio::try_join!(rows(chosen), rows(state))?
     else {
         return Ok(None);
@@ -6612,17 +7028,21 @@ async fn store_chosen_link_row(
             local_node: staged_row.local_node,
             ..chosen_row
         },
+        source: link::LinkSource {
+            revision: chosen_row.signature,
+            node: chosen_source,
+        },
     }))
 }
 
-/// Refuses to remove `path` from the working tree, which holds what `replaced` holds there, where
-/// that loses what no resolve restores: an entry `replaced` does not track, a file changed since,
-/// or a linked repository mounted below.
+/// Refuses to remove `path`, a path of `repository`, from the working tree, which shows it at
+/// `shown` and holds what `replaced` holds there, where that loses what no resolve restores: an
+/// entry `replaced` does not track, a file changed since, or a linked repository mounted below.
 async fn refuse_losing_local_work(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     replaced: &Arc<State>,
-    path: &RelativePath,
+    (path, shown): (&RelativePath, &RelativePath),
 ) -> Result<(), StageError> {
     let Some(node_id) = replaced
         .locate_node(repository.clone(), path.as_str())
@@ -6646,14 +7066,14 @@ async fn refuse_losing_local_work(
     let side = NodeMapping {
         repository: repository.clone(),
         state: replaced.clone(),
-        path: path.clone(),
+        path: shown.clone(),
         node: node_id,
     };
     let mut changes = state::diff_filesystem_subtree(
         operation,
         side.clone(),
         side,
-        path.clone(),
+        shown.clone(),
         FilterMode::View,
         FilesystemDiffIntent::Report,
         Arc::new(Vec::new()),
@@ -6673,7 +7093,7 @@ async fn refuse_losing_local_work(
         .await
         .forward::<StageError>("Failed to compare the replaced path against the file system")?;
     if let Some(changed) = local_work {
-        lore_error!("Resolving {path} would remove the local changes at {changed}");
+        lore_error!("Resolving {shown} would remove the local changes at {changed}");
         return Err(LocalModifications.into());
     }
     Ok(())
@@ -6948,11 +7368,18 @@ async fn stage_from_parent_revision_in_operation(
     }
 
     if parent_paths.is_empty() {
-        let link_groups =
-            collect_link_groups(&repository, &state, link_paths, merge_parent, &refusal).await?;
+        let link_groups = Box::pin(collect_link_groups(
+            &operation,
+            &repository,
+            &state,
+            link_paths,
+            merge_parent,
+            &refusal,
+        ))
+        .await?;
         let mounts = Box::pin(refusal.check_mounts(&operation, mounts, merge_parent)).await?;
         let resolves_mounts = !mounts.is_empty();
-        let staged_links = Box::pin(stage_link_groups(
+        let (staged_links, nested_missing) = Box::pin(stage_link_groups(
             operation.clone(),
             repository.clone(),
             token,
@@ -6961,8 +7388,8 @@ async fn stage_from_parent_revision_in_operation(
             merge_parent,
         ))
         .await?;
-        let missing =
-            Box::pin(mounts.apply(&operation, &repository, &state, token, current_branch)).await?;
+        let (mut missing, _) = Box::pin(mounts.settle(&operation, token, current_branch)).await?;
+        missing.absorb(nested_missing);
         if staged_links || resolves_mounts {
             store_resolved_state(&repository, token, &state, missing).await?;
         }
@@ -7056,14 +7483,21 @@ async fn stage_from_parent_revision_in_operation(
         }
     }
 
-    let link_groups =
-        collect_link_groups(&repository, &state, link_paths, merge_parent, &refusal).await?;
+    let link_groups = Box::pin(collect_link_groups(
+        &operation,
+        &repository,
+        &state,
+        link_paths,
+        merge_parent,
+        &refusal,
+    ))
+    .await?;
     if let Some(refused) = refusal.restoring(merge_parent, &resolved_paths).await? {
         return Err(refused.into());
     }
     let mounts = Box::pin(refusal.check_mounts(&operation, mounts, merge_parent)).await?;
 
-    let staged_links = Box::pin(stage_link_groups(
+    let (staged_links, nested_missing) = Box::pin(stage_link_groups(
         operation.clone(),
         repository.clone(),
         token,
@@ -7246,8 +7680,13 @@ async fn stage_from_parent_revision_in_operation(
                 } else {
                     state_current.clone()
                 };
-                refuse_losing_local_work(&operation, &repository, &replaced, &relative_path)
-                    .await?;
+                refuse_losing_local_work(
+                    &operation,
+                    &repository,
+                    &replaced,
+                    (&relative_path, &relative_path),
+                )
+                .await?;
                 operation
                     .remove_recursive(&relative_path)
                     .await
@@ -7358,8 +7797,8 @@ async fn stage_from_parent_revision_in_operation(
     }
     drained?;
     let resolves_mounts = !mounts.is_empty();
-    let missing =
-        Box::pin(mounts.apply(&operation, &repository, &state, token, current_branch)).await?;
+    let (mut missing, _) = Box::pin(mounts.settle(&operation, token, current_branch)).await?;
+    missing.absorb(nested_missing);
 
     // TODO(vri): UCS-17955 - Merging and conflict resolution for links
     // Serialize all staged links states recursively
@@ -7406,8 +7845,11 @@ struct LinkFile {
     below_mount: RelativePath,
     /// The path in the link's own states, which each number their nodes as they please.
     in_link: RelativePath,
-    /// The node the target holds at `in_link`.
+    /// The node the target holds at `in_link`, or at `user` where `from_folder`.
     target: NodeID,
+    /// Whether the file is restored from the folder the mount's link replaced, as
+    /// [`restores_from_folder`] decides.
+    from_folder: bool,
 }
 
 /// The files a resolve restores inside one linked repository, which every mount pinning its merge
@@ -7420,15 +7862,80 @@ struct LinkGroup {
     link_state_current: Arc<State>,
     files: Vec<LinkFile>,
     link_branch: BranchId,
+    /// The refusal for the repository's own merge, whose sides every mount's walk shares.
+    linked: ResolveRefusal,
+    mount_resolves: LinkedMountResolves,
+}
+
+impl LinkGroup {
+    /// The repository and state a resolve restores the file of its mount at `index` from.
+    fn target_of(
+        &self,
+        index: usize,
+        from_folder: bool,
+        repository: &Arc<RepositoryContext>,
+    ) -> (Arc<RepositoryContext>, Arc<State>) {
+        match &self.mounts[index].folder {
+            Some(folder) if from_folder => (repository.clone(), folder.clone()),
+            _ => (self.link_context.clone(), self.link_state_target.clone()),
+        }
+    }
+}
+
+/// The file `state` holds at `path`, `None` where it holds none or stages its delete.
+async fn resolved_file_at(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &RelativePath,
+) -> Result<Option<Node>, StageError> {
+    let node = state
+        .own_node_at(repository.clone(), path.as_str())
+        .await
+        .forward::<StageError>("Failed to read a resolved file")?;
+    Ok(node
+        .map(|(_, node)| node)
+        .filter(|node| node.is_file() && !node.is_staged_delete()))
+}
+
+/// Whether a resolve to `merge_parent` of the file at `user` in the working tree and `in_link` in
+/// `group`'s link restores it from `folder`, the folder the link replaced on the restored side:
+/// where the merge carried the folder's changes into the link, it is that file's side.
+///
+/// A link the merge staged without a merge of its repository holds no conflict but those the
+/// carry left. In one whose repository it merged, the carry staged this branch's side, the
+/// folder's, at each file it left in conflict, so the file the link stages differs from the
+/// folder's at a conflict of the repository's own merge. Where the two hold the same file, either
+/// restores it.
+async fn restores_from_folder(
+    group: &LinkGroup,
+    folder: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    merge_parent: MergeParent,
+    (user, in_link): (&RelativePath, &RelativePath),
+) -> Result<bool, StageError> {
+    if group.link_state_staged.parent_other().is_zero() {
+        return Ok(true);
+    }
+    if merge_parent != MergeParent::Mine {
+        return Ok(false);
+    }
+    let (staged, restored) = tokio::try_join!(
+        resolved_file_at(&group.link_context, &group.link_state_staged, in_link),
+        resolved_file_at(repository, folder, user)
+    )?;
+    Ok(Node::alike(staged.as_ref(), restored.as_ref()))
 }
 
 /// A mount of a [`LinkGroup`]'s linked repository.
 struct LinkGroupMount {
     local_node: NodeID,
-    link_path_rel: RelativePath,
-    /// The node of the group's staged state mounted at `link_path_rel`.
+    /// Where the working tree shows the group's repository through this mount.
+    mount: Mount,
+    /// The node of the group's staged state mounted at the mount.
     mounted: NodeID,
-    source_path: RelativePath,
+    /// The state of the side the resolve restores, where it holds the folder the link replaced,
+    /// whose files the resolve restores in place of the link's.
+    folder: Option<Arc<State>>,
 }
 
 /// Whether the link mounted at `mount` inside `group`'s link, which `group_mount` mounts, mounting
@@ -7439,10 +7946,9 @@ async fn nested_link_holds_a_merge(
     mount: &RelativePath,
     node_link: NodeLink,
 ) -> Result<bool, StageError> {
-    let Some(below) = mount.below(&group_mount.link_path_rel) else {
+    let Some(in_link) = group_mount.mount.source_of(mount) else {
         return Ok(false);
     };
-    let in_link = group_mount.source_path.join(below);
     let Some((local_node, link_node)) = crate::link::link_node_to(
         &group.link_state_staged,
         &group.link_context,
@@ -7491,9 +7997,11 @@ async fn nested_link_holds_a_merge(
 }
 
 /// Groups `paths`, which lie inside linked repositories, by linked repository and the revision its
-/// mounts pin, and checks each against `refusal` without staging anything. A link the merge did
-/// not merge holds nothing to resolve.
+/// mounts pin, and checks each against `refusal` without staging anything, the conflicts at link
+/// mounts inside each repository against the working tree. A link the merge did not merge holds
+/// nothing to resolve.
 async fn collect_link_groups(
+    operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     paths: Vec<LinkPath>,
@@ -7572,11 +8080,15 @@ async fn collect_link_groups(
             // source branch head ("theirs"). Non-conflicting nodes have no
             // merge flags so we stage their existing content; conflicted
             // nodes restore from the chosen parent.
+            // A link the merge staged without a merge of its repository has no second parent:
+            // its pin is its one side.
             let target_hash = match merge_parent {
-                MergeParent::Mine => link_state_staged.parent_self(),
-                MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => {
+                MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs
+                    if !link_state_staged.parent_other().is_zero() =>
+                {
                     link_state_staged.parent_other()
                 }
+                _ => link_state_staged.parent_self(),
             };
             // `link_state_current` is approximated by `parent_self` — only
             // used for `determine_merge_action` so a precise distinction
@@ -7594,6 +8106,7 @@ async fn collect_link_groups(
                 },
             )?;
 
+            let linked = ResolveRefusal::new(&link_context, &link_state_staged);
             groups.push(LinkGroup {
                 link_context,
                 mounts: Vec::new(),
@@ -7602,6 +8115,8 @@ async fn collect_link_groups(
                 link_state_current,
                 files: Vec::new(),
                 link_branch: link_ref.branch,
+                linked,
+                mount_resolves: LinkedMountResolves::default(),
             });
             groups.last_mut().expect("just pushed")
         };
@@ -7617,27 +8132,33 @@ async fn collect_link_groups(
                 .await
                 .forward::<StageError>("Failed to load the link node")?
                 .child;
-            let source_path = crate::link::link_source_path(
+            let source = crate::link::link_source_path(
                 group.link_context.clone(),
                 &group.link_state_staged,
                 mounted,
             )
             .await
             .forward::<StageError>("Failed to resolve the link source path")?;
+            // Boxed: it reads a whole side of the merge, once per mount.
+            let folder = Box::pin(refusal.folder_restored_at(merge_parent, mount)).await?;
+            let mount = Mount {
+                path: mount.clone(),
+                source,
+            };
+            group.mount_resolves.enter(&mount);
             group.mounts.push(LinkGroupMount {
                 local_node: link_ref.local_node,
-                link_path_rel: mount.clone(),
+                mount,
                 mounted,
-                source_path,
+                folder,
             });
             group.mounts.len() - 1
         };
         let group_mount = &group.mounts[mount_index];
 
         let in_group = |user: RelativePath| {
-            let below_mount =
-                RelativePath::from_str(user.below(&group_mount.link_path_rel)?).ok()?;
-            let in_link = group_mount.source_path.join(below_mount.as_str());
+            let below_mount = RelativePath::from_str(user.below(&group_mount.mount.path)?).ok()?;
+            let in_link = group_mount.mount.source.join(below_mount.as_str());
             Some((user, below_mount, in_link))
         };
         let Some((user, below_mount, in_link)) = in_group(relative_path) else {
@@ -7662,7 +8183,7 @@ async fn collect_link_groups(
             .await
             .forward::<StageError>("Failed deserializing link state node block")?;
         let node = block.node(Node::index(node_id));
-        let files = if node.is_file() {
+        let files: Vec<_> = if node.is_file() {
             if !node.is_staged_merge() {
                 emit_named_path_ignore(named.as_ref()).await;
                 lore_debug!("Ignoring invalid path, link node is not a staged merge: {user}");
@@ -7670,6 +8191,8 @@ async fn collect_link_groups(
             }
             vec![(user, below_mount, in_link)]
         } else {
+            // The conflicts at link mounts inside the repository are settled whole.
+            let linked = group.linked.shown_at(group_mount.mount.clone());
             let collected = collect_merge_paths(
                 group.link_context.clone(),
                 group.link_state_staged.clone(),
@@ -7679,7 +8202,7 @@ async fn collect_link_groups(
                     nodes: MergeNodes::Merged,
                     whole_directories: false,
                 },
-                Some(refusal.clone()),
+                Some(linked),
             )
             .await?;
             for (nested, node_link) in collected.links {
@@ -7687,12 +8210,24 @@ async fn collect_link_groups(
                     return Err(resolve_inside_nested_link(&nested));
                 }
             }
+            for shown in &collected.mounts {
+                group.mount_resolves.name(&group_mount.mount, shown);
+            }
             collected.files.into_iter().filter_map(in_group).collect()
         };
         for (user, below_mount, in_link) in files {
-            let target = match group
-                .link_state_target
-                .locate_node(group.link_context.clone(), in_link.as_str())
+            let from_folder = match &group.mounts[mount_index].folder {
+                Some(folder) => {
+                    restores_from_folder(group, folder, repository, merge_parent, (&user, &in_link))
+                        .await?
+                }
+                None => false,
+            };
+            let (target_context, target_state) =
+                group.target_of(mount_index, from_folder, repository);
+            let target_path = if from_folder { &user } else { &in_link };
+            let target = match target_state
+                .locate_node(target_context.clone(), target_path.as_str())
                 .await
             {
                 Ok(found) => match found.own_node() {
@@ -7705,9 +8240,8 @@ async fn collect_link_groups(
                 }
             };
             if target.is_valid_node_id() {
-                let target_node = group
-                    .link_state_target
-                    .node(group.link_context.clone(), target)
+                let target_node = target_state
+                    .node(target_context.clone(), target)
                     .await
                     .forward::<StageError>("Failed to read the link target node")?;
                 if let Some(refused) = refusal.restoring_file_inside_link(&target_node, &user) {
@@ -7720,9 +8254,21 @@ async fn collect_link_groups(
                 below_mount,
                 in_link,
                 target,
+                from_folder,
             });
         }
     }
+    link::try_join_links(
+        groups
+            .iter_mut()
+            .map(|group| {
+                group
+                    .mount_resolves
+                    .check(operation, &group.linked, merge_parent)
+            })
+            .collect(),
+    )
+    .await?;
     Ok(groups)
 }
 
@@ -7734,8 +8280,11 @@ fn resolve_inside_nested_link(path: &RelativePath) -> StageError {
     .into()
 }
 
-/// Stages the files of `groups` from the merge parent `merge_parent` names, then re-serializes
-/// each group's state once and pins every mount that pinned it at the result.
+/// Stages the files of `groups` from the merge parent `merge_parent` names, and settles the
+/// conflicts at link mounts inside each group's repository in its state. Then serializes each
+/// group's state once and pins every mount that pinned it at the result, realizing the result at
+/// each where a file was restored or a side replaced. Answers whether anything was staged, with
+/// the branches the links taken inside each repository need.
 async fn stage_link_groups(
     operation: Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -7743,20 +8292,25 @@ async fn stage_link_groups(
     state: Arc<State>,
     groups: Vec<LinkGroup>,
     merge_parent: MergeParent,
-) -> Result<bool, StageError> {
+) -> Result<(bool, Vec<(Arc<RepositoryContext>, MissingLinkBranches)>), StageError> {
+    let mut missing = Vec::new();
     if groups.is_empty() {
-        return Ok(false);
+        return Ok((false, missing));
     }
 
     let stats = Arc::new(StageStats::default());
 
-    for group in groups.iter().filter(|group| !group.files.is_empty()) {
+    for mut group in groups
+        .into_iter()
+        .filter(|group| !group.files.is_empty() || !group.mount_resolves.is_empty())
+    {
         for LinkFile {
             mount,
             user: mount_path,
             below_mount,
             in_link: link_relative,
             target,
+            from_folder,
         } in &group.files
         {
             let Some(staged_id) = group
@@ -7798,9 +8352,9 @@ async fn stage_link_groups(
                 .locate_node(group.link_context.clone(), link_relative.as_str())
                 .await
                 .unwrap_or_default();
-            let target_node = group
-                .link_state_target
-                .node(group.link_context.clone(), *target)
+            let (target_context, target_state) = group.target_of(*mount, *from_folder, &repository);
+            let target_node = target_state
+                .try_node(target_context.clone(), *target)
                 .await
                 .unwrap_or_default();
             let current_node = group
@@ -7838,7 +8392,7 @@ async fn stage_link_groups(
                     NodeMapping {
                         repository: group.link_context.clone(),
                         state: group.link_state_staged.clone(),
-                        path: group.mounts[*mount].link_path_rel.clone(),
+                        path: group.mounts[*mount].mount.path.clone(),
                         node: group.mounts[*mount].mounted,
                     },
                     below_mount.clone(),
@@ -7855,9 +8409,8 @@ async fn stage_link_groups(
                 continue;
             }
 
-            let target_block = group
-                .link_state_target
-                .block(group.link_context.clone(), NodeBlock::index(*target))
+            let target_block = target_state
+                .block(target_context.clone(), NodeBlock::index(*target))
                 .await
                 .forward::<StageError>("Failed deserializing link target state node block")?;
             let node_t = target_block.node(Node::index(*target));
@@ -7869,7 +8422,7 @@ async fn stage_link_groups(
                 let node_t = with_merged_mode(node_t, &node_staged);
                 let mode = node_t.mode;
                 crate::fs::realize::realize_file(
-                    group.link_context.clone(),
+                    target_context,
                     operation.clone(),
                     mount_path.clone(),
                     node_t,
@@ -7883,7 +8436,7 @@ async fn stage_link_groups(
                     NodeMapping {
                         repository: group.link_context.clone(),
                         state: group.link_state_staged.clone(),
-                        path: group.mounts[*mount].link_path_rel.clone(),
+                        path: group.mounts[*mount].mount.path.clone(),
                         node: group.mounts[*mount].mounted,
                     },
                     below_mount.clone(),
@@ -7908,25 +8461,28 @@ async fn stage_link_groups(
             }
         }
 
+        if !group.mount_resolves.is_empty() && !execution_context().globals().dry_run() {
+            let branch = link::parent_branch(&group.link_state_current, &group.link_context)
+                .await
+                .forward::<StageError>("Failed to read the linked repository's branch")?;
+            missing.extend(Box::pin(group.mount_resolves.settle(&operation, token, branch)).await?);
+        }
         let pinned = group.link_state_staged.revision();
         let new_link_sig = group
             .link_state_staged
             .serialize(group.link_context.clone(), token)
             .await
             .forward::<StageError>("Failed to serialize link state")?;
-        crate::link::repin_staged_mounts(
-            &state,
-            &repository,
-            group.link_context.id,
-            group.link_branch,
-            new_link_sig,
-            |row| row.signature == pinned,
-        )
-        .await
-        .forward::<StageError>("Failed to update link pin")?;
+        Box::pin(group.mount_resolves.repin_and_realize(
+            &operation,
+            (&repository, &state),
+            (group.link_context.id, group.link_branch),
+            (pinned, new_link_sig),
+        ))
+        .await?;
     }
 
-    Ok(true)
+    Ok((true, missing))
 }
 
 /// Stores `state` as [`store_staged_state`] does, and then creates the branches `missing`, which

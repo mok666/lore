@@ -477,25 +477,21 @@ pub trait FilesystemProvider: Send + Sync + 'static {
     /// ([`InstanceOperationImpl::holds_state`]), so a provider handing out another provider's
     /// operations answers as that provider does.
     ///
+    /// Its diff is exact, so a status on it always scans, and a stage marks what the diff finds
+    /// before it resolves its targets. A file it serves is compared by content alone, which it
+    /// answers from addresses where it can, so no file is compared with the modified time Lore
+    /// records for a working tree on a file system.
+    ///
     /// # Implementation notes
     ///
     /// - **FUSE**: true. Every change reaches the tree through the provider, which diffs the
     ///   State it serves against the tree lore names by address.
+    /// - **SWFS**: true. The mount serves the revision the instance stores, and the thaw that
+    ///   ends an operation describes what a hold changed. A file SWFS holds unchanged is compared
+    ///   by the address the served tree holds for it, and one SWFS froze by the frozen content;
+    ///   a diff of the whole tree compares only the paths its modified-file record names.
     fn holds_state(&self) -> bool {
         false
-    }
-
-    /// Whether the provider supports a sync restricted to a dependency set, which leaves what lies
-    /// outside the set as the working tree held it.
-    ///
-    /// # Implementation notes
-    ///
-    /// - **SWFS**: false. The mount serves the new revision whole, so what lies outside the set
-    ///   would have to be kept by the operation, and a scan afterwards reports it differently than
-    ///   a plain instance does.
-    /// - **FUSE**: refused through [`Self::holds_state`] instead.
-    fn supports_dependency_sync(&self) -> bool {
-        true
     }
 
     /// The content of the file at `path` in the working tree, read without going through the
@@ -1221,7 +1217,8 @@ pub struct InstanceOperationImpl {
     /// reads, which it does where the operation answers for the tree itself, rather than reading
     /// the file system.
     lists_through_operation: AtomicBool,
-    /// How many directories were listed through the operation.
+    /// How many directories were listed through the operation, for their entries or for the
+    /// spellings of a name.
     #[cfg(feature = "test-util")]
     directory_reads: std::sync::atomic::AtomicUsize,
 }
@@ -1258,7 +1255,8 @@ impl InstanceOperationImpl {
             .store(through_operation, Ordering::Release);
     }
 
-    /// How many directories were listed through the operation.
+    /// How many directories were listed through the operation, for their entries or for the
+    /// spellings of a name.
     #[cfg(feature = "test-util")]
     pub fn directory_reads(&self) -> usize {
         self.directory_reads.load(Ordering::Relaxed)
@@ -1267,11 +1265,12 @@ impl InstanceOperationImpl {
     /// The filesystem clock of `repository`'s working copy as the operation first asked for it,
     /// read then ([`crate::state::read_clock_floor`]): a file the operation reads after asking
     /// may record its time only where it is older, so no write after the read shares it. No
-    /// floor, `u64::MAX`, for a provider that holds its state: a commit there records the time of
-    /// each file it stores however recent, and a diff's comparison records against the floor the
-    /// provider reads itself (`record_local_time`).
+    /// floor, `u64::MAX`, for a provider that holds its state
+    /// ([`Self::holds_state`]): a commit there records the time of each file it stores
+    /// however recent, and a diff's comparison records against the floor the provider reads itself
+    /// (`record_local_time`).
     pub async fn clock_floor(&self, repository: &RepositoryContext) -> u64 {
-        if self.holds_state {
+        if self.holds_state() {
             return u64::MAX;
         }
         *self
@@ -1324,19 +1323,6 @@ impl InstanceOperationImpl {
         self.changed.store(true, Ordering::Release);
     }
 
-    /// Notes that a commit stored `path`, so the provider thaws it as committed once the commit
-    /// went through: SWFS holds a change to a path until a thaw names it. Counted as a change,
-    /// outside a dry run.
-    pub fn committed_path(&self, path: &RelativePath) {
-        if self.dry_run {
-            return;
-        }
-        if let StaticDispatchInstanceOperation::Swfs(this) = &self.dispatch {
-            this.committed_path(path);
-            self.record_change();
-        }
-    }
-
     /// Notes that a commit deleted the file at `path`, so the provider names it as removed once the
     /// commit went through, where SWFS lists it or a directory above it as deleted: SWFS holds
     /// the user's deletion until a thaw names the path. Counted as a change, outside a dry run.
@@ -1360,17 +1346,6 @@ impl InstanceOperationImpl {
         if let StaticDispatchInstanceOperation::Swfs(this) = &self.dispatch {
             this.committed_tree_removal(path);
             self.record_change();
-        }
-    }
-
-    /// Notes that the operation may leave changes of the revision it moves the instance to
-    /// unwritten, as a sync or clone restricted to a dependency set leaves what lies outside it.
-    /// A provider serving the revision whole, as SWFS does, then keeps what the working tree
-    /// showed where the operation wrote nothing (ADR-00034); one whose working tree holds what was
-    /// written has nothing to keep.
-    pub fn leaves_changes_unwritten(&self) {
-        if let StaticDispatchInstanceOperation::Swfs(this) = &self.dispatch {
-            this.leaves_changes_unwritten();
         }
     }
 
@@ -1427,6 +1402,12 @@ impl InstanceOperationImpl {
     /// ([`FilesystemProvider::holds_state`]).
     pub fn holds_state(&self) -> bool {
         self.holds_state
+    }
+
+    /// Whether the provider lists the directories of the revision it serves itself, as SWFS does,
+    /// so that a directory stands there whatever the operation creates or removes on disk.
+    pub fn lists_revision_directories(&self) -> bool {
+        matches!(self.dispatch, StaticDispatchInstanceOperation::Swfs(_))
     }
 
     /// Whether the operation is handed the revisions of `repository` to hold
@@ -1523,12 +1504,19 @@ impl InstanceOperationImpl {
     }
 
     /// Starts warming what `plan` names into the local store in the background, for a provider
-    /// that answers reads from a `State` snapshot; returns at once. Other providers hold every
-    /// file already and ignore it.
+    /// that holds its state; returns at once. Other providers hold every file already and ignore
+    /// it.
+    ///
+    /// # Implementation notes
+    ///
+    /// - **FUSE**: starts at the call, as the mount serves the held revision already.
+    /// - **SWFS**: starts once the operation has ended, as the thaw is what has the mount serve
+    ///   the revision, and not at all where the operation fails.
     pub fn start_prefetch(&self, plan: crate::repository::prefetch::PrefetchPlan) {
         match &self.dispatch {
             #[cfg(target_os = "linux")]
             StaticDispatchInstanceOperation::Fuse(this) => this.filesystem().start_prefetch(plan),
+            StaticDispatchInstanceOperation::Swfs(this) => this.start_prefetch(plan),
             _ => drop(plan),
         }
     }
@@ -2002,6 +1990,8 @@ impl InstanceOperation for InstanceOperationImpl {
         path: &RelativePath,
         name: &str,
     ) -> Result<Vec<String>, FsError> {
+        #[cfg(feature = "test-util")]
+        self.directory_reads.fetch_add(1, Ordering::Relaxed);
         match &self.dispatch {
             #[cfg(feature = "test-util")]
             StaticDispatchInstanceOperation::Test(this) => this.names_folding_to(path, name).await,
@@ -2341,10 +2331,12 @@ impl InstanceOperation for InstanceOperationImpl {
                 this.stored(path, address, size, mode, mtime);
             }
             // A dry run's thaw must name nothing the commit stored: the file is still the
-            // user's change.
+            // user's change. Counted as a change, so the thaw names the path whether or not the
+            // commit goes on to hand its revision over.
             StaticDispatchInstanceOperation::Swfs(this) => {
                 if !self.dry_run {
                     this.stored(path, address, size, mode, mtime);
+                    self.record_change();
                 }
             }
             #[cfg(target_os = "linux")]

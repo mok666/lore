@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lore_error_set::prelude::*;
 
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -23,9 +24,6 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::immutable;
-use crate::lore::Address;
-use crate::lore::Context;
 use crate::lore::Hash;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
@@ -38,7 +36,7 @@ use crate::repository::RepositoryContext;
 /// no extension is unmergeable.
 pub const UNMERGEABLE: &str = "unmergeable";
 
-/// Keys that cannot be modified or removed via the metadata API.
+/// Keys that cannot be added, modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
     repository::NAME,
     repository::DEFAULT_BRANCH,
@@ -47,8 +45,8 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     repository::CREATED,
 ];
 
-/// All built-in keys. These cannot be removed via clear, but `description` can be overwritten
-/// via set.
+/// All built-in keys. These cannot be removed via clear, but `description` and [`UNMERGEABLE`]
+/// can be overwritten via set.
 pub const BUILT_IN_KEYS: &[&str] = &[
     repository::NAME,
     repository::DESCRIPTION,
@@ -56,10 +54,12 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     repository::DEFAULT_BRANCH_NAME,
     repository::CREATOR,
     repository::CREATED,
+    UNMERGEABLE,
 ];
 
 #[error_set]
 pub enum RepositoryMetadataError {
+    Cancelled,
     InvalidArguments,
     Disconnected,
     NodeNotFound,
@@ -121,58 +121,12 @@ async fn fetch_metadata_hash(
         .forward_any::<RepositoryMetadataError>("loading repository metadata hash")
 }
 
-/// Collect all addresses referenced by a metadata blob: the blob itself plus any binary
-/// (Address-typed) values it contains.
-fn collect_metadata_addresses(metadata: &Metadata, metadata_hash: Hash) -> Vec<Address> {
-    let mut addresses = metadata.address_values();
-    addresses.insert(
-        0,
-        Address {
-            hash: metadata_hash,
-            context: Context::default(),
-        },
-    );
-    addresses
-}
-
-/// Query the remote server for which addresses exist, then upload any missing ones from
-/// the local immutable store. This ensures the server can read the metadata blob and all
-/// referenced binary blobs before the CAS RPC is called.
-async fn ensure_remote_blobs(
-    repo: Arc<RepositoryContext>,
-    storage: Arc<lore_transport::StorageSession>,
-    addresses: &[Address],
-) -> Result<(), RepositoryMetadataError> {
-    if addresses.is_empty() {
-        return Ok(());
-    }
-
-    let missing = immutable::missing_remote(&storage, addresses)
-        .await
-        .forward::<RepositoryMetadataError>("querying server for metadata blob existence")?;
-
-    for address in missing {
-        let (fragment, payload) =
-            immutable::load_raw_store_retry(repo.immutable_store(), repo.id, address)
-                .await
-                .forward::<RepositoryMetadataError>(
-                    "loading metadata blob from local store for upload",
-                )?;
-
-        immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
-            .await
-            .forward::<RepositoryMetadataError>("uploading metadata blob to server")?;
-    }
-
-    Ok(())
-}
-
 /// Commit an updated metadata hash pointer to the remote via compare-and-swap.
 ///
-/// Before calling the CAS RPC, queries the server to verify all referenced blobs (the
-/// metadata blob itself plus any binary Address values) exist on the server, uploading
-/// any that are missing from the local store. Then calls `RepositoryMetadataSet` which
-/// validates read-only field protection and binary blob existence before performing the CAS.
+/// Before calling the CAS RPC, uploads the metadata blob and the fragments of its binary values
+/// that the remote lacks ([`crate::metadata::upload_metadata_fragments`]). Then calls
+/// `RepositoryMetadataSet`, which validates read-only field protection and binary blob existence
+/// before performing the CAS.
 /// On success, updates the local cache.
 async fn commit_metadata_hash(
     repo: Arc<RepositoryContext>,
@@ -199,8 +153,14 @@ async fn commit_metadata_hash(
         .await
         .forward::<RepositoryMetadataError>("connecting to storage service")?;
 
-    let addresses = collect_metadata_addresses(metadata, new);
-    ensure_remote_blobs(repo.clone(), storage, &addresses).await?;
+    crate::metadata::upload_metadata_fragments::<RepositoryMetadataError>(
+        &repo,
+        storage,
+        remote.environment.max_query_batch(),
+        metadata,
+        new,
+    )
+    .await?;
 
     let repository_service = remote
         .repository()
@@ -221,6 +181,22 @@ async fn commit_metadata_hash(
     Ok(())
 }
 
+/// The repository's metadata, read as [`fetch_metadata_hash`] finds it, or `None` where the
+/// repository holds none.
+pub(crate) async fn load(
+    repo: Arc<RepositoryContext>,
+    local: bool,
+) -> Result<Option<Metadata>, RepositoryMetadataError> {
+    let hash = fetch_metadata_hash(repo.clone(), local).await?;
+    if hash.is_zero() {
+        return Ok(None);
+    }
+    Metadata::deserialize(repo, hash)
+        .await
+        .forward::<RepositoryMetadataError>("deserializing repository metadata")
+        .map(Some)
+}
+
 /// Retrieve repository metadata. If `key` is provided, emits only that key's value. If `key`
 /// is `None`, emits all metadata entries.
 ///
@@ -230,14 +206,9 @@ pub(crate) async fn get(
     key: Option<&str>,
     local: bool,
 ) -> Result<(), RepositoryMetadataError> {
-    let hash = fetch_metadata_hash(repo.clone(), local).await?;
-    if hash.is_zero() {
+    let Some(metadata) = load(repo, local).await? else {
         return Ok(());
-    }
-
-    let metadata = Metadata::deserialize(repo, hash)
-        .await
-        .forward::<RepositoryMetadataError>("deserializing repository metadata")?;
+    };
 
     if let Some(key) = key {
         event::metadata::send_keyed(&metadata, key);

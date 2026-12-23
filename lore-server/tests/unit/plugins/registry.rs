@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -23,8 +24,15 @@ use lore_revision::cluster::topology::Topology;
 use lore_revision::lock::LockError;
 use lore_revision::lock::LockQuery;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::CausalLockStore;
+use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_server::lock::causal::CausalStore;
+use lore_server::lock::causal::LocalCausalLockStore;
 use lore_server::plugins::registry::*;
 use lore_server::plugins::traits::ImmutableStorePluginFactory;
 use lore_server::plugins::traits::LockStorePluginFactory;
@@ -33,6 +41,7 @@ use lore_server::plugins::traits::NotificationPlugin;
 use lore_server::plugins::traits::NotificationPluginContext;
 use lore_server::plugins::traits::NotificationPluginFactory;
 use lore_server::plugins::traits::PluginError;
+use lore_server::plugins::traits::TopologyPluginContext;
 use lore_server::plugins::traits::TopologyPluginFactory;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
@@ -426,6 +435,14 @@ impl lore_revision::notification::NotificationSender for MockNotificationSender 
         _ip_addr: Option<String>,
     ) {
     }
+    async fn repository_renamed(
+        &self,
+        _repository: RepositoryId,
+        _name: &str,
+        _previous_name: &str,
+        _user_id: &str,
+    ) {
+    }
 }
 
 #[async_trait]
@@ -574,7 +591,11 @@ impl TopologyPluginFactory for MockTopologyFactory {
         Ok(())
     }
 
-    fn create(&self, config: &toml::Value) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
+    fn create(
+        &self,
+        config: &toml::Value,
+        _context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
         if self.should_fail_config {
             return Err(PluginConfigError {
                 plugin_name: self.name.to_string(),
@@ -601,6 +622,15 @@ struct MockLockStoreFactory {
     name: &'static str,
     should_fail_config: bool,
     should_fail_init: bool,
+    causal: MockCausal,
+}
+
+/// What [`MockLockStoreFactory::create_causal`] answers.
+#[derive(Clone, Copy)]
+enum MockCausal {
+    None,
+    Store,
+    Error,
 }
 
 impl MockLockStoreFactory {
@@ -609,7 +639,13 @@ impl MockLockStoreFactory {
             name,
             should_fail_config: false,
             should_fail_init: false,
+            causal: MockCausal::None,
         }
+    }
+
+    fn with_causal(mut self, causal: MockCausal) -> Self {
+        self.causal = causal;
+        self
     }
 
     fn with_config_error(mut self) -> Self {
@@ -651,6 +687,25 @@ impl LockStorePluginFactory for MockLockStoreFactory {
             .into());
         }
         Ok(Arc::new(MockLockStore))
+    }
+
+    fn create_causal(
+        &self,
+        _config: &toml::Value,
+    ) -> Result<Option<Arc<dyn CausalLockStore>>, PluginError> {
+        match self.causal {
+            MockCausal::None => Ok(None),
+            MockCausal::Store => Ok(Some(Arc::new(LocalCausalLockStore::new(
+                Lease::default(),
+                Clock::system(),
+                CausalLockMetrics::new(&CausalLockInstrumentProvider),
+            )))),
+            MockCausal::Error => Err(PluginInitError {
+                plugin_name: self.name.to_string(),
+                message: "Failed to initialize the causal store".to_string(),
+            }
+            .into()),
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -915,7 +970,7 @@ fn test_create_topology_success() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("test")));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
     assert!(result.is_ok());
 }
 
@@ -925,7 +980,7 @@ fn test_create_topology_not_found() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("other")));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("missing", &config);
+    let result = registry.create_topology("missing", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -943,7 +998,7 @@ fn test_create_topology_config_error() {
     ));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -960,7 +1015,7 @@ fn test_create_topology_init_error() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("test").with_init_error()));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -1328,4 +1383,102 @@ async fn test_notification_output_with_background_task_completes() {
 
     // Verify the sender is still valid
     assert_eq!(Arc::strong_count(&output.sender), 1);
+}
+
+fn topology_context() -> TopologyPluginContext {
+    TopologyPluginContext {
+        self_address: "10.0.0.5:41340".parse().expect("valid self address"),
+    }
+}
+
+fn lock_store_settings(mode: &str) -> lore_server::settings::LockStoreSettings {
+    lore_server::settings::LockStoreSettings {
+        mode: mode.to_string(),
+    }
+}
+
+#[test]
+fn the_local_lock_store_mode_builds_a_causal_lock_store() {
+    let stores = lore_server::server::configure_lock_stores(
+        &PluginRegistry::new(),
+        Some(&lock_store_settings("local")),
+        &HashMap::new(),
+    )
+    .unwrap();
+
+    assert!(stores.legacy.is_some());
+    assert!(matches!(stores.causal, Some(CausalStore::Local(_))));
+}
+
+#[test]
+fn the_none_lock_store_mode_builds_no_lock_store() {
+    let stores = lore_server::server::configure_lock_stores(
+        &PluginRegistry::new(),
+        Some(&lock_store_settings("none")),
+        &HashMap::new(),
+    )
+    .unwrap();
+
+    assert!(stores.legacy.is_none());
+    assert!(stores.causal.is_none());
+}
+
+#[test]
+fn a_lock_store_plugin_without_a_causal_store_builds_none() {
+    let mut registry = PluginRegistry::new();
+    registry.register_lock_store_plugin(Box::new(MockLockStoreFactory::new("mock")));
+
+    let stores = lore_server::server::configure_lock_stores(
+        &registry,
+        Some(&lock_store_settings("mock")),
+        &HashMap::new(),
+    )
+    .unwrap();
+
+    assert!(stores.legacy.is_some());
+    assert!(stores.causal.is_none());
+}
+
+#[test]
+fn a_lock_store_plugin_with_a_causal_store_builds_it_as_the_plugins() {
+    let mut registry = PluginRegistry::new();
+    registry.register_lock_store_plugin(Box::new(
+        MockLockStoreFactory::new("mock").with_causal(MockCausal::Store),
+    ));
+
+    let stores = lore_server::server::configure_lock_stores(
+        &registry,
+        Some(&lock_store_settings("mock")),
+        &HashMap::new(),
+    )
+    .unwrap();
+
+    assert!(stores.legacy.is_some());
+    assert!(matches!(stores.causal, Some(CausalStore::Plugin(_))));
+}
+
+#[test]
+fn a_lock_store_plugin_whose_causal_store_fails_fails_the_lock_stores() {
+    let mut registry = PluginRegistry::new();
+    registry.register_lock_store_plugin(Box::new(
+        MockLockStoreFactory::new("mock").with_causal(MockCausal::Error),
+    ));
+
+    let stores = lore_server::server::configure_lock_stores(
+        &registry,
+        Some(&lock_store_settings("mock")),
+        &HashMap::new(),
+    );
+
+    assert!(stores.is_err());
+}
+
+#[test]
+fn creating_the_causal_store_of_an_unregistered_plugin_fails_as_not_found() {
+    let registry = PluginRegistry::new();
+
+    let result =
+        registry.create_causal_lock_store("missing", &toml::Value::Table(Default::default()));
+
+    assert!(result.err().expect("should fail").is_plugin_not_found());
 }

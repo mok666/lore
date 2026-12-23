@@ -34,17 +34,39 @@ mod discard;
 mod dump;
 mod found;
 mod hierarchy_walk;
+mod introduced_names;
 mod link_target;
+mod lookup_index;
 mod namespace;
 mod pending;
 mod relocate;
 mod reparent;
+mod repository_tests;
 mod save;
 mod scoped_diff;
 mod served;
 mod stream;
 mod sweep;
 mod unserved;
+
+/// A staged state is staged on the revision it takes as its first parent, or as the second parent
+/// of a merge reconciling divergent history, and on no other.
+#[test]
+fn a_state_is_staged_on_its_first_parent_or_the_revision_a_divergent_merge_reconciles() {
+    let (current, other) = (Hash::from([1; 32]), Hash::from([2; 32]));
+    let staged = lore_revision::state::State::new();
+    staged.set_parent_self(current);
+    let divergent = lore_revision::state::State::new();
+    divergent.set_merge();
+    divergent.set_parent_self(other);
+    divergent.set_parent_other(current);
+    let stale = lore_revision::state::State::new();
+    stale.set_parent_self(other);
+
+    assert!(staged.is_staged_on(current));
+    assert!(divergent.is_staged_on(current));
+    assert!(!stale.is_staged_on(current));
+}
 
 /// Each action the walk settles on records a dirty flag and the staged flag standing
 /// for the same change.
@@ -227,12 +249,13 @@ async fn null_repository_excluding(globs: &[&str]) -> Arc<RepositoryContext> {
     null_repository_filtering(globs, &[]).await
 }
 
-/// [`null_repository`] whose view excludes `globs`.
-async fn null_repository_viewing(globs: &[&str]) -> Arc<RepositoryContext> {
+/// [`null_repository`] whose view excludes `globs`, and re-includes those starting with `!`.
+pub(crate) async fn null_repository_viewing(globs: &[&str]) -> Arc<RepositoryContext> {
     null_repository_filtering(&[], globs).await
 }
 
-/// [`null_repository`] whose ignore filter excludes `ignore` and whose view excludes `view`.
+/// [`null_repository`] whose ignore filter excludes `ignore` and whose view excludes `view`, each
+/// re-including the globs starting with `!`.
 async fn null_repository_filtering(ignore: &[&str], view: &[&str]) -> Arc<RepositoryContext> {
     let immutable_store = lore_storage::local::immutable_store::create(
         None::<&str>,
@@ -250,20 +273,12 @@ async fn null_repository_filtering(ignore: &[&str], view: &[&str]) -> Arc<Reposi
     .await
     .expect("in-memory mutable store");
 
-    let mut filter = lore_revision::filter::Filter::default();
-    for glob in ignore {
-        filter.ignore.add_exclusion(glob).expect("ignore exclusion");
-    }
-    for glob in view {
-        filter.view.add_exclusion(glob).expect("view exclusion");
-    }
-
     let mut context = RepositoryContext::new_null_context(
         immutable_store,
         mutable_store,
         allow_all_repositories(),
     );
-    context.filter = Arc::new(filter);
+    context.filter = Arc::new(crate::helper::test_filter(ignore, view));
     Arc::new(context)
 }
 
@@ -302,6 +317,20 @@ pub(crate) fn file(name: &str) -> Node {
     Node {
         flags: NodeFlags::File.bits(),
         name_hash: hash::hash_string(name),
+        ..Default::default()
+    }
+}
+
+/// A link named `name` pinned at `revision`, exposing node `child` of the linked State.
+pub(crate) fn link(name: &str, revision: u8, child: NodeID) -> Node {
+    Node {
+        flags: NodeFlags::Link.bits(),
+        name_hash: hash::hash_string(name),
+        address: Address {
+            hash: Hash::from([revision; 32]),
+            ..Address::default()
+        },
+        child,
         ..Default::default()
     }
 }
@@ -467,7 +496,7 @@ pub(crate) struct HoldingStore {
 }
 
 /// A store over `backing`'s holding nothing yet, and a repository reading through it.
-async fn holding_repository(
+pub(crate) async fn holding_repository(
     backing: &Arc<RepositoryContext>,
 ) -> (Arc<HoldingStore>, Arc<RepositoryContext>) {
     let (store, repository) = holding_context(backing).await;
@@ -538,15 +567,15 @@ impl HoldingStore {
         Some(error.clone())
     }
 
-    fn gets(&self) -> usize {
+    pub(crate) fn gets(&self) -> usize {
         self.gets.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn hold(&self, hash: Hash) {
+    pub(crate) fn hold(&self, hash: Hash) {
         self.held.lock().expect("held hashes").push(hash);
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.held.lock().expect("held hashes").clear();
         self.released.notify_waiters();
     }
@@ -1268,14 +1297,7 @@ async fn a_find_through_blocks_in_memory_counts_its_steps() {
 
 /// `find`'s answer, with the allocations it makes on this thread.
 async fn counting_allocations<T>(find: impl std::future::Future<Output = T>) -> (T, u64) {
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _stop = StopCounting;
+    let _counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let answer = find.await;
     (
@@ -1515,9 +1537,13 @@ async fn a_file_written_after_the_time_before_the_next_write_carries_a_later_tim
     );
 }
 
-/// A file written right after [`wait_until_settled`] returns for the time the filesystem stamped
-/// a file with carries a later time. Each round can write within the millisecond of the stamp.
-/// The probe directory is in no working tree and holds nothing afterward.
+/// A file written right after [`wait_until_settled`] reports settled for the time the filesystem
+/// stamped a file with carries a later time. Each round can write within the millisecond of the
+/// stamp. The probe directory is in no working tree and holds nothing afterward.
+///
+/// The wait gives up at its limit, which a loaded machine or a clock tick longer than the limit
+/// reaches, so a round waits again until the wait reports settled. No filesystem the tests run on
+/// keeps a tick longer than 2 s, so a round that has not settled in 60 s is a fault.
 #[tokio::test]
 async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     let dir = lore_base::test_util::TempDir::new("lore-state-test-");
@@ -1539,11 +1565,18 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     };
     for round in 0..64u8 {
         let stamped = written(round).await;
-        wait_until_settled(&probe, stamped).await;
+        let mut waits = 1u32;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !wait_until_settled(&probe, stamped).await {
+                waits += 1;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: not settled past {stamped} in 60 s"));
         let after = written(round).await;
         assert!(
             after > stamped,
-            "round {round}: written at {after}, settled past {stamped}"
+            "round {round}: written at {after}, settled past {stamped} after {waits} waits"
         );
     }
     assert_eq!(
@@ -1553,6 +1586,31 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
         0,
         "the probe is removed"
     );
+}
+
+/// A wait the limit ends, for a time the filesystem never stamps past, reports it did not settle
+/// and leaves no probe behind. Each round can reach the limit with a probe in flight.
+#[tokio::test]
+async fn a_wait_that_does_not_settle_removes_its_probe() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-");
+    let probe = dir.child("probe");
+    lore_io::IoDriver::global()
+        .create_dir_all(&probe)
+        .await
+        .expect("create the probe directory");
+    for round in 0..64u8 {
+        assert!(
+            !wait_until_settled(&probe, u64::MAX).await,
+            "round {round}: settled past the last time"
+        );
+        assert_eq!(
+            std::fs::read_dir(&probe)
+                .expect("list the probe directory")
+                .count(),
+            0,
+            "round {round}: the probe is removed"
+        );
+    }
 }
 
 /// A directory that cannot be stamped, or none, gives the process clock.
@@ -1920,6 +1978,21 @@ async fn add_dirty_node(
         .expect("adding a node to the walked tree")
 }
 
+/// Adds `parent`'s child as [`add_dirty_node`] does, then names it empty in place, past the store
+/// rules, as a name table written before they refused an empty name holds it.
+async fn add_unnamed_dirty_node(
+    state: &State,
+    repository: Arc<RepositoryContext>,
+    parent: NodeID,
+    flags: NodeFlags,
+) -> NodeID {
+    let added = add_dirty_node(state, repository.clone(), parent, "unnamed", flags).await;
+    state
+        .plant_node_name_for_tests(repository, added, b"")
+        .await;
+    added
+}
+
 /// The dirty paths of the whole tree, sorted, so the assertions do not depend
 /// on the order the sibling chain happens to hold.
 async fn walk_dirty_paths(
@@ -1932,14 +2005,11 @@ async fn walk_dirty_paths(
     collected
 }
 
-/// An empty name on a directory, which is descended, so the name is taken off
-/// where its level ends rather than where the loop body does.
-///
-/// The directory appended nothing, so its level must take nothing off. A level
-/// that popped unconditionally would remove its parent's own last component,
-/// and the sibling walked next would be named against the wrong parent.
+/// A dirty directory whose stored name is empty, holding a dirty file, is skipped with what it
+/// holds, as the read path refuses the name, and the sibling walked after it is named under their
+/// parent.
 #[tokio::test]
-async fn an_empty_directory_name_leaves_its_parent_on_the_path() {
+async fn a_dirty_walk_skips_a_directory_with_an_empty_name() {
     let repository = null_repository().await;
     let state = State::new();
 
@@ -1954,13 +2024,13 @@ async fn an_empty_directory_name_leaves_its_parent_on_the_path() {
     .await;
     // Added first so the prepending chain walks it last, after the empty name.
     add_dirty_node(&state, repository.clone(), outer, "after.txt", file).await;
-    let unnamed = add_dirty_node(&state, repository.clone(), outer, "", NodeFlags::Dirty).await;
+    let unnamed = add_unnamed_dirty_node(&state, repository.clone(), outer, NodeFlags::Dirty).await;
     add_dirty_node(&state, repository.clone(), unnamed, "inner.txt", file).await;
 
     assert_eq!(
         walk_dirty_paths_in_order(state, repository, DirtyWalkOptions::default()).await,
-        vec!["outer/inner.txt", "outer/after.txt"],
-        "the sibling after an empty-named directory keeps its parent's prefix"
+        vec!["outer/after.txt"],
+        "nothing below the empty name is recorded, and the sibling keeps its parent's prefix"
     );
 }
 
@@ -2906,12 +2976,10 @@ async fn siblings_after_a_filtered_node_keep_their_own_prefix() {
     );
 }
 
-/// A node whose name is empty names its parent, since
-/// [`RelativePathBuf::push`] ignores an empty component. The sibling after it
-/// is still named against the parent, so nothing was taken off for a
-/// component that was never appended.
+/// A dirty file whose stored name is empty is skipped, as the read path refuses the name, and is
+/// not recorded as its parent's path; its sibling is recorded.
 #[tokio::test]
-async fn an_empty_node_name_names_its_parent() {
+async fn a_dirty_walk_skips_a_file_with_an_empty_name() {
     let repository = null_repository().await;
     let state = State::new();
 
@@ -2925,11 +2993,11 @@ async fn an_empty_node_name_names_its_parent() {
     )
     .await;
     add_dirty_node(&state, repository.clone(), outer, "x.txt", file).await;
-    add_dirty_node(&state, repository.clone(), outer, "", file).await;
+    add_unnamed_dirty_node(&state, repository.clone(), outer, file).await;
 
     assert_eq!(
         walk_dirty_paths(state, repository, DirtyWalkOptions::default()).await,
-        vec!["outer", "outer/x.txt"],
+        vec!["outer/x.txt"],
     );
 }
 
@@ -3739,7 +3807,7 @@ async fn a_hierarchy_leaves_out_a_child_whose_name_the_read_path_refuses() {
         let mut writer = block.write_for_tests();
         let node = *writer.node(Node::index(planted));
         let (offset, length) = writer
-            .node_name_store_unchecked(".URC", node.name_offset, node.name_length)
+            .node_name_store_unchecked(b".URC", node.name_offset, node.name_length)
             .expect("the unchecked store takes the name");
         let node = writer.node(Node::index(planted));
         node.name_hash = hash::hash_string(".URC");
@@ -3763,9 +3831,9 @@ async fn a_hierarchy_leaves_out_a_child_whose_name_the_read_path_refuses() {
     }
 }
 
-/// A child the filter excludes, and a directory with an empty name, leave the walk's path as
-/// their parent's, so the siblings after them are named under it. The unnamed directory is
-/// named as its parent, which it appends nothing to.
+/// A child the filter excludes, and a directory whose stored name is empty, which the read path
+/// refuses, are left out with everything below them, and leave the walk's path as their parent's,
+/// so the siblings after them are named under it.
 #[tokio::test]
 async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_parent() {
     let repository = null_repository_excluding(&["skipped"]).await;
@@ -3774,7 +3842,7 @@ async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_paren
 
     let top = add_dirty_node(&tree, repository.clone(), ROOT_NODE, "top", directory).await;
     add_dirty_node(&tree, repository.clone(), top, "last.txt", NodeFlags::File).await;
-    let unnamed = add_dirty_node(&tree, repository.clone(), top, "", directory).await;
+    let unnamed = add_unnamed_dirty_node(&tree, repository.clone(), top, directory).await;
     add_dirty_node(
         &tree,
         repository.clone(),
@@ -3801,16 +3869,10 @@ async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_paren
     )
     .await;
 
-    let expected: Vec<_> = [
-        "top",
-        "top/middle.txt",
-        "top",
-        "top/inner.txt",
-        "top/last.txt",
-    ]
-    .iter()
-    .map(|path| (FileAction::Add, path.to_string()))
-    .collect();
+    let expected: Vec<_> = ["top", "top/middle.txt", "top/last.txt"]
+        .iter()
+        .map(|path| (FileAction::Add, path.to_string()))
+        .collect();
     assert_emitted_parents_first(
         diff_in_order(repository, State::new(), tree).await,
         &expected,
@@ -5366,6 +5428,71 @@ async fn a_staged_save_refuses_mounts_of_a_repository_on_different_branches_or_f
                 .await
                 .expect_err("the mounts carry other flags");
             assert!(refused.is_link_pins_diverge(), "{refused:?}");
+        })
+        .await;
+}
+
+/// A fragment collection refuses a revision whose metadata holds a key twice, under a known type
+/// tag or one no build knows, whether it keeps every fragment or only those not stored durably,
+/// and collects the revision once the metadata holds each key once.
+#[tokio::test]
+async fn a_collection_refuses_revision_metadata_holding_a_key_twice() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            use lore_revision::metadata::Metadata;
+            use lore_revision::metadata::MetadataType;
+            use lore_revision::util::request_tracker::StoreRequestTracker;
+
+            use crate::helper::in_memory;
+
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let parent = State::new();
+            parent
+                .serialize(repository.clone(), &in_memory::token())
+                .await
+                .expect("saving the parent");
+            let collect = async |metadata: &Metadata, ignore_durably_stored: bool| {
+                let state = State::new();
+                state.set_metadata_hash(
+                    metadata
+                        .serialize(repository.clone())
+                        .await
+                        .expect("saving the metadata"),
+                );
+                state
+                    .serialize(repository.clone(), &in_memory::token())
+                    .await
+                    .expect("saving the revision");
+                collect_new_fragments(
+                    repository.clone(),
+                    parent.clone(),
+                    state,
+                    ignore_durably_stored,
+                    Arc::new(StoreRequestTracker::default()),
+                )
+                .await
+            };
+
+            let mut single = Metadata::new();
+            single.set_string("custom", "a").expect("setting the key");
+            for ignore_durably_stored in [false, true] {
+                collect(&single, ignore_durably_stored)
+                    .await
+                    .expect("metadata holding each key once is collected");
+                for tag in [MetadataType::String as u32, 99] {
+                    let mut doubled = single.clone();
+                    doubled.append_raw_entry(b"custom", b"b", tag);
+                    let refused = collect(&doubled, ignore_durably_stored)
+                        .await
+                        .expect_err("metadata holding a key twice is refused");
+                    assert!(
+                        refused.is_invalid_arguments(),
+                        "tag {tag}, ignoring stored {ignore_durably_stored}: {refused:?}"
+                    );
+                }
+            }
         })
         .await;
 }

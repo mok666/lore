@@ -75,6 +75,7 @@ use crate::state::Return;
 use crate::state::ReturnOptions;
 use crate::state::State;
 use crate::state::StateNodeChildrenIterator;
+use crate::state::os_diff::holds_tree_spelling;
 use crate::state::recorded_time_matches;
 use crate::util::path::RelativePath;
 
@@ -1113,9 +1114,17 @@ async fn dirty_resolved_path<C: FileCheck>(
 ) -> Result<(), DirtyError> {
     let mut nodes = base;
     let mut remaining = names.clone();
+    let mut beside = false;
     while !remaining.is_empty() {
         let name_hash = crate::hash::hash_string(remaining.pop_root());
         nodes = nodes.child(walk, name_hash).await;
+        if !beside
+            && walk.mount.is_none()
+            && walk.operation.is_some()
+            && nodes.staged.is_valid_node_id()
+        {
+            beside = spelled_beside_tree(walk, nodes.staged, path, &remaining).await?;
+        }
         if !remaining.is_empty()
             && let Some(&reference) = walk.link_reference(nodes.staged)
             && let Some(link) = staged_node(walk, nodes).await
@@ -1128,6 +1137,10 @@ async fn dirty_resolved_path<C: FileCheck>(
             ))
             .await;
         }
+    }
+
+    if beside && nodes.staged.is_valid_node_id() {
+        return Box::pin(scan_named_beside(walk, path)).await;
     }
 
     if pruned && !tracks(walk, nodes, None).await? {
@@ -1211,6 +1224,77 @@ async fn dirty_resolved_path<C: FileCheck>(
         }
     };
     marking.await.map(drop)
+}
+
+/// Whether the last component of `path` before `remaining`, the components of a path of the
+/// working tree a walk with no mount has yet to resolve, which `node` of the staged tree stands
+/// for, is spelled other than the node's name while the working tree holds the node's spelling
+/// beside it ([`holds_tree_spelling`]). Compares the name, which copies nothing, and reads the
+/// directory holding the component only where it is spelled otherwise.
+async fn spelled_beside_tree(
+    walk: &DirtyWalk,
+    node: NodeID,
+    path: &RelativePath,
+    remaining: &RelativePath,
+) -> Result<bool, DirtyError> {
+    let resolved = match remaining.len() {
+        0 => path.as_str(),
+        rest => &path.as_str()[..path.len() - rest - 1],
+    };
+    let (parent, name) = resolved.rsplit_once('/').unwrap_or(("", resolved));
+    if walk
+        .state_staged
+        .node_name_is(walk.repository.clone(), node, name)
+        .await
+        .forward::<DirtyError>("Failed to read the name of a node")?
+    {
+        return Ok(false);
+    }
+    Box::pin(holds_tree_spelling(
+        walk.operation()?,
+        &walk.state_staged,
+        &walk.repository,
+        node,
+        parent,
+        name,
+    ))
+    .await
+    .forward::<DirtyError>("Failed to read the spellings of a path")
+}
+
+/// Marks `path`, a path a caller names in another spelling than the tree's while the working
+/// tree holds the tree's spelling beside it, as a status scan of the path marks it: what the
+/// other spelling holds below the tracked node, the tracked entry left as it is. Reading the
+/// content where marking alone reads none, only for such a path. The scan reads the directory
+/// holding the component spelled otherwise for the spellings it holds once more, as a status scan
+/// of the path does, so the directory is read twice: only such a path pays the second read.
+///
+/// A cold path, boxed by its caller: only a named path in another spelling reaches it.
+async fn scan_named_beside(walk: &DirtyWalk, path: &RelativePath) -> Result<(), DirtyError> {
+    let mut changes = crate::state::diff_filesystem_queuing(
+        walk.operation()?,
+        crate::fs::filesystem_provider::FilesystemDiffTree {
+            repository: walk.repository.clone(),
+            state: walk.state_staged.clone(),
+        },
+        crate::fs::filesystem_provider::FilesystemDiffTree {
+            repository: walk.repository.clone(),
+            state: walk.state_current.clone(),
+        },
+        Some(path.clone()),
+        FilterMode::Full,
+        crate::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
+        Arc::new(Vec::new()),
+        None,
+    )
+    .await
+    .forward::<DirtyError>("Failed to scan a path in another spelling")?;
+    while changes.next().await.is_some() {}
+    changes
+        .finish()
+        .await
+        .forward::<DirtyError>("Failed to scan a path in another spelling")?;
+    Ok(())
 }
 
 /// Whether either tree holds a node where `nodes` names one.
@@ -1566,7 +1650,15 @@ async fn replace_file_on_chain(
         "",
     );
     lore_trace!("Dirty delete of a file a directory replaced: {file_path}");
-    dirty_delete_node(walk, file, &file_path, false, &mut String::new()).await?;
+    dirty_delete_node(
+        walk,
+        file,
+        &file_path,
+        false,
+        FilterStates::ROOT,
+        &mut String::new(),
+    )
+    .await?;
     let directory = dirty_add_directory(walk, parent, file_path.name(), file_path.as_str()).await?;
     ensure_dirty_parent_dirs(
         &walk.repository,
@@ -2308,8 +2400,8 @@ async fn clear_mark(
 /// holds it, the node keeps its move, for the commit to return it once the place frees
 /// ([`State::node_return_unstaged_move`]). `name` is a buffer the walk keeps across nodes.
 ///
-/// A directory below, and with `absent` the node itself, that the view excludes
-/// ([`FilterStates::creates_directory`]) stands in the working tree only for what is placed below
+/// A directory below, and with `absent` the node itself, that the view does not create for itself
+/// ([`Filter::creates_directory`]) stands in the working tree only for what is placed below
 /// it, so it is marked only where something below it is.
 async fn dirty_delete(
     walk: &DirtyWalk,
@@ -2319,8 +2411,7 @@ async fn dirty_delete(
     name: &mut String,
     absent: bool,
 ) -> Result<(), DirtyError> {
-    let uncreated = absent && !states.creates_directory();
-    if let (_, Some(below)) = dirty_delete_node(walk, node_id, path, uncreated, name).await? {
+    if let (_, Some(below)) = dirty_delete_node(walk, node_id, path, absent, states, name).await? {
         dirty_delete_below(walk, below, path, states, name).await?;
     }
     Ok(())
@@ -2339,14 +2430,17 @@ struct DeletedDirectory {
 /// [`dirty_delete`] of `node_id`, which stands at `path`, without its children: answers whether the
 /// node is marked, or was already, and the directory to walk below where it holds children to mark.
 ///
-/// With `uncreated`, the working tree lacks the node and the view excludes it
-/// ([`FilterStates::creates_directory`]): such a directory is not marked, and one holding children
-/// is answered deferred, for its walk to mark once it marks something below it.
+/// Where the working tree lacks the node (`absent`) and the view, which answers `states` there,
+/// does not create it for itself ([`Filter::creates_directory`]), a directory is not marked,
+/// and one holding children is answered deferred, for its walk to mark once it marks something
+/// below it, unless the view hides everything below it ([`Filter::view_hides_below`]), so nothing
+/// below it can be marked and its children aren't read. `states` is read only where `absent`.
 async fn dirty_delete_node(
     walk: &DirtyWalk,
     node_id: NodeID,
     path: &RelativePath,
-    uncreated: bool,
+    absent: bool,
+    states: FilterStates,
     name: &mut String,
 ) -> Result<(bool, Option<DeletedDirectory>), DirtyError> {
     let DirtyWalk {
@@ -2387,7 +2481,16 @@ async fn dirty_delete_node(
         Box::pin(discard_dirty_add(walk, added, false, name)).await?;
         return Ok((false, None));
     }
-    if !moved && is_directory && uncreated {
+    if !moved
+        && is_directory
+        && absent
+        && !repository
+            .filter
+            .creates_directory(states, path, first_child.is_none())
+    {
+        if repository.filter.view_hides_below(states, path) {
+            return Ok((false, None));
+        }
         return Ok((
             false,
             first_child.map(|first_child| DeletedDirectory {
@@ -2497,20 +2600,15 @@ fn dirty_delete_below<'a>(
                 );
                 continue;
             }
-            marked |= match dirty_delete_node(
-                walk,
-                child_node_id,
-                &child_path,
-                !child_states.creates_directory(),
-                name,
-            )
-            .await?
-            {
-                (_, Some(below)) => {
-                    dirty_delete_below(walk, below, &child_path, child_states, name).await?
-                }
-                (child_marked, None) => child_marked,
-            };
+            marked |=
+                match dirty_delete_node(walk, child_node_id, &child_path, true, child_states, name)
+                    .await?
+                {
+                    (_, Some(below)) => {
+                        dirty_delete_below(walk, below, &child_path, child_states, name).await?
+                    }
+                    (child_marked, None) => child_marked,
+                };
         }
         if !deleted.deferred {
             return Ok(true);

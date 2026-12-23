@@ -8,6 +8,7 @@
 //! a failed condition, and a cancelled transaction's reasons — travel with it.
 use std::fmt;
 
+use bytes::Bytes;
 use http::StatusCode;
 
 use crate::aws::item::ByteStr;
@@ -72,17 +73,93 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// Extra detail carried on the error bodies that callers read rather than just report.
-///
-/// The item is boxed: an [`Item`] holds four attributes inline, and an error that carries none —
-/// which is almost all of them — should not pay for the space.
 #[derive(Debug, Default, PartialEq)]
 pub enum ErrorPayload {
     #[default]
     None,
     /// `ReturnValuesOnConditionCheckFailure=ALL_OLD` puts the losing row on the error.
-    Item(Box<Item>),
+    Item(RefusedItem),
     /// A cancelled transaction says why, per item, in request order.
     CancellationReasons(Vec<CancellationReason>),
+    /// The first throttling reason reported by the service that this build recognises.
+    ThrottlingReason(ThrottlingReason),
+}
+
+/// The row a refused conditional write handed back, still encoded in the error body it came in.
+///
+/// Holding the body shares its buffer, so a refusal costs no allocation until its row is decoded,
+/// and the caller decodes only the attributes it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedItem(pub(crate) Bytes);
+
+/// Declare [`ThrottlingReason`] from one list of variants, each named as the service spells it, so
+/// the parser and the metric label cannot disagree about which reasons exist.
+macro_rules! throttling_reasons {
+    ($($variant:ident),+ $(,)?) => {
+        /// Why `DynamoDB` throttled a request: which limit, on reads or writes, of the table or an
+        /// index.
+        ///
+        /// The service sends the reason as a string. Matching this string without storing it keeps
+        /// the throttle allocation-free and provides a metric label from a fixed set rather than one
+        /// chosen by the service.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ThrottlingReason {
+            $($variant,)+
+        }
+
+        impl ThrottlingReason {
+            const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// The reason's name as the service spells it.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)+
+                }
+            }
+        }
+    };
+}
+
+throttling_reasons!(
+    TableReadProvisionedThroughputExceeded,
+    TableReadKeyRangeThroughputExceeded,
+    TableReadMaxOnDemandThroughputExceeded,
+    TableReadAccountLimitExceeded,
+    TableWriteProvisionedThroughputExceeded,
+    TableWriteKeyRangeThroughputExceeded,
+    TableWriteMaxOnDemandThroughputExceeded,
+    TableWriteAccountLimitExceeded,
+    IndexReadProvisionedThroughputExceeded,
+    IndexReadKeyRangeThroughputExceeded,
+    IndexReadMaxOnDemandThroughputExceeded,
+    IndexReadAccountLimitExceeded,
+    IndexWriteProvisionedThroughputExceeded,
+    IndexWriteKeyRangeThroughputExceeded,
+    IndexWriteMaxOnDemandThroughputExceeded,
+    IndexWriteAccountLimitExceeded,
+);
+
+impl ThrottlingReason {
+    /// The reason identified by the service string `name`, or `None` if this build doesn't recognise
+    /// it.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|reason| reason.as_str() == name)
+    }
+
+    /// Whether this is the per-partition limit that `DynamoDB` applies to a table or index. Requests
+    /// for a single partition key can reach this limit on their own.
+    pub fn is_key_range(self) -> bool {
+        matches!(
+            self,
+            Self::TableReadKeyRangeThroughputExceeded
+                | Self::TableWriteKeyRangeThroughputExceeded
+                | Self::IndexReadKeyRangeThroughputExceeded
+                | Self::IndexWriteKeyRangeThroughputExceeded
+        )
+    }
 }
 
 /// Why one item in a transaction did not apply.
@@ -247,7 +324,7 @@ impl<E: ServiceErrorCode> ServiceError<E> {
     }
 
     /// The item a failed conditional write returned, if it asked for one.
-    pub fn item(&self) -> Option<&Item> {
+    pub fn item(&self) -> Option<&RefusedItem> {
         match &self.payload {
             ErrorPayload::Item(item) => Some(item),
             _ => None,
@@ -259,6 +336,32 @@ impl<E: ServiceErrorCode> ServiceError<E> {
         match &self.payload {
             ErrorPayload::CancellationReasons(reasons) => reasons,
             _ => &[],
+        }
+    }
+
+    /// The reason the service gave for throttling the request, if this build recognises it.
+    pub fn throttling_reason(&self) -> Option<ThrottlingReason> {
+        match self.payload {
+            ErrorPayload::ThrottlingReason(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl ServiceError<DynamoErrorCode> {
+    /// Whether the request was throttled by a per-partition limit. A hot partition key can reach
+    /// this limit while the rest of the table still has capacity.
+    ///
+    /// An endpoint may omit throttling reasons. If this build recognises no reason, the throttle
+    /// counts as a partition-limit throttle when its code can indicate that limit.
+    pub fn is_key_range_throttle(&self) -> bool {
+        match self.throttling_reason() {
+            Some(reason) => reason.is_key_range(),
+            None => matches!(
+                self.code,
+                DynamoErrorCode::ThrottlingException
+                    | DynamoErrorCode::ProvisionedThroughputExceededException
+            ),
         }
     }
 }

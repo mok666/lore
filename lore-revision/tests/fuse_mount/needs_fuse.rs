@@ -2413,9 +2413,11 @@ async fn initialize_child() {
 
         let data = lore_revision::global::get_global_data_dir().expect("the global data directory");
         let before = reads_in(&data);
-        let restarted = lore_revision::fs::mount_manager::MountManager::initialize()
-            .await
-            .expect("a restarted service initialises");
+        let restarted = lore_revision::fs::mount_manager::MountManager::initialize(
+            lore_revision::global::SwfsSettings::default(),
+        )
+        .await
+        .expect("a restarted service initialises");
         assert!(
             restarted
                 .mounts()
@@ -2470,9 +2472,11 @@ async fn initialize_child() {
         )
         .expect("external dir");
         assert!(external.exists());
-        let cleaned = lore_revision::fs::mount_manager::MountManager::initialize()
-            .await
-            .expect("a service over a deleted mount point initialises");
+        let cleaned = lore_revision::fs::mount_manager::MountManager::initialize(
+            lore_revision::global::SwfsSettings::default(),
+        )
+        .await
+        .expect("a service over a deleted mount point initialises");
         assert!(cleaned.mounts().is_empty(), "{:?}", cleaned.mounts());
         assert!(!path.exists(), "the mount point is not recreated");
         assert!(!external.exists(), "the external directory is removed");
@@ -2716,8 +2720,8 @@ async fn an_instance_clone_of_a_fuse_instance_that_fails_to_register_leaves_noth
 }
 
 /// Cloning a virtual clone to a destination another takes after the plan, as a second cloning to
-/// the same path does, is refused as a taken destination before it registers, so it retires no
-/// registration there, and leaves the directory found there alone.
+/// the same path does, is refused as a taken destination before it registers, and leaves the
+/// directory found there alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instance_clone_whose_destination_is_taken_is_refused_before_it_registers() {
     skip_without_fuse!();
@@ -3028,12 +3032,11 @@ async fn the_lookup_of_a_mounted_path_stays_within_its_budget() {
             expected
         );
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        let counting = lore_base::allocator::count_allocations();
         let before = lore_base::allocator::thread_allocation_count();
         let found = get_dot_lore_path(&path);
         let allocations = lore_base::allocator::thread_allocation_count() - before;
-        drop(restore);
+        drop(counting);
 
         assert_eq!(found.expect("the lookup"), expected);
         assert!(

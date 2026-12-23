@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
+use std::time::Duration;
 use std::time::Instant;
 
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::Maintenance;
 use lore_base::error::NoRemote;
@@ -35,8 +37,9 @@ use crate::auth::AuthEndpoint;
 use crate::connection::CredentialStore;
 use crate::connection::credential_store;
 
-#[error_set]
+#[error_set(clone)]
 pub enum ExchangeError {
+    Cancelled,
     NotAuthenticated,
     NotAuthorized,
     Disconnected,
@@ -62,7 +65,27 @@ type AuthzCacheKey = (
     CredentialFingerprint,
     CredentialStore,
 );
-type AuthzCache = Mutex<HashMap<AuthzCacheKey, StoredToken>>;
+type AuthzCache = Mutex<HashMap<AuthzCacheKey, Cached>>;
+
+/// How long a refusal is remembered. A refusal only withholds access, so this bounds how long a
+/// long-lived process goes on withholding an authorization granted meanwhile.
+const REFUSAL_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// An authorization as the cache keeps it: a token, or the auth service's refusal until `until`.
+enum Cached {
+    Token(StoredToken),
+    Refused {
+        refusal: ExchangeError,
+        until: Instant,
+    },
+}
+
+impl ExchangeError {
+    /// Whether the auth service refused the authorization, rather than failed to answer.
+    pub(crate) fn is_refusal(&self) -> bool {
+        self.is_not_authorized() || self.is_not_found()
+    }
+}
 
 static AUTHZ_CACHE: std::sync::OnceLock<AuthzCache> = std::sync::OnceLock::new();
 
@@ -88,6 +111,38 @@ fn authorization_cache_key(
         lore_credential::token_fingerprint(identity_token),
         credential_store(),
     )
+}
+
+/// Ends the refusal [`exchange`] remembers for `repository`, as its lifetime ending does.
+#[cfg(feature = "test-util")]
+pub async fn expire_refusal(
+    auth_endpoint: &AuthEndpoint,
+    identity: &str,
+    repository: RepositoryId,
+    recipient_domain: &str,
+    identity_token: &str,
+) {
+    let cache_key = authorization_cache_key(
+        auth_endpoint,
+        identity,
+        &repository.to_string(),
+        recipient_domain,
+        identity_token,
+    );
+    if let Some(Cached::Refused { until, .. }) = cache().lock().await.get_mut(&cache_key) {
+        *until = Instant::now();
+    }
+}
+
+/// Forgets the refusals [`exchange`] remembers for `identity` at any auth service, for a login
+/// after which the auth service may answer otherwise, whichever way its URL was written.
+pub async fn forget_refusals(identity: &str) {
+    cache()
+        .lock()
+        .await
+        .retain(|(_, refused_identity, ..), cached| {
+            !matches!(cached, Cached::Refused { .. }) || refused_identity != identity
+        });
 }
 
 /// The key an authorization for `resource` is stored under in the token store.
@@ -123,10 +178,7 @@ pub(crate) async fn forget_refused_authorization(
         identity_token,
     );
     let mut cache = cache().lock().await;
-    if cache
-        .get(&cache_key)
-        .is_some_and(|entry| entry.token == refused)
-    {
+    if matches!(cache.get(&cache_key), Some(Cached::Token(entry)) if entry.token == refused) {
         cache.remove(&cache_key);
     }
     if identity_token.is_empty() {
@@ -307,6 +359,11 @@ async fn login_token_for_auth_service(
 /// A non-empty `identity_token` replaces the authentication token.
 ///
 /// A non-empty `access_token` the authorization token.
+///
+/// The auth service's refusal is remembered in memory under the same key for
+/// [`REFUSAL_LIFETIME`], or until a login forgets it with [`forget_refusals`], and given again
+/// without asking it. Asking the auth service drops the refusals past their lifetime. Other
+/// failures are not remembered.
 pub async fn exchange(
     auth_endpoint: &AuthEndpoint,
     identity: &str,
@@ -350,7 +407,14 @@ pub async fn exchange(
         cache.len()
     );
 
-    let mut cached = cache.get(&cache_key).cloned();
+    let mut cached = match cache.get(&cache_key) {
+        Some(Cached::Refused { refusal, until }) if Instant::now() < *until => {
+            lore_debug!("Authorization for repository {repository} was refused earlier: {refusal}");
+            return Err(refusal.clone());
+        }
+        Some(Cached::Token(entry)) => Some(entry.clone()),
+        _ => None,
+    };
 
     let token_store_key = authorization_store_key(auth_endpoint, &repo_id_str);
 
@@ -379,7 +443,7 @@ pub async fn exchange(
                 entry.receipt.lifetime_ms,
             ) {
                 lore_trace!("Using authz token for {cache_key:?}");
-                cache.insert(cache_key, entry.clone());
+                cache.insert(cache_key, Cached::Token(entry.clone()));
                 return Ok(entry.token);
             } else {
                 lore_debug!("Authz token for {cache_key:?} has expired");
@@ -406,6 +470,9 @@ pub async fn exchange(
     // Pass an empty string -- the gRPC interceptor may inject it from ambient state.
     let correlation_id = String::new();
 
+    cache.retain(
+        |_, cached| !matches!(cached, Cached::Refused { until, .. } if *until <= Instant::now()),
+    );
     lore_trace!("Send auth exchange request");
     let authz = auth_impl
         .exchange_for_repository(
@@ -415,7 +482,18 @@ pub async fn exchange(
             &correlation_id,
         )
         .await
-        .forward::<ExchangeError>("exchanging the login token")?;
+        .forward::<ExchangeError>("exchanging the login token")
+        .inspect_err(|err| {
+            if err.is_refusal() {
+                cache.insert(
+                    cache_key.clone(),
+                    Cached::Refused {
+                        refusal: err.clone(),
+                        until: Instant::now() + REFUSAL_LIFETIME,
+                    },
+                );
+            }
+        })?;
 
     let token = authz.token;
     if token.is_empty() {
@@ -443,10 +521,10 @@ pub async fn exchange(
 
     cache.insert(
         cache_key,
-        StoredToken {
+        Cached::Token(StoredToken {
             token: token.clone(),
             receipt,
-        },
+        }),
     );
 
     if !supplied_credentials {
@@ -523,7 +601,10 @@ pub async fn exchange_custom_resource(
         cache.len()
     );
 
-    let mut cached = cache.get(&cache_key).cloned();
+    let mut cached = match cache.get(&cache_key) {
+        Some(Cached::Token(entry)) => Some(entry.clone()),
+        _ => None,
+    };
 
     let token_store_key = authorization_store_key(auth_endpoint, resource_id);
 
@@ -552,7 +633,7 @@ pub async fn exchange_custom_resource(
                 entry.receipt.lifetime_ms,
             ) {
                 lore_trace!("Using authz token for {cache_key:?}");
-                cache.insert(cache_key, entry.clone());
+                cache.insert(cache_key, Cached::Token(entry.clone()));
                 return Ok(entry.token);
             } else {
                 lore_debug!("Authz token for {cache_key:?} has expired");
@@ -614,10 +695,10 @@ pub async fn exchange_custom_resource(
 
     cache.insert(
         cache_key,
-        StoredToken {
+        Cached::Token(StoredToken {
             token: token.clone(),
             receipt,
-        },
+        }),
     );
 
     if !supplied_credentials {
@@ -661,31 +742,40 @@ pub(crate) fn unsigned_identity_tokens(
     Some((token.clone(), token, identity.to_string()))
 }
 
-/// Resolves an identity and obtains authentication/authorization tokens.
+/// Shared core of [`auth_exchange`] and [`try_auth_exchange`]: returns the resolved tokens together
+/// with any failure that prevented an authorization exchange.
 ///
-/// Returned tuple: (`authentication_token`, `authorization_token`, `resolved_identity`)
-///
-/// If `identity` is empty, iterates over available identities for the given
-/// `auth_endpoint` and tries to find one that can authenticate (and optionally
-/// authorize for the given repository).
-///
-/// `identity_token` and `access_token` are the caller-supplied credentials.
-pub async fn auth_exchange(
+/// When `auth_endpoint.is_none()` there is no issuer to trade tokens with, so supplied credentials
+/// pass through as given (and an identity without supplied credentials receives an unsigned
+/// identity token). When `access_token` is supplied without an `identity`, it authorizes directly
+/// without scanning the token store.
+async fn resolve_auth_exchange(
     auth_endpoint: &AuthEndpoint,
     remote_domain: &str,
     identity: &str,
     repository: RepositoryId,
     identity_token: &str,
     access_token: &str,
-) -> (String, String, String) {
+) -> ((String, String, String), Option<ExchangeError>) {
     if let Some(tokens) =
         unsigned_identity_tokens(auth_endpoint, identity, identity_token, access_token)
     {
-        return tokens;
+        return (tokens, None);
     }
 
-    if !identity.is_empty() {
-        let (tokens, _) = auth_exchange_for_identity(
+    if auth_endpoint.is_none() {
+        return (
+            (
+                identity_token.to_string(),
+                access_token.to_string(),
+                identity.to_string(),
+            ),
+            None,
+        );
+    }
+
+    if !identity.is_empty() || !access_token.is_empty() {
+        return auth_exchange_for_identity(
             auth_endpoint,
             remote_domain,
             identity,
@@ -694,12 +784,65 @@ pub async fn auth_exchange(
             access_token,
         )
         .await;
-        return tokens;
     }
 
-    auth_exchange_for_stored_identity(auth_endpoint, remote_domain, "", repository)
-        .await
-        .unwrap_or_default()
+    match auth_exchange_for_stored_identity(auth_endpoint, remote_domain, "", repository).await {
+        Ok(tokens) => (tokens, None),
+        Err(err) => ((String::new(), String::new(), String::new()), Some(err)),
+    }
+}
+
+/// Resolves an identity and obtains authentication/authorization tokens, returning empty tokens for
+/// any slot whose exchange failed.
+///
+/// Returned tuple: (`authentication_token`, `authorization_token`, `resolved_identity`).
+///
+/// If `identity` and `access_token` are empty, iterates over available stored identities for
+/// `auth_endpoint` and uses the first one that authenticates (and, with a repository, authorizes).
+pub async fn auth_exchange(
+    auth_endpoint: &AuthEndpoint,
+    remote_domain: &str,
+    identity: &str,
+    repository: RepositoryId,
+    identity_token: &str,
+    access_token: &str,
+) -> (String, String, String) {
+    resolve_auth_exchange(
+        auth_endpoint,
+        remote_domain,
+        identity,
+        repository,
+        identity_token,
+        access_token,
+    )
+    .await
+    .0
+}
+
+/// Resolves an identity and obtains authentication/authorization tokens, surfacing any exchange
+/// failure instead of returning an empty token. See [`resolve_auth_exchange`] for unauthenticated
+/// server and supplied-token handling.
+pub async fn try_auth_exchange(
+    auth_endpoint: &AuthEndpoint,
+    remote_domain: &str,
+    identity: &str,
+    repository: RepositoryId,
+    identity_token: &str,
+    access_token: &str,
+) -> Result<(String, String, String), ExchangeError> {
+    let (tokens, failure) = resolve_auth_exchange(
+        auth_endpoint,
+        remote_domain,
+        identity,
+        repository,
+        identity_token,
+        access_token,
+    )
+    .await;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(tokens),
+    }
 }
 
 /// The tokens and identity of the first identity stored for `auth_endpoint` that authenticates

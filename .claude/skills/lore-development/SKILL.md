@@ -18,7 +18,7 @@ The standards in `docs/developing/code-standards`, indexed in its `README.md`. Y
 - For comments and documentation, read and follow `docs/developing/code-standards/comments.md`.
 - For terms in code, comments, messages and docs, read and follow `docs/glossary.md` and the Lore vocabulary in `docs/developing/doc-standards/canon/language.md`.
 - For the model a change must keep, read the sections of `docs/explanation/system-design.md` for the area it changes.
-- For what the change is reviewed against, read `docs/developing/code-standards/code-review.md`. Its checks apply while writing, not only in review: completeness, concision, performance, re-use and testing.
+- For what the change is reviewed against, read `docs/developing/code-standards/code-review.md`. Its checks apply while writing, not only in review: completeness, concision, performance, reuse and testing.
 
 ## Team workspace
 
@@ -63,6 +63,9 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 2. Verify the work by hand to prove it works. Run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.
+   - Prefix the title with the main crate the work relates to, such as `lore-revision: `.
+   - Describe only the final result. Leave out review rounds, the findings they raised and their fixes, and the iterations of the development loop.
+   - List follow-up work and deferred items in a condensed list, one sentence each, not as work items. When there are none, add no section for them.
 
 For a pull request on GitHub, follow `CONTRIBUTING.md` for steps 3 and 4 instead: sign off every commit, and disclose the AI tools used.
 

@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Stub peers for tests that drive a [`StorageSession`] without a server behind it, and a stub
-//! repository service for tests that send scope requests.
+//! Stub peers for tests that drive a [`StorageSession`] without a server behind it, a stub
+//! repository service for tests that send scope requests, a stub auth service in
+//! [`auth_stub`], a test protocol that holds a connect until the test releases it in
+//! [`held_protocol`], and a revision service whose replies the test scripts in
+//! [`revision_server`].
+
+pub mod auth_stub;
+pub mod held_protocol;
+pub mod revision_server;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,23 +37,24 @@ use crate::types::MetadataSetResult;
 use crate::types::RepositoryData;
 use crate::types::ScopeQuery;
 
-/// A peer that holds the fragments uploaded to it, or given to it to begin with, without their
-/// payloads. It answers a metadata request for one of them with the fragment it holds, and for any
-/// other address with `NotFound`, or every metadata request with the failure
-/// [`with_metadata_failure`](Self::with_metadata_failure) sets. It answers copy requests as
-/// [`with_copy_answers`](Self::with_copy_answers) sets, by default with success, and a copy that
-/// succeeds of a fragment it holds makes it hold the fragment under the target context too. It
-/// takes every upload, with or without a key to publish, and every mutable store, and serves no
-/// payloads, queries or verifications. It counts the metadata requests, the uploads and the copy
-/// requests.
+/// A peer that tracks fragments without storing their payloads and uses them to answer metadata
+/// requests. Fragments can be supplied initially, uploaded or copied to it. Like a server, it
+/// returns `NotFound` when asked to copy an address it doesn't hold. It serves no payloads, queries
+/// or verifications. The `with_` builders set its initial fragments and how it answers metadata,
+/// upload and copy requests.
 #[derive(Default)]
 pub struct StubPeer {
     held: Mutex<Vec<(Address, Fragment)>>,
     metadata_failure: Option<ProtocolError>,
     copy_slow_downs: usize,
     copy_refusal: Option<ProtocolError>,
+    put_gate: Option<Arc<tokio::sync::Semaphore>>,
+    put_slow_downs: usize,
+    put_refusal: Option<ProtocolError>,
     metadata_requests: AtomicUsize,
+    put_requests: AtomicUsize,
     puts: AtomicUsize,
+    mutable_stores: Mutex<Vec<Hash>>,
     copies: AtomicUsize,
 }
 
@@ -71,6 +79,24 @@ impl StubPeer {
         self
     }
 
+    /// Holds each upload request until it takes a permit from `gate`, which it keeps.
+    pub fn with_put_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+        self.put_gate = Some(gate);
+        self
+    }
+
+    /// Answers the first `slow_downs` upload requests with `SlowDown`.
+    pub fn with_put_slow_downs(mut self, slow_downs: usize) -> Self {
+        self.put_slow_downs = slow_downs;
+        self
+    }
+
+    /// Answers every upload request with `refusal`, after any it answers with `SlowDown`.
+    pub fn with_put_refusal(mut self, refusal: ProtocolError) -> Self {
+        self.put_refusal = Some(refusal);
+        self
+    }
+
     /// A session on `partition` whose requests all reach this peer.
     pub fn session(self: &Arc<Self>, partition: Partition) -> StorageSession {
         StorageSession::resolved(
@@ -82,14 +108,28 @@ impl StubPeer {
         )
     }
 
+    /// Upload requests received so far, including those still held at the gate and those answered
+    /// with `SlowDown`.
+    pub fn put_requests(&self) -> usize {
+        self.put_requests.load(Ordering::SeqCst)
+    }
+
     /// Metadata requests received so far.
     pub fn metadata_requests(&self) -> usize {
         self.metadata_requests.load(Ordering::SeqCst)
     }
 
-    /// Uploads received so far.
+    /// Uploads taken so far: past the gate, and neither answered with `SlowDown` nor refused.
     pub fn puts(&self) -> usize {
         self.puts.load(Ordering::SeqCst)
+    }
+
+    /// The keys of the mutable store requests received so far, in order.
+    pub fn mutable_stores(&self) -> Vec<Hash> {
+        self.mutable_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Copy requests received so far, including those answered with `SlowDown`.
@@ -102,10 +142,25 @@ impl StubPeer {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the upload of `fragment` at `address`, counting it.
-    fn take(&self, address: Address, fragment: Fragment) {
+    /// Takes the upload of `fragment` at `address` once the gate lets it through, unless the peer
+    /// answers it with `SlowDown` or refuses it, counting the request and an upload taken.
+    async fn take(&self, address: Address, fragment: Fragment) -> Result<(), ProtocolError> {
+        let request = self.put_requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.put_gate {
+            gate.acquire()
+                .await
+                .map_err(|_closed| ProtocolError::internal("the put gate closed"))?
+                .forget();
+        }
+        if request < self.put_slow_downs {
+            return Err(ProtocolError::from(SlowDown));
+        }
+        if let Some(refusal) = &self.put_refusal {
+            return Err(refusal.clone());
+        }
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.held().push((address, fragment));
+        Ok(())
     }
 }
 
@@ -154,8 +209,7 @@ impl Storage for StubPeer {
         fragment: Fragment,
         _payload: Option<Bytes>,
     ) -> Result<(), ProtocolError> {
-        self.take(address, fragment);
-        Ok(())
+        self.take(address, fragment).await
     }
 
     async fn put_resolved(
@@ -166,17 +220,20 @@ impl Storage for StubPeer {
         fragment: Fragment,
         _payload: Option<Bytes>,
     ) -> Result<(), ProtocolError> {
-        self.take(address, fragment);
-        Ok(())
+        self.take(address, fragment).await
     }
 
     async fn mutable_store(
         &self,
         _session_id: u32,
-        _key: Hash,
+        key: Hash,
         _value: Hash,
         _key_type: KeyType,
     ) -> Result<(), ProtocolError> {
+        self.mutable_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(key);
         Ok(())
     }
 
@@ -207,19 +264,18 @@ impl Storage for StubPeer {
             return Err(refusal.clone());
         }
         let mut held = self.held();
-        if let Some(fragment) = held
+        let fragment = held
             .iter()
             .find(|(address, _)| *address == source_address)
             .map(|(_, fragment)| *fragment)
-        {
-            held.push((
-                Address {
-                    hash: source_address.hash,
-                    context: target_context,
-                },
-                fragment,
-            ));
-        }
+            .ok_or_else(|| ProtocolError::from(NotFound))?;
+        held.push((
+            Address {
+                hash: source_address.hash,
+                context: target_context,
+            },
+            fragment,
+        ));
         Ok(())
     }
 }
@@ -422,10 +478,11 @@ pub enum ScopeAnswer {
 }
 
 /// A repository service that answers the scope requests as its [`ScopeAnswer`] says, and counts
-/// the lookups and the writes it answers. A repository query answers `NotFound`, and every other
-/// request fails.
+/// the lookups and the writes it answers. A repository query fails with its query failure,
+/// `NotFound` unless [`Self::querying`] names another, and every other request fails.
 pub struct ScopeService {
     answer: ScopeAnswer,
+    query_failure: ProtocolError,
     lookups: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -433,8 +490,14 @@ pub struct ScopeService {
 impl ScopeService {
     /// A service that answers as `answer` says.
     pub fn new(answer: ScopeAnswer) -> Arc<Self> {
+        Self::querying(answer, ProtocolError::from(NotFound))
+    }
+
+    /// A service that answers as `answer` says, and fails every repository query with `failure`.
+    pub fn querying(answer: ScopeAnswer, failure: ProtocolError) -> Arc<Self> {
         Arc::new(Self {
             answer,
+            query_failure: failure,
             lookups: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         })
@@ -516,7 +579,7 @@ impl Repository for ScopeService {
         _: Option<RepositoryId>,
         _: Option<&str>,
     ) -> Result<RepositoryData, ProtocolError> {
-        Err(ProtocolError::from(NotFound))
+        Err(self.query_failure.clone())
     }
 
     async fn list(&self) -> Result<Vec<RepositoryData>, ProtocolError> {
