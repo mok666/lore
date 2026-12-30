@@ -147,6 +147,19 @@ impl LoreRevisionV1Service {
         }
     }
 
+    /// Bind a request's stores while sharing the listener's instruments and read coordination.
+    pub(crate) fn with_stores(
+        &self,
+        immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: Arc<dyn lore_storage::MutableStore>,
+    ) -> Self {
+        Self {
+            immutable_store,
+            mutable_store,
+            ..self.clone()
+        }
+    }
+
     pub fn immutable_store(&self) -> &Arc<dyn lore_storage::ImmutableStore> {
         &self.immutable_store
     }

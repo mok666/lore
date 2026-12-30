@@ -241,6 +241,7 @@ tokio-stream = { version = "0.1.17", default-features = false, features = ["sync
 tokio-util = { version = "0.7.16", default-features = false, features = ["rt"] }
 toml = "0.9.5"
 trybuild = "1"
+tonic-web = "0.14"
 tonic = { version = "0.14.2", default-features = false, features = ["codegen", "router", "server", "tls-native-roots", "tls-webpki-roots"] }
 tonic-prost = "0.14.2"
 tonic-types = "0.14.2"

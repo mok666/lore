@@ -324,7 +324,9 @@ async fn wait_for_shutdown(
     }
 }
 
-async fn listen_for_termination(shutdown_tx: tokio::sync::watch::Sender<bool>) -> Result<()> {
+pub(crate) async fn listen_for_termination(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) -> Result<()> {
     #[cfg(unix)]
     let (mut ctrl_c, mut sigterm) = {
         use tokio::signal::unix::SignalKind;

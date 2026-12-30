@@ -1,3 +1,4 @@
+// Copyright 2026 Lore contributors
 // SPDX-License-Identifier: MIT
 //! Single-repository listener for an isolated container behind a trusted authentication proxy.
 mod files;
@@ -41,22 +42,89 @@ struct Gateway {
     partition: Partition,
     url: String,
     client: reqwest::Client,
+    assemblies: Arc<tokio::sync::Semaphore>,
+    revisions: Arc<crate::grpc::revision::v1::service::LoreRevisionV1Service>,
 }
 
 pub fn run(repo: String, url: String) -> anyhow::Result<()> {
     let port = std::env::var("LORE_EDGE_PORT")
         .unwrap_or_else(|_| "41339".into())
         .parse::<u16>()?;
-    let app = router(repo, url)?;
-    lore_base::runtime::serving_runtime(None).block_on(async move {
+    // Only fixed lifecycle events are enabled. Never enable HTTP header tracing.
+    tracing_subscriber::fmt()
+        .with_env_filter("lore_server::edge=info")
+        .try_init()
+        .map_err(|_error| anyhow::anyhow!("Could not initialize edge logging"))?;
+    let _serving = lore_base::runtime::serving_runtime(None);
+    let result = lore_base::runtime::net_runtime().block_on(async move {
+        let app = router(repo, url)?.layer(crate::util::core_hop::CoreHopLayer);
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
-        axum::serve(listener, app).await?;
-        Ok(())
-    })
+        tracing::info!("Edge listener ready");
+        let shutdown = async {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            if crate::server::listen_for_termination(tx).await.is_err() {
+                tracing::error!("Could not listen for termination");
+            }
+        };
+        serve(listener, app, shutdown, Duration::from_secs(30)).await
+    });
+    lore_base::runtime::runtime_shutdown_timeout(Duration::from_secs(30));
+    result
 }
 
-pub fn router(repo: String, url: String) -> anyhow::Result<Router> {
+/// Drain in-flight calls until the deadline, including peers stalled mid-request.
+#[lore_macro::test_pub]
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> anyhow::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            tracing::info!("Draining edge listener");
+            let _ = tx.send(());
+        })
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        _ = rx => tokio::time::timeout(grace,server).await??,
+    }
+    Ok(())
+}
+
+#[lore_macro::test_pub]
+fn publishable(node: &lore_revision::node::Node) -> bool {
+    !node.is_link()
+        && !node
+            .ext_flags()
+            .contains(lore_revision::node::NodeExtFlags::Symlink)
+}
+
+#[cfg(feature = "test-util")]
+pub fn test_stores(
+    url: String,
+    partition: Partition,
+) -> (
+    Arc<dyn lore_storage::ImmutableStore>,
+    Arc<dyn lore_storage::MutableStore>,
+) {
+    let store = Arc::new(Store {
+        url,
+        partition,
+        client: client().unwrap(),
+        actor: "writer".into(),
+        call: Some(HeaderValue::from_static("temporary")),
+    });
+    (store.clone(), store)
+}
+
+#[lore_macro::test_pub]
+fn router(repo: String, url: String) -> anyhow::Result<Router> {
     let endpoint = reqwest::Url::parse(&url)?;
     anyhow::ensure!(
         matches!(endpoint.scheme(), "http" | "https")
@@ -80,20 +148,34 @@ pub fn router(repo: String, url: String) -> anyhow::Result<Router> {
         Partition::from,
     );
     anyhow::ensure!(!partition.is_zero(), "Invalid edge partition");
+    let client = client()?;
+    // The prototype has no delegation. Each RPC binds both stores to its own handle.
+    let unbound = Arc::new(Store {
+        partition,
+        client: client.clone(),
+        url: url.clone(),
+        actor: String::new(),
+        call: None,
+    });
     let gateway = Gateway {
+        assemblies: Arc::new(tokio::sync::Semaphore::new(2)),
+        revisions: Arc::new(rpc::revisions(unbound)?),
         repo,
         partition,
         url: url.trim_end_matches('/').to_string(),
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()?,
+        client,
     };
     Ok(Router::new()
         .route("/ready", get(|| async { StatusCode::NO_CONTENT }))
         .route("/{*path}", post(dispatch))
         .with_state(gateway))
+}
+fn client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
 }
 
 fn single<'a>(headers: &'a HeaderMap, key: &str) -> Result<&'a str> {
@@ -119,6 +201,9 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
         return Err(DENIED);
     }
     let mut call = HeaderValue::from_str(single(h, "x-lore-call")?).map_err(|_source| DENIED)?;
+    if call.len() > 4096 {
+        return Err(BAD);
+    }
     call.set_sensitive(true);
     for key in ["urc-repository-id-bin", "lore-partition-bin"] {
         if h.contains_key(key) {
@@ -136,7 +221,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
         partition: g.partition,
         client: g.client,
         url: g.url,
-        call,
+        call: Some(call),
         actor,
     });
     req.headers_mut().remove("x-lore-call");
@@ -145,6 +230,15 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             if req.uri().path().starts_with("/edge/") {
+                let _permit = if matches!(req.uri().path(), "/edge/finish" | "/edge/drawio") {
+                    Some(
+                        g.assemblies
+                            .try_acquire()
+                            .map_err(|_busy| StatusCode::TOO_MANY_REQUESTS)?,
+                    )
+                } else {
+                    None
+                };
                 return files::dispatch(store, req).await;
             }
             if !matches!(
@@ -166,7 +260,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
             if req.uri().path() == "/lore.revision.v1.RevisionService/BranchPush" {
                 req.extensions_mut().insert(Publisher(store.clone()));
             }
-            rpc::dispatch(store, &g.repo, req).await
+            rpc::dispatch(store, &g.repo, &g.revisions, req).await
         })
         .await
 }
@@ -175,8 +269,21 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
 pub(crate) struct Publisher(Arc<Store>);
 
 impl Publisher {
+    pub(crate) async fn validate(&self, revision: Hash) -> std::result::Result<(), tonic::Status> {
+        files::index(self.0.clone(), revision, files::Walk::Validate)
+            .await
+            .map(|_| ())
+            .map_err(|status| {
+                if status == DENIED {
+                    tonic::Status::permission_denied("Links cannot be published")
+                } else {
+                    tonic::Status::unavailable("Could not validate the revision")
+                }
+            })
+    }
+
     pub(crate) async fn publish(self, revision: Hash) -> std::result::Result<(), tonic::Status> {
-        files::index(self.0, revision, None)
+        files::index(self.0, revision, files::Walk::Publish)
             .await
             .map(|_| ())
             .map_err(|_source| tonic::Status::unavailable("Could not publish the revision index"))

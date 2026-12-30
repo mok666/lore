@@ -1,3 +1,4 @@
+// Copyright 2026 Lore contributors
 // SPDX-License-Identifier: MIT
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -106,7 +107,35 @@ async fn unary(req: &mut Request) -> Result<Bytes> {
     Ok(bytes.slice(5..))
 }
 
-pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Result<Response> {
+pub(super) fn revisions(s: Arc<Store>) -> anyhow::Result<LoreRevisionV1Service> {
+    let auth = Arc::new(Delegation(s.partition));
+    let reads = BranchListReads::new(Duration::ZERO, &RevisionServiceInstrumentProvider)?;
+    Ok(LoreRevisionV1Service::new(
+        s.clone(),
+        None,
+        s,
+        Arc::new(NotificationSender::default()),
+        Arc::new(HookDispatcher::empty()),
+        auth,
+        100,
+        RevisionListAcceleration {
+            step_keys: false,
+            list_cache: false,
+        },
+        None,
+        Duration::from_secs(60),
+        NonZeroUsize::MIN,
+        reads,
+        NonZeroUsize::MIN,
+    ))
+}
+
+pub(super) async fn dispatch(
+    s: Arc<Store>,
+    name: &str,
+    revisions: &LoreRevisionV1Service,
+    mut req: Request,
+) -> Result<Response> {
     let path = req.uri().path().to_owned();
     let (service, method) = path.rsplit_once('/').ok_or(DENIED)?;
     let id = Bytes::copy_from_slice(s.partition.data());
@@ -140,26 +169,7 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
                 *req.body_mut() = Body::from(frame(input).freeze());
                 req.headers_mut().remove("content-length");
             }
-            let reads = BranchListReads::new(Duration::ZERO, &RevisionServiceInstrumentProvider)
-                .map_err(super::unavailable)?;
-            let svc = LoreRevisionV1Service::new(
-                s.clone(),
-                None,
-                s,
-                Arc::new(NotificationSender::default()),
-                Arc::new(HookDispatcher::empty()),
-                auth,
-                100,
-                RevisionListAcceleration {
-                    step_keys: false,
-                    list_cache: false,
-                },
-                None,
-                Duration::from_secs(60),
-                NonZeroUsize::MIN,
-                reads,
-                NonZeroUsize::MIN,
-            );
+            let svc = revisions.with_stores(s.clone(), s);
             Routes::new(rev::revision_service_server::RevisionServiceServer::new(
                 svc,
             ))

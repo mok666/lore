@@ -1,3 +1,6 @@
+<!-- Copyright 2026 Lore contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+
 # Run the edge gateway listener
 
 Use this mode only on an isolated network. Give the authentication proxy exclusive
@@ -31,3 +34,39 @@ Each blob holds at most 8 MiB. A mutable key type shares one snapshot, so its
 serialized map must fit in one blob. The server assembles at most 64 MiB per
 upload. A successful finish publishes each file summary after its numbered leaves.
 Retry finish with the same id and expected revision to complete interrupted indexing.
+
+## File operations and recovery
+
+The gateway accepts a single opaque `x-lore-call` of up to 4096 bytes. Paths use
+up to 1024 UTF-8 bytes with no empty, dot or parent components. `/edge/begin`
+takes `parts` from 1 through 1024. Each part holds up to 8 MiB and the assembled
+upload holds up to 64 MiB. `/edge/list` returns up to 100 files in path order,
+strictly after the optional path cursor. Empty files have no leaves. Sparse
+ranges read as zeros. The server refuses symbolic links and repository links
+before a branch push can advance the tip.
+
+`/edge/drawio` accepts up to 4 MiB of UTF-8 content, including an empty string.
+It returns the new content hash in `base`, the branch in `ref` and the revision
+in the `x-lore-revision` response header. The listener handles two concurrent
+finish or drawing requests and returns 429 while both slots are busy. A stale base returns 409. Retry an
+interrupted edit with the same actor, path, base and content. The tip records
+an operation digest. If it matches, the server repairs the completion record
+and missing indexes and returns the same revision. The parent revision
+distinguishes later repetitions of a previous edit. Uploads use the actor,
+upload id, expected revision, path and content hash for recovery. Retry
+`/edge/finish` with the same id and expected revision. Once its completion
+record exists, a retry can restore the index even after another commit.
+
+## Binary gRPC-Web methods
+
+The listener accepts only these methods. It replaces the branch creator with
+the delegated actor and rejects administration and copy requests.
+
+| Service | Methods |
+| --- | --- |
+| StorageService | Get, GetMetadata, GetResolved, Query, Verify, MutableLoad, Put, PutResolved, MutableStore, MutableCompareAndSwap |
+| RevisionService | BranchGet, BranchList, BranchMetadataGet, RevisionList, BranchPush, BranchCreate, BranchDelete, BranchMetadataSet |
+| EnvironmentService | EnvironmentGet |
+| RepositoryService | RepositoryGet, RepositoryList, RepositoryMetadataGet |
+| RepositoryRegistryService | RepositoryList |
+| UserService | UserGet, UserFind |

@@ -162,6 +162,9 @@ pub async fn handler(
             .await
             .map_err(hook_error_to_status)?;
 
+        if let Some(publisher) = &publisher {
+            publisher.validate(revision).await?;
+        }
         let (pushed, repository_metadata) = tokio::join!(
             async {
                 let pushed = push_loaded(

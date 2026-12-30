@@ -364,7 +364,7 @@ fn settle(caps: &Capabilities, check: Check, outcome: Result<(), String>) {
 /// A random partition, key, and non-zero value, all unique to each call.
 fn unique_fixture() -> (Partition, Hash, Hash) {
     (
-        Partition::from(rand::random::<[u8; 16]>()),
+        crate::conformance::fixture_partition(),
         Hash::from(rand::random::<[u8; 32]>()),
         nonzero_hash(),
     )

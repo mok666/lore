@@ -1,3 +1,4 @@
+// Copyright 2026 Lore contributors
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -98,6 +99,12 @@ struct Data {
     state: HashMap<String, Value>,
     blobs: HashMap<String, Bytes>,
     keys: Vec<String>,
+    fail: Option<&'static str>,
+    reads: usize,
+    requests: usize,
+    redirect: bool,
+    reached: usize,
+    leaked: bool,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -111,10 +118,19 @@ async fn store(
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let mut db = data.lock().unwrap();
+    db.requests += 1;
+    if uri.path() == "/destination" {
+        db.reached += 1;
+        db.leaked |= h.contains_key("x-lore-call");
+        return StatusCode::OK.into_response();
+    }
+    if db.redirect {
+        return (StatusCode::FOUND, [("location", "/destination")]).into_response();
+    }
     if h.get("x-lore-call").and_then(|v| v.to_str().ok()) != Some("temporary") {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut db = data.lock().unwrap();
     if uri.path() == "/blobs" {
         assert!(body.len() <= 8 << 20 && !body.is_empty());
         let digest = sha(&body);
@@ -132,7 +148,12 @@ async fn store(
     );
     let current = db.state.get(key).cloned().unwrap_or_default();
     if method == Method::GET {
+        db.reads += usize::from(key.starts_with("file:"));
         return Json(current).into_response();
+    }
+    if db.fail.is_some_and(|needle| key.contains(needle)) {
+        db.fail = None;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     assert!(body.len() <= 100_000);
     let change: Value = serde_json::from_slice(&body).unwrap();
@@ -154,6 +175,7 @@ async fn fixture() -> (String, Arc<Mutex<Data>>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()
         .route("/{*path}", any(store))
+        .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
         .with_state(data.clone());
     // Drop the mock store with the test runtime. It has no Lore execution context.
     #[allow(clippy::disallowed_methods)]
@@ -217,7 +239,14 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     )
     .await;
     let finish = json!({"id":"one","expected":"0".repeat(64)});
+    data.lock().unwrap().fail = Some(":done");
+    assert_eq!(
+        status(&app, "finish", finish.clone()).await,
+        StatusCode::BAD_GATEWAY
+    );
+    let committed = read_edit_branch(&app).await.latest;
     let result = post(&app, "finish", finish.clone()).await;
+    assert_eq!(result["rev"], hex::encode(committed));
     let rev = result["rev"].as_str().unwrap();
     let key = format!("file:{rev}:{}", sha(b"dir/a.drawio"));
     {
@@ -251,6 +280,33 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     )
     .await;
     assert_eq!(diagram["ref"], "artifact/edit");
+    let mut base = diagram["base"].clone();
+    for content in ["<v1/>", "<v2/>", "<v1/>", "<v2/>", ""] {
+        let edit = json!({"path":"dir/a.drawio","base":base,"content":content});
+        data.lock().unwrap().fail = Some("state:diagram:");
+        assert_eq!(
+            status(&app, "drawio", edit.clone()).await,
+            StatusCode::BAD_GATEWAY
+        );
+        let committed = read_edit_branch(&app).await.latest;
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request("/edge/drawio", REPO, edit.clone()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "content {content:?}");
+            assert_eq!(
+                response.headers()["x-lore-revision"],
+                hex::encode(&committed)
+            );
+        }
+        base = json!(blake3::hash(content.as_bytes()).to_hex().to_string());
+        assert_eq!(
+            post(&app, "list", json!({"ref":"artifact/edit"})).await[0]["hash"],
+            base
+        );
+    }
     let stale = request(
         "/edge/drawio",
         REPO,
@@ -399,4 +455,575 @@ async fn container_entry_point_serves_ready_without_local_configuration() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     child.kill().await.unwrap();
+}
+
+async fn status(app: &Router, op: &str, v: Value) -> StatusCode {
+    app.clone()
+        .oneshot(request(&format!("/edge/{op}"), REPO, v))
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn refuses_store_redirects() {
+    let (url, data) = fixture().await;
+    data.lock().unwrap().redirect = true;
+    let app = router(REPO.into(), url).unwrap();
+    assert_eq!(
+        status(&app, "begin", json!({"id":"x","path":"a","parts":1})).await,
+        StatusCode::BAD_GATEWAY
+    );
+    let db = data.lock().unwrap();
+    assert_eq!(db.reached, 0);
+    assert!(!db.leaked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_conformance() {
+    use lore_storage::conformance as immutable;
+    use lore_storage::mutable_conformance as mutable;
+    let (url, data) = fixture().await;
+    let id = lore_base::types::Partition::from([17; 16]);
+    let (a, b) = lore_server::edge::test_stores(url, id);
+    let foreign = lore_base::types::Partition::from([18; 16]);
+    assert!(a.clone().get(foreign, Default::default()).await.is_err());
+    assert!(
+        b.clone()
+            .store(
+                foreign,
+                Default::default(),
+                Default::default(),
+                lore_storage::KeyType::BranchMetadata
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        b.clone()
+            .list(
+                foreign,
+                lore_storage::KeyType::BranchMetadata,
+                lore_storage::ReadConsistency::Strong
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(data.lock().unwrap().requests, 0);
+    assert!(
+        a.clone()
+            .copy(
+                id,
+                Default::default(),
+                id,
+                Default::default(),
+                lore_storage::immutable_store::CopyBehavior {
+                    durable: false,
+                    do_not_replicate: false
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        a.clone()
+            .obliterate(id, Default::default(), Arc::default())
+            .await
+            .is_err()
+    );
+    immutable::FIXTURE_PARTITION
+        .scope(
+            Box::new(move || {
+                // Each primary fixture expects an empty mutable partition.
+                data.lock()
+                    .unwrap()
+                    .state
+                    .retain(|k, _| !k.starts_with("state:keys:"));
+                id
+            }),
+            async {
+                immutable::verify_immutable_store(
+                    a,
+                    immutable::Capabilities::new("edge")
+                        .no_copy()
+                        .no_obliterate()
+                        .known_violations(&[
+                            immutable::Check::OtherPartitionNeverMatchesAboveHash,
+                            immutable::Check::MatchPrefersTheAskedPartition,
+                        ]),
+                )
+                .await;
+                mutable::verify_mutable_store(
+                    b,
+                    mutable::Capabilities::new("edge").known_violations(&[
+                        mutable::Check::LoadDoesNotCrossPartitions,
+                        mutable::Check::ListRespectsPartition,
+                        mutable::Check::ListNullPartitionMatchesAll,
+                    ]),
+                )
+                .await;
+            },
+        )
+        .await;
+}
+#[tokio::test]
+async fn rejects_ambiguous_headers_and_bad_paths() {
+    let app = router("Repo".into(), "http://127.0.0.1:1".into()).unwrap();
+    for value in ["Repo", "Repo,Repo", " Repo", "Repo ", "repo", "%52epo"] {
+        let mut req = request("/edge/list", value, json!({"ref":"main"}));
+        if value == "Repo" {
+            req.headers_mut()
+                .append("x-lore-repo", "Repo".parse().unwrap());
+        }
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut req = request("/edge/list", "Repo", json!({"ref":"main"}));
+    req.headers_mut()
+        .insert("x-lore-call", "a".repeat(4097).parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    for path in [
+        "../x",
+        "/x",
+        "a/../b",
+        "a\\b",
+        "./file",
+        "a//b",
+        &"a".repeat(1025),
+    ] {
+        let req = request(
+            "/edge/begin",
+            "Repo",
+            json!({"path":path,"parts":1,"id":"a"}),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_corrupt_and_oversized_responses() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    post(&app, "begin", json!({"id":"x","path":"a","parts":9})).await;
+    for bytes in [
+        Bytes::from_static(b"wrong"),
+        Bytes::from(vec![0; (8 << 20) + 1]),
+    ] {
+        let digest = if bytes.len() < 10 {
+            sha(b"right")
+        } else {
+            sha(&bytes)
+        };
+        let part = json!({"id":"x","seq":0,"size":bytes.len(),"hash":blake3::hash(&bytes).to_string(),"sha256":digest});
+        data.lock().unwrap().blobs.insert(digest, bytes);
+        assert_eq!(status(&app, "putPart", part).await, StatusCode::BAD_GATEWAY);
+    }
+    let bytes = Bytes::from(vec![2; 8 << 20]);
+    let digest = sha(&bytes);
+    let hash = blake3::hash(&bytes).to_string();
+    data.lock().unwrap().blobs.insert(digest.clone(), bytes);
+    for seq in 0..9 {
+        post(
+            &app,
+            "putPart",
+            json!({"id":"x","seq":seq,"size":8<<20,"hash":hash,"sha256":digest}),
+        )
+        .await;
+    }
+    let finish = json!({"id":"x","expected":"0".repeat(64)});
+    assert_eq!(
+        status(&app, "finish", finish.clone()).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    {
+        let mut db = data.lock().unwrap();
+        let key = db.keys[0].clone();
+        db.state
+            .insert(key, json!({"parts":9,"padding":"a".repeat(100_000)}));
+    }
+    assert_eq!(
+        status(&app, "finish", finish).await,
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[tokio::test]
+async fn fragment_limits() {
+    use lore_base::types::Address;
+    use lore_base::types::Fragment;
+    use lore_base::types::Partition;
+    let (url, data) = fixture().await;
+    let id = Partition::from([17; 16]);
+    let (store, _) = lore_server::edge::test_stores(url, id);
+    let address = Address::default();
+    let size = lore_storage::FRAGMENT_SIZE_THRESHOLD + 1;
+    let f = Fragment {
+        size_payload: size as u32,
+        size_content: size as u64,
+        flags: 0,
+    };
+    assert!(
+        store
+            .clone()
+            .put(id, address, f, Some(vec![0; size].into()), false)
+            .await
+            .unwrap_err()
+            .is_oversized()
+    );
+    let key = format!("state:fragment:{}:{}", address.context, address.hash);
+    data.lock().unwrap().state.insert(key, json!([f, ""]));
+    assert!(store.get(id, address).await.err().unwrap().is_oversized());
+}
+
+async fn revision_rpc(app: &Router, method: &str, input: impl prost::Message) -> Bytes {
+    use bytes::BufMut;
+    let mut frame = bytes::BytesMut::new();
+    frame.put_u8(0);
+    frame.put_u32(input.encoded_len() as u32);
+    input.encode(&mut frame).unwrap();
+    let mut req = request(
+        &format!("/lore.revision.v1.RevisionService/{method}"),
+        REPO,
+        Value::Null,
+    );
+    *req.body_mut() = Body::from(frame.freeze());
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    if let Some(code) = response.headers().get("grpc-status") {
+        assert_eq!(code, "7");
+        return Bytes::new();
+    }
+    to_bytes(response.into_body(), 65536).await.unwrap()
+}
+
+#[tokio::test]
+async fn branch_push_publishes_sparse_tree_and_refuses_links() {
+    use lore_base::types::Address;
+    use lore_base::types::Context;
+    use lore_base::types::Fragment;
+    use lore_base::types::FragmentFlags;
+    use lore_base::types::FragmentReference;
+    use lore_base::types::Hash;
+    use lore_base::types::Partition;
+    use lore_proto::lore::revision::v1::BranchCreateRequest;
+    use lore_proto::lore::revision::v1::BranchPushRequest;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::node::Node;
+    use lore_revision::node::NodeFlags;
+    use lore_revision::node::ROOT_NODE;
+    use lore_revision::repository::RepositoryContext;
+    use lore_server::grpc::handlers::branch_push::try_store_latest;
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    let partition = Partition::from([17; 16]);
+    let (immutable, mutable) = lore_server::edge::test_stores(url, partition);
+    let r = Arc::new(RepositoryContext::new_server_context(
+        immutable.clone(),
+        mutable,
+        partition,
+        lore_revision::state::no_link_traversal(),
+    ));
+    let branch = Context::from(uuid::Uuid::now_v7());
+    let id: Bytes = branch.into();
+    let response = revision_rpc(
+        &app,
+        "BranchCreate",
+        BranchCreateRequest {
+            id: id.clone(),
+            name: "artifact/edit".into(),
+            creator: Some("spoof".into()),
+            category: lore_revision::branch::default_category().into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(response[0], 0, "{response:?}");
+    assert_eq!(read_edit_branch(&app).await.creator, "writer");
+    let execution = lore_server::util::setup_execution("test", String::new(), "writer".into());
+    lore_base::runtime::LORE_CONTEXT
+        .scope(execution, async {
+            let context = Context::from(uuid::Uuid::new_v4());
+            let put = async |payload: Bytes, size_content: u64, flags: u32| {
+                let hash = Hash::hash_buffer(&payload);
+                immutable
+                    .clone()
+                    .put(
+                        partition,
+                        Address { context, hash },
+                        Fragment {
+                            flags,
+                            size_content,
+                            size_payload: payload.len() as u32,
+                        },
+                        Some(payload),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                hash
+            };
+            let leaf = put(Bytes::from_static(b"aa"), 2, 0).await;
+            let pair = async |start: u64, step: u64, left: Hash, right: Hash| {
+                let a = FragmentReference {
+                    offset_content: start,
+                    hash: left,
+                };
+                let b = FragmentReference {
+                    offset_content: start + step,
+                    hash: right,
+                };
+                put(
+                    [a.as_ref(), b.as_ref()].concat().into(),
+                    2 * step,
+                    FragmentFlags::PayloadFragmented.bits(),
+                )
+                .await
+            };
+            let left = pair(0, 2, leaf, Hash::default()).await;
+            let right = pair(4, 2, leaf, leaf).await;
+            let root = pair(0, 4, left, right).await;
+            let mut parent = Hash::default();
+            for link in [false, true] {
+                let state = if link {
+                    lore_revision::state::State::deserialize(r.clone(), parent)
+                        .await
+                        .unwrap()
+                } else {
+                    lore_revision::state::State::new()
+                };
+                for i in 0..if link { 1 } else { 102 } {
+                    let name = if link {
+                        "link".into()
+                    } else {
+                        format!("file{i:03}")
+                    };
+                    let (size, hash) = if link {
+                        (2, leaf)
+                    } else if i == 0 {
+                        (8, root)
+                    } else {
+                        (0, Hash::default())
+                    };
+                    state
+                        .node_add_staged(
+                            r.clone(),
+                            ROOT_NODE,
+                            Node {
+                                flags: if link {NodeFlags::Link.bits()}else{NodeFlags::File.bits()},
+                                mode: 0o755,
+                                size,
+                                address: Address { context, hash },
+                                name_hash: lore_storage::hash::hash_string(&name),
+                                ..Default::default()
+                            },
+                            &name,
+                        )
+                        .await
+                        .unwrap();
+                }
+                let mut metadata = Metadata::new();
+                metadata.set_branch(branch).unwrap();
+                metadata
+                    .set_timestamp(lore_revision::util::time::timestamp())
+                    .unwrap();
+                metadata
+                    .set_string(lore_revision::metadata::CREATED_BY, "writer")
+                    .unwrap();
+                let rev = lore_revision::commit::commit_in_memory_revision(
+                    r.clone(),
+                    &lore_server::grpc::get_write_token(),
+                    state,
+                    metadata,
+                    parent,
+                    Hash::default(),
+                    branch,
+                )
+                .await
+                .unwrap();
+                try_store_latest(r.clone(), branch, rev, parent)
+                    .await
+                    .unwrap();
+                let result = revision_rpc(
+                    &app,
+                    "BranchPush",
+                    BranchPushRequest {
+                        id: id.clone(),
+                        revision_signature: rev.into(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let latest = read_edit_branch(&app).await.latest;
+                if link {
+                    assert!(result.is_empty());
+                    assert_eq!(hex::encode(latest), parent.to_string(), "{result:?}");
+                    post(&app,"drawio",json!({"path":"file000","base":blake3::hash(b"aa\0\0aaaa").to_string(),"content":"changed"})).await;
+                    let changed=Hash::from(read_edit_branch(&app).await.latest);
+                    let tree=lore_revision::state::State::deserialize(r.clone(),changed).await.unwrap();
+                    let (file,_)=tree.find_live_subnode_if_present(r.clone(),ROOT_NODE,lore_storage::hash::hash_string("file000")).await.unwrap().unwrap();
+                    assert_eq!(tree.node(r.clone(),file).await.unwrap().mode,0o755);
+                    return;
+                }
+                assert_eq!(result[0], 0, "{result:?}");
+                assert_eq!(hex::encode(latest), rev.to_string());
+                let key = format!("file:{rev}:{}", sha(b"file000"));
+                {
+                    let mut db = data.lock().unwrap();
+                    assert_eq!(db.state[&key]["count"], 4);
+                    let mut content = Vec::new();
+                    for n in 0..4 {
+                        let row = &db.state[&format!("{key}:{n}")];
+                        assert_eq!(row["offset"], n * 2);
+                        content.extend_from_slice(&db.blobs[row["sha256"].as_str().unwrap()]);
+                    }
+                    assert_eq!(content, b"aa\0\0aaaa");
+                    assert_eq!(
+                        db.state[&format!("file:{rev}:{}", sha(b"file001"))]["count"],
+                        0
+                    );
+                    db.reads = 0;
+                }
+                let page = post(&app, "list", json!({"ref":"artifact/edit"})).await;
+                assert_eq!(page.as_array().unwrap().len(), 100);
+                assert_eq!(data.lock().unwrap().reads, 100);
+                assert_eq!(page[0]["hash"], blake3::hash(b"aa\0\0aaaa").to_string());
+                assert_eq!(page[1]["hash"], blake3::hash(b"").to_string());
+                let tail = post(
+                    &app,
+                    "list",
+                    json!({"ref":"artifact/edit","cursor":page[99]["path"]}),
+                )
+                .await;
+                assert_eq!(tail.as_array().unwrap().len(), 2);
+                assert_eq!(data.lock().unwrap().reads, 102);
+                parent = rev;
+            }
+        })
+        .await;
+}
+
+// Empty protobufs may fail method validation, but every allowed path must reach gRPC-Web.
+#[tokio::test]
+async fn allowed_rpc_routes() {
+    let (url, _data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    for (service, methods) in [
+        (
+            "storage.v1.StorageService",
+            "Get GetMetadata GetResolved Query Verify MutableLoad Put PutResolved MutableStore MutableCompareAndSwap",
+        ),
+        (
+            "revision.v1.RevisionService",
+            "BranchGet BranchList BranchMetadataGet RevisionList BranchPush BranchCreate BranchDelete BranchMetadataSet",
+        ),
+        ("environment.v1.EnvironmentService", "EnvironmentGet"),
+        (
+            "repository.v1.RepositoryService",
+            "RepositoryGet RepositoryList RepositoryMetadataGet",
+        ),
+        ("user.v1.RepositoryRegistryService", "RepositoryList"),
+        ("user.v1.UserService", "UserGet UserFind"),
+    ] {
+        for method in methods.split_whitespace() {
+            let mut req = request(&format!("/lore.{service}/{method}"), REPO, Value::Null);
+            let mut body = vec![0, 0, 0, 0, 0];
+            if matches!(method, "RepositoryGet" | "RepositoryMetadataGet") {
+                body[4] = 18;
+                body.extend_from_slice(&[10, 16]);
+                body.extend_from_slice(&[17; 16]);
+            }
+            *req.body_mut() = Body::from(body);
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/grpc-web+proto",
+                "{method}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn drawing_limit_counts_decoded_bytes() {
+    let (url, _data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let stalled = || {
+        let mut req = request("/edge/finish", REPO, Value::Null);
+        *req.body_mut() = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
+        Box::pin(app.clone().oneshot(req))
+    };
+    let mut first = stalled();
+    let mut second = stalled();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(
+        status(&app, "drawio", Value::Null).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(first);
+    for (size, expected) in [
+        (4 << 20, StatusCode::NOT_FOUND),
+        ((4 << 20) + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        assert_eq!(
+            status(
+                &app,
+                "drawio",
+                json!({"path":"missing","base":"0".repeat(64),"content":"\n".repeat(size)})
+            )
+            .await,
+            expected
+        );
+    }
+}
+
+#[test]
+fn refuses_both_kinds_of_link() {
+    use lore_revision::node::Node;
+    use lore_revision::node::NodeExtFlags;
+    use lore_revision::node::NodeFlags;
+    use lore_server::edge::publishable;
+    let mut file = Node {
+        flags: NodeFlags::File.bits(),
+        ..Default::default()
+    };
+    assert!(publishable(&file));
+    file.ext_flags = NodeExtFlags::Symlink.bits();
+    assert!(!publishable(&file));
+    assert!(!publishable(&Node {
+        flags: NodeFlags::Link.bits(),
+        ..Default::default()
+    }));
+}
+
+#[tokio::test]
+async fn stalled_request_cannot_hold_shutdown_open() {
+    use std::time::Duration;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/stall", listener.local_addr().unwrap());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let shutdown = started.clone().notified_owned();
+    let app = Router::new().route(
+        "/stall",
+        any(move || async move {
+            started.notify_one();
+            std::future::pending::<StatusCode>().await
+        }),
+    );
+    let server = lore_server::edge::serve(listener, app, shutdown, Duration::from_millis(50));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    tokio::select! {
+        result=server=>assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>()),
+        _=client.get(url).send()=>panic!("request ended before shutdown"),
+        _=tokio::time::sleep(Duration::from_secs(10))=>panic!("shutdown stalled"),
+    }
 }

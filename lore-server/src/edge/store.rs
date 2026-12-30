@@ -1,3 +1,4 @@
+// Copyright 2026 Lore contributors
 // SPDX-License-Identifier: MIT
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +33,12 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(super) const LIMIT: usize = 8 << 20;
+pub(super) fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
 pub(super) fn sha(bytes: &[u8]) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
 }
@@ -41,7 +48,7 @@ pub(super) struct Store {
     pub actor: String,
     pub client: Client,
     pub url: String,
-    pub call: HeaderValue,
+    pub call: Option<HeaderValue>,
 }
 
 fn failure() -> StoreError {
@@ -74,7 +81,7 @@ impl Store {
         let mut req = self
             .client
             .request(method, format!("{}/{}", self.url, path))
-            .header("x-lore-call", self.call.clone());
+            .header("x-lore-call", self.call.clone().ok_or_else(failure)?);
         if let Some(data) = body {
             req = req
                 .header(
@@ -99,7 +106,7 @@ impl Store {
         Ok((status, bytes.into()))
     }
     pub async fn blob(&self, digest: &str) -> Result<Bytes, StoreError> {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !valid_digest(digest) {
             return Err(failure());
         }
         let (status, data) = self
@@ -173,7 +180,11 @@ impl Store {
     ) -> Result<Hash, StoreError> {
         self.check(p)?;
         let key = self.stored_typed_key(k, t);
-        for _ in 0..8 {
+        // Unrelated keys of the same type compete for the snapshot pointer too.
+        for attempt in 0..32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
+            }
             let (old, mut map) = self.snapshot(t).await?;
             let current = map.get(&key).copied().unwrap_or_default();
             if expected.is_some_and(|e| e != current) || value == current {
@@ -292,14 +303,13 @@ impl ImmutableStore for Store {
     }
     async fn get(self: Arc<Self>, p: Partition, a: Address) -> Result<StoreGetData, StoreError> {
         let (fragment, digest) = self.lookup(p, a).await?.ok_or_else(|| missing(a))?;
+        lore_storage::immutable_store::validate_fragment_size(&fragment)?;
         let payload = if digest.is_empty() {
             Bytes::new()
         } else {
             self.blob(&digest).await?
         };
-        if payload.len() != fragment.size_payload as usize {
-            return Err(failure());
-        }
+        lore_storage::immutable_store::validate_fragment_payload(&fragment, payload.len())?;
         Ok(StoreGetData {
             payload: Some(payload),
             ..StoreGetData::metadata(fragment, StoreMatch::MatchFull, p)
@@ -311,6 +321,7 @@ impl ImmutableStore for Store {
         a: Address,
     ) -> Result<StoreGetData, StoreError> {
         let (fragment, _) = self.lookup(p, a).await?.ok_or_else(|| missing(a))?;
+        lore_storage::immutable_store::validate_fragment_size(&fragment)?;
         Ok(StoreGetData::metadata(fragment, StoreMatch::MatchFull, p))
     }
     async fn query(
@@ -351,9 +362,7 @@ impl ImmutableStore for Store {
         // A second write can report the placement learned from the first write.
         // Placement belongs to this store, not to the immutable representation.
         f.flags &= !FragmentFlags::PayloadStored.bits();
-        if data.len() != f.size_payload as usize {
-            return Err(failure());
-        }
+        lore_storage::immutable_store::validate_fragment_payload(&f, data.len())?;
         let digest = if data.is_empty() {
             String::new()
         } else {

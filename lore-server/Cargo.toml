@@ -33,7 +33,7 @@ parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
 pin-project = { workspace = true }
 prost = { workspace = true }
-tonic-web = "0.14"
+tonic-web = { workspace = true }
 prost-types = { workspace = true }
 quinn = { workspace = true }
 quinn-proto = { workspace = true }
