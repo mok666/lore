@@ -49,7 +49,8 @@ ENV RUST_LOG=info
 RUN mkdir -p /data /etc/lore/certs
 VOLUME /data
 
-# gRPC (TCP) and QUIC (UDP) share one port; HTTP is separate. Ports follow the mounted config.
+# With LORE_EDGE_REPOSITORY and LORE_EDGE_STORE set, only the gateway listener starts.
+# The gateway uses 41339/tcp unless LORE_EDGE_PORT overrides it.
 EXPOSE 41337/tcp 41337/udp 41339/tcp
 
 ENTRYPOINT ["/usr/local/bin/loreserver"]

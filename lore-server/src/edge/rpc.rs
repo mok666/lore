@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::body::to_bytes;
+use axum::extract::Request;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use bytes::BufMut;
+use bytes::Bytes;
+use bytes::BytesMut;
+use lore_base::types::Partition;
+use lore_proto::lore::environment::v1::environment_service_server::EnvironmentServiceServer;
+use lore_proto::lore::model::v1::Repository;
+use lore_proto::lore::repository::v1 as repo;
+use lore_proto::lore::revision::v1 as rev;
+use lore_proto::lore::storage::v1::storage_service_server::StorageServiceServer;
+use lore_proto::lore::user::v1 as user;
+use prost::Message;
+use tonic::service::Routes;
+use tower::Layer;
+use tower::ServiceExt;
+
+use super::BAD;
+use super::DENIED;
+use super::FAILED;
+use super::Result;
+use super::Store;
+use crate::authnz::repository_authorizer::Action;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::VerifiedToken;
+use crate::grpc::environment::v1::service::LoreEnvironmentV1Service;
+use crate::grpc::revision::v1::branch_list::BranchListReads;
+use crate::grpc::revision::v1::service::LoreRevisionV1Service;
+use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
+use crate::grpc::server::RevisionListAcceleration;
+use crate::grpc::storage_service::LoreStorageService;
+use crate::hooks::HookDispatcher;
+use crate::notification::local::NotificationSender;
+
+struct Delegation(Partition);
+
+#[async_trait::async_trait]
+impl RepositoryAuthorizer for Delegation {
+    async fn check_repository_access(
+        &self,
+        _: Option<&VerifiedToken<'_>>,
+        id: Partition,
+        action: Action,
+    ) -> std::result::Result<(), tonic::Status> {
+        if id == self.0 && matches!(action, Action::Read | Action::Write) {
+            Ok(())
+        } else {
+            Err(tonic::Status::permission_denied("Outside delegated access"))
+        }
+    }
+
+    fn check_repository_access_sync(
+        &self,
+        _: Option<&VerifiedToken<'_>>,
+        id: Partition,
+        action: Action,
+    ) -> Option<std::result::Result<(), tonic::Status>> {
+        Some(if id == self.0 && matches!(action, Action::Read) {
+            Ok(())
+        } else {
+            Err(tonic::Status::permission_denied("Outside delegated access"))
+        })
+    }
+}
+
+fn frame(message: impl Message) -> BytesMut {
+    let mut data = BytesMut::with_capacity(message.encoded_len() + 5);
+    data.put_u8(0);
+    data.put_u32(message.encoded_len() as u32);
+    message.encode_raw(&mut data);
+    data
+}
+
+fn reply(message: impl Message) -> Response {
+    let mut body = frame(message);
+    let status = b"grpc-status: 0\r\n";
+    body.put_u8(128);
+    body.put_u32(status.len() as u32);
+    body.extend_from_slice(status);
+    (
+        [("content-type", "application/grpc-web+proto")],
+        body.freeze(),
+    )
+        .into_response()
+}
+
+async fn unary(req: &mut Request) -> Result<Bytes> {
+    let bytes = to_bytes(std::mem::take(req.body_mut()), 65536)
+        .await
+        .map_err(|_| BAD)?;
+    if bytes.len() < 5
+        || bytes[0] != 0
+        || u32::from_be_bytes(bytes[1..5].try_into().map_err(|_| BAD)?) as usize != bytes.len() - 5
+    {
+        return Err(BAD);
+    }
+    Ok(bytes.slice(5..))
+}
+
+pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Result<Response> {
+    let path = req.uri().path().to_owned();
+    let (service, method) = path.rsplit_once('/').ok_or(DENIED)?;
+    let id = Bytes::copy_from_slice(s.partition.data());
+    let auth = Arc::new(Delegation(s.partition));
+    let routes = match (service, method) {
+        (
+            "/lore.storage.v1.StorageService",
+            "Get"
+            | "GetMetadata"
+            | "GetResolved"
+            | "Query"
+            | "Verify"
+            | "MutableLoad"
+            | "Put"
+            | "PutResolved"
+            | "MutableStore"
+            | "MutableCompareAndSwap",
+        ) => Routes::new(
+            StorageServiceServer::new(LoreStorageService::new(s.clone(), s.clone(), s, auth))
+                .max_decoding_message_size(9 << 20),
+        ),
+        (
+            "/lore.revision.v1.RevisionService",
+            "BranchGet" | "BranchList" | "BranchMetadataGet" | "RevisionList" | "BranchPush"
+            | "BranchCreate" | "BranchDelete" | "BranchMetadataSet",
+        ) => {
+            if method == "BranchCreate" {
+                let mut input =
+                    rev::BranchCreateRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+                input.creator = Some(s.actor.clone());
+                *req.body_mut() = Body::from(frame(input).freeze());
+                req.headers_mut().remove("content-length");
+            }
+            let reads = BranchListReads::new(Duration::ZERO, &RevisionServiceInstrumentProvider)
+                .map_err(|_| FAILED)?;
+            let svc = LoreRevisionV1Service::new(
+                s.clone(),
+                None,
+                s,
+                Arc::new(NotificationSender::default()),
+                Arc::new(HookDispatcher::empty()),
+                auth,
+                100,
+                RevisionListAcceleration {
+                    step_keys: false,
+                    list_cache: false,
+                },
+                None,
+                Duration::from_secs(60),
+                NonZeroUsize::MIN,
+                reads,
+                NonZeroUsize::MIN,
+            );
+            Routes::new(rev::revision_service_server::RevisionServiceServer::new(
+                svc,
+            ))
+        }
+        ("/lore.environment.v1.EnvironmentService", "EnvironmentGet") => Routes::new(
+            EnvironmentServiceServer::new(LoreEnvironmentV1Service::new(Default::default())),
+        ),
+        ("/lore.repository.v1.RepositoryService", "RepositoryGet") => {
+            use repo::repository_get_request::Query;
+            match repo::RepositoryGetRequest::decode(unary(&mut req).await?)
+                .map_err(|_| BAD)?
+                .query
+            {
+                Some(Query::Id(v)) if v == id => (),
+                Some(Query::Name(v)) if v == name => (),
+                _ => return Err(DENIED),
+            }
+            return Ok(reply(repo::RepositoryGetResponse {
+                repository: Some(record(&s, name).await?),
+            }));
+        }
+        ("/lore.repository.v1.RepositoryService", "RepositoryList") => {
+            repo::RepositoryListRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+            return Ok(reply(repo::RepositoryListResponse {
+                repository: Some(record(&s, name).await?),
+            }));
+        }
+        ("/lore.repository.v1.RepositoryService", "RepositoryMetadataGet") => {
+            if repo::RepositoryMetadataGetRequest::decode(unary(&mut req).await?)
+                .map_err(|_| BAD)?
+                .id
+                != id
+            {
+                return Err(DENIED);
+            }
+            return Ok(reply(repo::RepositoryMetadataGetResponse {
+                metadata: record(&s, name).await?.metadata,
+            }));
+        }
+        ("/lore.user.v1.RepositoryRegistryService", "RepositoryList") => {
+            user::RepositoryListRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+            return Ok(reply(user::RepositoryListResponse {
+                id,
+                permission: vec!["read".into()],
+            }));
+        }
+        ("/lore.user.v1.UserService", "UserGet" | "UserFind") => {
+            let body = unary(&mut req).await?;
+            let partition = if method == "UserGet" {
+                user::UserGetRequest::decode(body)
+                    .map_err(|_| BAD)?
+                    .partition
+            } else {
+                user::UserFindRequest::decode(body)
+                    .map_err(|_| BAD)?
+                    .partition
+            };
+            if !partition.is_empty() && partition != id {
+                return Err(DENIED);
+            }
+            let user = vec![user::User {
+                id: s.actor.clone(),
+                username: s.actor.clone(),
+                display_name: s.actor.clone(),
+                ..Default::default()
+            }];
+            return Ok(if method == "UserGet" {
+                reply(user::UserGetResponse { user })
+            } else {
+                reply(user::UserFindResponse { user })
+            });
+        }
+        _ => return Err(DENIED),
+    };
+    let web = tonic_web::GrpcWebLayer::new().layer(routes);
+    let response = web.oneshot(req).await.map_err(|_| FAILED)?;
+    Ok(response.map(Body::new))
+}
+
+async fn record(s: &Arc<Store>, name: &str) -> Result<Repository> {
+    let repository = super::files::repo(s);
+    let default_branch_id =
+        match lore_revision::branch::load_name_to_id_local(repository.clone(), "main").await {
+            Ok(branch) => branch.into(),
+            Err(e) if e.is_branch_not_found() => Bytes::copy_from_slice(s.partition.data()),
+            Err(_) => return Err(FAILED),
+        };
+    let metadata = match lore_revision::repository::metadata_hash(repository).await {
+        Ok(hash) => hash.into(),
+        Err(e) if e.is_address_not_found() => Bytes::from_static(&[0; 32]),
+        Err(_) => return Err(FAILED),
+    };
+    Ok(Repository {
+        id: Bytes::copy_from_slice(s.partition.data()),
+        name: name.into(),
+        default_branch_id,
+        default_branch_name: "main".into(),
+        metadata,
+        ..Default::default()
+    })
+}

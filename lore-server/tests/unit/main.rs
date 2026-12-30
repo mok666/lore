@@ -36,3 +36,4 @@ mod util;
 fn init_test_policies() {
     lore_storage::assume_server_policies();
 }
+mod edge;
