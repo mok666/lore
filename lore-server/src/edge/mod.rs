@@ -43,6 +43,7 @@ struct Gateway {
     partition: Partition,
     url: String,
     client: reqwest::Client,
+    receive_bytes: Arc<tokio::sync::Semaphore>,
     assemblies: Arc<tokio::sync::Semaphore>,
     revisions: Arc<crate::grpc::revision::v1::service::LoreRevisionV1Service>,
 }
@@ -159,6 +160,7 @@ fn router(repo: String, url: String) -> anyhow::Result<Router> {
         call: None,
     });
     let gateway = Gateway {
+        receive_bytes: Arc::new(tokio::sync::Semaphore::new(3 * files::DRAW_BODY as usize)),
         assemblies: Arc::new(tokio::sync::Semaphore::new(2)),
         revisions: Arc::new(rpc::revisions(unbound)?),
         repo,
@@ -231,7 +233,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             if req.uri().path().starts_with("/edge/") {
-                return files::dispatch(store, req, &g.assemblies).await;
+                return files::dispatch(store, req, &g.receive_bytes, &g.assemblies).await;
             }
             if !matches!(
                 single(req.headers(), "content-type")?,
@@ -269,19 +271,32 @@ impl Publisher {
         &self,
         id: lore_base::types::Context,
         name: &str,
-        inherited: &lore_base::types::BranchPoint,
-    ) -> std::result::Result<bool, tonic::Status> {
+        inherited: Option<&lore_base::types::BranchPoint>,
+    ) -> std::result::Result<Option<Hash>, tonic::Status> {
         let repo = files::repo(&self.0);
         let error = |_| tonic::Status::unavailable("Could not read the created branch");
-        let registered = lore_revision::branch::load_name_to_id_local(repo.clone(), name)
-            .await
-            .map_err(error)?;
-        if registered != id {
-            return Ok(false);
+        match lore_revision::branch::load_name_to_id_local(repo.clone(), name).await {
+            Ok(registered) if registered == id => (),
+            Ok(_) => return Ok(None),
+            Err(e) if e.is_branch_not_found() => return Ok(None),
+            Err(e) => return Err(error(e)),
         }
         let metadata = lore_revision::branch::metadata_local(repo.clone(), id)
             .await
             .map_err(error)?;
+        if lore_revision::branch::leaves_name(&metadata, name) {
+            return Ok(None);
+        }
+        let latest = lore_revision::branch::load_latest(repo.clone(), id)
+            .await
+            .map_err(error)?;
+        // A restored branch may have advanced beyond its original branch point.
+        if !latest.is_zero() {
+            return Ok(Some(latest));
+        }
+        let Some(inherited) = inherited else {
+            return Ok(Some(latest));
+        };
         if lore_revision::branch::creator(&metadata).ok() != Some(self.0.actor.as_str())
             || !lore_revision::branch::stack(&metadata)
                 .first()
@@ -289,18 +304,12 @@ impl Publisher {
                     point.branch == inherited.branch && point.revision == inherited.revision
                 })
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let latest = lore_revision::branch::load_latest(repo.clone(), id)
+        lore_revision::branch::store_synced_latest(&repo, id, latest, inherited.revision)
             .await
             .map_err(error)?;
-        if latest.is_zero() {
-            lore_revision::branch::store_synced_latest(&repo, id, latest, inherited.revision)
-                .await
-                .map_err(error)?;
-            return Ok(true);
-        }
-        Ok(latest == inherited.revision)
+        Ok(Some(inherited.revision))
     }
 
     pub(crate) async fn validate(&self, revision: Hash) -> std::result::Result<(), tonic::Status> {

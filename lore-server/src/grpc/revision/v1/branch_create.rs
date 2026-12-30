@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchPoint;
+use lore_base::types::Hash;
 use lore_proto::lore::revision::v1::BranchCreateRequest;
 use lore_proto::lore::revision::v1::BranchCreateResponse;
 use lore_revision::branch;
@@ -103,18 +104,18 @@ pub async fn handler(
             .cloned()
             .map(BranchPoint::from)
             .filter(|point| !point.revision.is_zero());
-        let publication = publisher.zip(inherited).map(|(publisher, revision)| {
+        let publication = publisher.map(|publisher| {
             (
                 publisher,
-                revision,
+                inherited,
                 BranchId::from(req.id.clone()),
                 req.name.clone(),
             )
         });
-        if let Some((publisher, point, _, _)) = &publication {
+        if let Some((publisher, Some(point), _, _)) = &publication {
             publisher.validate(point.revision).await?;
         }
-        let created = branch_create_implementation(
+        let mut created = branch_create_implementation(
             req,
             caller_context,
             immutable_store,
@@ -124,15 +125,36 @@ pub async fn handler(
             instrument_provider,
         )
         .await;
-        if let Some((publisher, point, id, name)) = publication {
-            // Preserve ALREADY_EXISTS on a replay, but finish the original publication.
-            if created.is_ok()
-                || (created
-                    .as_ref()
-                    .is_err_and(|status| status.code() == tonic::Code::AlreadyExists)
-                    && publisher.recover_branch(id, &name, &point).await?)
-            {
-                publisher.publish(point.revision).await?;
+        if let Some((publisher, inherited, id, name)) = publication {
+            let latest = match &mut created {
+                Ok(response) => {
+                    let branch = response
+                        .get_mut()
+                        .branch
+                        .as_mut()
+                        .ok_or_else(|| Status::internal("Missing created branch"))?;
+                    // A restore keeps its latest revision even with an empty stack.
+                    // The generic response also uses zero for a failed read.
+                    let mut latest = Hash::from(branch.latest.clone());
+                    if latest.is_zero() {
+                        latest = publisher
+                            .recover_branch(id, &name, inherited.as_ref())
+                            .await?
+                            .ok_or_else(|| Status::aborted("The created branch changed"))?;
+                        branch.latest = latest.into();
+                    }
+                    Some(latest)
+                }
+                // Preserve ALREADY_EXISTS on replay while finishing interrupted publication.
+                Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                    publisher
+                        .recover_branch(id, &name, inherited.as_ref())
+                        .await?
+                }
+                Err(_) => None,
+            };
+            if let Some(revision) = latest.filter(|revision| !revision.is_zero()) {
+                publisher.publish(revision).await?;
             }
         }
         created

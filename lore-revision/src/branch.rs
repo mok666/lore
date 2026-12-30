@@ -1002,11 +1002,10 @@ fn live_fallback_id(
     }
 }
 
-/// Whether `metadata`, the metadata of the id derived from `name`, says the branch has left `name`:
-/// it is archived ([`is_archived`]), or it names the branch otherwise, as a restore under another
-/// name leaves it, compared regardless of case, as the name's mapping key is ([`fold_eq`]).
-/// Metadata without a name says neither.
-fn leaves_name(metadata: &Metadata, name: &str) -> bool {
+/// Whether the branch is archived or its recorded name differs from `name`,
+/// compared regardless of case like the mapping key. Metadata without a
+/// name or archive stamp says neither.
+pub fn leaves_name(metadata: &Metadata, name: &str) -> bool {
     is_archived(metadata) || branch::name(metadata).is_ok_and(|held| !fold_eq(held, name))
 }
 

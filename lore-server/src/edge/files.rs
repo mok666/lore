@@ -46,7 +46,7 @@ use crate::grpc::get_write_token;
 
 pub(super) const CONFLICT: StatusCode = StatusCode::CONFLICT;
 const LARGE: StatusCode = StatusCode::PAYLOAD_TOO_LARGE;
-const EDIT: &str = "artifact/edit";
+pub(super) const EDIT: &str = "artifact/edit";
 
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or(BAD)
@@ -538,26 +538,33 @@ async fn commit(
         })
 }
 
+// One byte of drawing text can occupy six bytes in a JSON escape.
+pub(super) const DRAW_BODY: u32 = 6 * (4 << 20) + 16384;
+
 pub(super) async fn dispatch(
     s: Arc<Store>,
     req: Request,
+    receive_bytes: &tokio::sync::Semaphore,
     assemblies: &tokio::sync::Semaphore,
 ) -> Result<Response> {
     let op = req.uri().path().to_owned();
-    // One byte of drawing text can occupy six bytes in a JSON escape.
     let limit = if op == "/edge/drawio" {
-        6 * (4 << 20) + 16384
+        DRAW_BODY
     } else {
         8 << 20
     };
+    // Reserve the full route limit even for chunked or misreported bodies.
+    let reservation = receive_bytes
+        .try_acquire_many(limit)
+        .map_err(|_busy| StatusCode::TOO_MANY_REQUESTS)?;
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        to_bytes(req.into_body(), limit),
+        to_bytes(req.into_body(), limit as usize),
     )
     .await
     .map_err(|_elapsed| StatusCode::REQUEST_TIMEOUT)?
     .map_err(|_source| LARGE)?;
-    let _permit = if matches!(op.as_str(), "/edge/finish" | "/edge/drawio") {
+    let permit = if matches!(op.as_str(), "/edge/finish" | "/edge/drawio") {
         Some(
             assemblies
                 .try_acquire()
@@ -568,6 +575,12 @@ pub(super) async fn dispatch(
     };
 
     let v: Value = serde_json::from_slice(&body).map_err(super::malformed)?;
+    drop(body);
+    // Assembly slots bound the parsed bodies for these two routes. Other
+    // operations retain their reservation while the JSON is in use.
+    if permit.is_some() {
+        drop(reservation);
+    }
     if op == "/edge/list" {
         let name = field(&v, "ref")?;
         let (_, rev) = head(&repo(&s), name).await?.ok_or(StatusCode::NOT_FOUND)?;

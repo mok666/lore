@@ -75,8 +75,25 @@ before a branch push can advance the latest revision.
 
 `/edge/drawio` accepts up to 4 MiB of UTF-8 content, including an empty string.
 It returns the new content hash in `base`, the branch in `ref` and the revision
-in the `x-lore-revision` response header. The listener handles two concurrent
-finish or drawing requests and returns 429 while both slots are busy. A stale base returns 409. Retry an
+in the `x-lore-revision` response header.
+
+Before reading a file request, the listener reserves the route's body limit
+from a shared budget of three maximum drawing bodies (each 24 MiB plus
+16 KiB). Other file routes reserve 8 MiB each. Finish and drawing requests
+acquire one of two assembly slots after receipt and release their byte
+reservation after parsing. Other file requests keep their reservation
+while holding the parsed body.
+Exhausting either limit returns 429. A 60-second read timeout returns 408.
+
+Repository discovery reports the live `main` branch or falls back to
+`artifact/edit`. If neither exists, the default ID and name are empty.
+Restoring a branch republishes its stored latest revision. A request with
+a nonzero inherited revision can repair a missing pointer when the caller
+and branch point match the stored metadata. A retry with the same ID and
+name repairs publication of the current revision before returning
+`ALREADY_EXISTS`.
+
+A stale base returns 409. Retry an
 interrupted edit with the same actor, path, base and content. The latest revision records
 an operation digest. If it matches, the server repairs the completion record
 and missing indexes and returns the same revision. The parent revision

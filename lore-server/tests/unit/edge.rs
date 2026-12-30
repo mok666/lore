@@ -101,6 +101,7 @@ struct Data {
     keys: Vec<String>,
     fail: Option<&'static str>,
     fail_leaf: Option<u64>,
+    fail_latest: bool,
     reads: usize,
     requests: usize,
     blob_reads: HashMap<String, usize>,
@@ -171,6 +172,17 @@ async fn store(
     );
     let current = db.state.get(key).cloned().unwrap_or_default();
     if method == Method::GET {
+        if db.fail_latest
+            && !db.keys.is_empty()
+            && key
+                == format!(
+                    "state:keys:{}",
+                    lore_storage::KeyType::BranchLatestPointer as u8
+                )
+        {
+            db.fail_latest = false;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         db.reads += usize::from(key.starts_with("file:"));
         return Json(current).into_response();
     }
@@ -276,7 +288,9 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
         status(&app, "finish", finish.clone()).await,
         StatusCode::BAD_GATEWAY
     );
-    let committed = read_edit_branch(&app).await.latest;
+    let edit = read_edit_branch(&app).await;
+    assert_eq!(default_branch(&app).await, edit);
+    let committed = edit.latest;
     let result = post(&app, "finish", finish.clone()).await;
     assert_eq!(result["rev"], hex::encode(committed));
     let rev = result["rev"].as_str().unwrap();
@@ -1639,4 +1653,294 @@ async fn unary_body_has_a_deadline() {
                 .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn receive_budget_is_shared_and_released() {
+    let app = router(REPO.into(), "http://127.0.0.1:1".into()).unwrap();
+    let stalled = || {
+        let mut req = request("/edge/drawio", REPO, Value::Null);
+        *req.body_mut() = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
+        Box::pin(app.clone().oneshot(req))
+    };
+    let mut pending = [stalled(), stalled(), stalled()];
+    for request in &mut pending {
+        assert!(futures::poll!(request).is_pending());
+    }
+    assert_eq!(
+        status(&app, "finish", Value::Null).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let [first, second, third] = pending;
+    drop(first);
+    assert_eq!(
+        status(&app, "drawio", Value::Null).await,
+        StatusCode::BAD_REQUEST
+    );
+    for request in [second, third] {
+        assert_eq!(request.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    for request in &mut [stalled(), stalled(), stalled()] {
+        assert!(futures::poll!(request).is_pending());
+    }
+}
+
+#[tokio::test]
+async fn parsed_file_bodies_stay_bounded_during_store_reads() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    data.lock().unwrap().hold = Some(Arc::new(tokio::sync::Notify::new()));
+    let mut requests: Vec<_> = (0..9)
+        .map(|_| {
+            Box::pin(app.clone().oneshot(request(
+                "/edge/list",
+                REPO,
+                json!({"ref":"main","extra":"ignored"}),
+            )))
+        })
+        .collect();
+    for read in &mut requests {
+        assert!(futures::poll!(read).is_pending());
+    }
+    assert_eq!(
+        status(&app, "finish", Value::Null).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(requests);
+    let assembling = || {
+        Box::pin(app.clone().oneshot(request(
+            "/edge/finish",
+            REPO,
+            json!({"id":"waiting","expected":"0".repeat(64)}),
+        )))
+    };
+    let mut first = assembling();
+    let mut second = assembling();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(
+        status(&app, "drawio", Value::Null).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(first);
+    assert_eq!(
+        status(&app, "finish", Value::Null).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn discovery_skips_a_stale_name_mapping() {
+    with_repository(async |app, _, repo, main| {
+        let (edit, response) = create_branch(&app, "Artifact/Edit", vec![]).await;
+        assert!(!response.is_empty());
+        assert_eq!(default_branch(&app).await.id, Bytes::from(main));
+        let (other, response) = create_branch(&app, "other", vec![]).await;
+        assert!(!response.is_empty());
+        lore_revision::branch::claim_name(repo.clone(), "main", main, other)
+            .await
+            .unwrap();
+        assert_eq!(default_branch(&app).await.id, Bytes::from(edit));
+        let absent = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        lore_revision::branch::claim_name(repo, "main", other, absent)
+            .await
+            .unwrap();
+        assert_eq!(default_branch(&app).await.id, Bytes::from(edit));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_conflict_preserves_already_exists() {
+    with_repository(async |app, _, _, main| {
+        let request = rpc_request(
+            "/lore.revision.v1.RevisionService/BranchCreate",
+            lore_proto::lore::revision::v1::BranchCreateRequest {
+                id: main.into(),
+                name: "unused".into(),
+                category: lore_revision::branch::default_category().into(),
+                ..Default::default()
+            },
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.headers()["grpc-status"], "6");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn empty_repository_has_no_default_and_metadata_reads_skip_branch_lookups() {
+    use bytes::Buf;
+    use lore_proto::lore::repository::v1 as repository;
+    use prost::Message;
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let record = repository_record(&app).await;
+    assert!(record.default_branch_id.is_empty());
+    assert!(record.default_branch_name.is_empty());
+    let before = data.lock().unwrap().requests;
+    let request = rpc_request(
+        "/lore.repository.v1.RepositoryService/RepositoryMetadataGet",
+        repository::RepositoryMetadataGetRequest { id: record.id },
+    );
+    let response = app.oneshot(request).await.unwrap();
+    let mut frame = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(frame.get_u8(), 0);
+    let len = frame.get_u32();
+    let result =
+        repository::RepositoryMetadataGetResponse::decode(frame.split_to(len as usize)).unwrap();
+    assert_eq!(result.metadata, record.metadata);
+    assert_eq!(data.lock().unwrap().requests - before, 1);
+}
+
+async fn repository_record(app: &Router) -> lore_proto::lore::model::v1::Repository {
+    use bytes::Buf;
+    use lore_proto::lore::repository::v1 as repository;
+    use prost::Message;
+    let request = rpc_request(
+        "/lore.repository.v1.RepositoryService/RepositoryGet",
+        repository::RepositoryGetRequest {
+            query: Some(repository::repository_get_request::Query::Name(REPO.into())),
+        },
+    );
+    let response = app.clone().oneshot(request).await.unwrap();
+    let mut frame = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(frame.get_u8(), 0);
+    let len = frame.get_u32();
+    repository::RepositoryGetResponse::decode(frame.split_to(len as usize))
+        .unwrap()
+        .repository
+        .unwrap()
+}
+
+async fn default_branch(app: &Router) -> lore_proto::lore::model::v1::Branch {
+    use bytes::Buf;
+    use lore_proto::lore::revision::v1 as revision;
+    use prost::Message;
+    let record = repository_record(app).await;
+    let mut frame = revision_rpc(
+        app,
+        "BranchGet",
+        revision::BranchGetRequest {
+            query: Some(revision::branch_get_request::Query::Id(
+                record.default_branch_id.clone(),
+            )),
+        },
+    )
+    .await;
+    assert!(!frame.is_empty(), "the advertised branch must exist");
+    assert_eq!(frame.get_u8(), 0);
+    let len = frame.get_u32();
+    let branch = revision::BranchGetResponse::decode(frame.split_to(len as usize))
+        .unwrap()
+        .branch
+        .unwrap();
+    assert_eq!(branch.name, record.default_branch_name);
+    assert_eq!(branch.id, record.default_branch_id);
+    branch
+}
+
+#[tokio::test]
+async fn restore_republishes_stored_head() {
+    restore_branch(false, false).await;
+}
+
+#[tokio::test]
+async fn restore_rechecks_an_unreadable_latest_revision() {
+    restore_branch(false, true).await;
+}
+
+#[tokio::test]
+async fn restore_repairs_missing_inherited_pointer() {
+    restore_branch(true, false).await;
+}
+
+async fn restore_branch(partial: bool, fail_latest: bool) {
+    use bytes::Buf;
+    use lore_proto::lore::revision::v1 as revision;
+    use prost::Message;
+    with_repository(async |app, data, repo, branch| {
+        let rev = unpushed(repo.clone(), branch, 3, false).await;
+        let stack = vec![lore_proto::lore::model::v1::BranchPoint {
+            branch_id: branch.into(),
+            revision_signature: rev.into(),
+        }];
+        let (id, created) = create_branch(&app, "child", stack.clone()).await;
+        assert!(!created.is_empty());
+        assert!(
+            !revision_rpc(
+                &app,
+                "BranchDelete",
+                revision::BranchDeleteRequest { id: id.into() }
+            )
+            .await
+            .is_empty()
+        );
+        let key = format!("file:{rev}:{}", sha(b"file"));
+        assert!(data.lock().unwrap().state.remove(&key).is_some());
+        if partial {
+            lore_server::grpc::handlers::branch_push::try_store_latest(
+                repo.clone(),
+                id,
+                rev,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let request = revision::BranchCreateRequest {
+            id: id.into(),
+            name: "child".into(),
+            category: lore_revision::branch::default_category().into(),
+            stack: if partial { stack } else { vec![] },
+            ..Default::default()
+        };
+        // Ignore latest lookups during name resolution before the restore writes.
+        data.lock().unwrap().keys.clear();
+        data.lock().unwrap().fail_latest = fail_latest;
+        let mut frame = revision_rpc(&app, "BranchCreate", request.clone()).await;
+        assert!(!data.lock().unwrap().fail_latest);
+        assert!(!frame.is_empty());
+        assert_eq!(frame.get_u8(), 0);
+        let len = frame.get_u32();
+        let restored = revision::BranchCreateResponse::decode(frame.split_to(len as usize))
+            .unwrap()
+            .branch
+            .unwrap();
+        assert_eq!(restored.latest, Bytes::from(rev));
+        assert_eq!(
+            lore_revision::branch::load_latest(repo.clone(), id)
+                .await
+                .unwrap(),
+            rev
+        );
+        assert!(data.lock().unwrap().state.remove(&key).is_some());
+        let retry = rpc_request(
+            "/lore.revision.v1.RevisionService/BranchCreate",
+            request.clone(),
+        );
+        let response = app.clone().oneshot(retry).await.unwrap();
+        assert_eq!(response.headers()["grpc-status"], "6");
+        assert!(data.lock().unwrap().state.contains_key(&key));
+        assert_eq!(
+            post(&app, "list", json!({"ref":"child"})).await[0]["size"],
+            3
+        );
+        if partial {
+            let advanced = unpushed(repo.clone(), branch, 3, false).await;
+            lore_server::grpc::handlers::branch_push::try_store_latest(repo, id, rev, advanced)
+                .await
+                .unwrap();
+            let retry = rpc_request("/lore.revision.v1.RevisionService/BranchCreate", request);
+            let response = app.oneshot(retry).await.unwrap();
+            assert_eq!(response.headers()["grpc-status"], "6");
+            assert!(
+                data.lock()
+                    .unwrap()
+                    .state
+                    .contains_key(&format!("file:{advanced}:{}", sha(b"file")))
+            );
+        }
+    })
+    .await;
 }
