@@ -24,6 +24,13 @@ use lore_base::types::Partition;
 use store::Store;
 
 type Result<T> = std::result::Result<T, StatusCode>;
+// Do not propagate upstream diagnostics or request data across the delegation boundary.
+fn unavailable<E>(_: E) -> StatusCode {
+    FAILED
+}
+fn malformed<E>(_: E) -> StatusCode {
+    BAD
+}
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const FAILED: StatusCode = StatusCode::BAD_GATEWAY;
@@ -68,9 +75,10 @@ pub fn router(repo: String, url: String) -> anyhow::Result<Router> {
             && !repo.contains([',', '/', '\\']),
         "Invalid edge repository"
     );
-    let partition = uuid::Uuid::parse_str(&repo)
-        .map(Partition::from)
-        .unwrap_or_else(|_| Partition::from(&Hash::hash_buffer(repo.as_bytes()).data()[..16]));
+    let partition = uuid::Uuid::parse_str(&repo).map_or_else(
+        |_invalid_uuid| Partition::from(&Hash::hash_buffer(repo.as_bytes()).data()[..16]),
+        Partition::from,
+    );
     anyhow::ensure!(!partition.is_zero(), "Invalid edge partition");
     let gateway = Gateway {
         repo,
@@ -90,7 +98,11 @@ pub fn router(repo: String, url: String) -> anyhow::Result<Router> {
 
 fn single<'a>(headers: &'a HeaderMap, key: &str) -> Result<&'a str> {
     let mut values = headers.get_all(key).iter();
-    let value = values.next().ok_or(DENIED)?.to_str().map_err(|_| DENIED)?;
+    let value = values
+        .next()
+        .ok_or(DENIED)?
+        .to_str()
+        .map_err(|_source| DENIED)?;
     if values.next().is_some() || value.trim() != value || value.is_empty() || value.contains(',') {
         return Err(DENIED);
     }
@@ -106,7 +118,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
     if actor.len() > 256 {
         return Err(DENIED);
     }
-    let mut call = HeaderValue::from_str(single(h, "x-lore-call")?).map_err(|_| DENIED)?;
+    let mut call = HeaderValue::from_str(single(h, "x-lore-call")?).map_err(|_source| DENIED)?;
     call.set_sensitive(true);
     for key in ["urc-repository-id-bin", "lore-partition-bin"] {
         if h.contains_key(key) {
@@ -114,7 +126,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
             let id = STANDARD
                 .decode(value)
                 .or_else(|_| STANDARD_NO_PAD.decode(value))
-                .map_err(|_| DENIED)?;
+                .map_err(|_source| DENIED)?;
             if id != g.partition.data() {
                 return Err(DENIED);
             }
@@ -144,7 +156,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
             req.headers_mut().insert(
                 "lore-partition-bin",
                 HeaderValue::from_str(&STANDARD_NO_PAD.encode(g.partition.data()))
-                    .map_err(|_| BAD)?,
+                    .map_err(malformed)?,
             );
             req.extensions_mut()
                 .insert(crate::auth::jwt::AuthorizationToken {
@@ -167,6 +179,6 @@ impl Publisher {
         files::index(self.0, revision, None)
             .await
             .map(|_| ())
-            .map_err(|_| tonic::Status::unavailable("Could not publish the revision index"))
+            .map_err(|_source| tonic::Status::unavailable("Could not publish the revision index"))
     }
 }

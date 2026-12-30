@@ -155,6 +155,8 @@ async fn fixture() -> (String, Arc<Mutex<Data>>) {
     let app = Router::new()
         .route("/{*path}", any(store))
         .with_state(data.clone());
+    // Drop the mock store with the test runtime. It has no Lore execution context.
+    #[allow(clippy::disallowed_methods)]
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, data)
 }
@@ -229,6 +231,19 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     assert_eq!(post(&app, "finish", finish).await, result);
     let list = post(&app, "list", json!({"ref":"artifact/edit","cursor":""})).await;
     assert_eq!(list[0]["hash"], hash);
+    assert_eq!(list[0]["path"], "dir/a.drawio");
+    let branch = read_edit_branch(&app).await;
+    assert_eq!(branch.creator, "writer");
+    assert_eq!(hex::encode(branch.latest), rev);
+    let stale = request(
+        "/edge/finish",
+        REPO,
+        json!({"id":"one","expected":"1".repeat(64)}),
+    );
+    assert_eq!(
+        app.clone().oneshot(stale).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
     let diagram = post(
         &app,
         "drawio",
@@ -236,6 +251,47 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     )
     .await;
     assert_eq!(diagram["ref"], "artifact/edit");
+    let stale = request(
+        "/edge/drawio",
+        REPO,
+        json!({"path":"dir/a.drawio","base":hash,"content":"<mxfile>other</mxfile>"}),
+    );
+    assert_eq!(
+        app.oneshot(stale).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+}
+
+async fn read_edit_branch(app: &Router) -> lore_proto::lore::model::v1::Branch {
+    use bytes::Buf;
+    use bytes::BufMut;
+    use bytes::BytesMut;
+    use lore_proto::lore::revision::v1::BranchGetRequest;
+    use lore_proto::lore::revision::v1::BranchGetResponse;
+    use lore_proto::lore::revision::v1::branch_get_request::Query;
+    use prost::Message;
+    let input = BranchGetRequest {
+        query: Some(Query::Name("artifact/edit".into())),
+    };
+    let mut frame = BytesMut::new();
+    frame.put_u8(0);
+    frame.put_u32(input.encoded_len() as u32);
+    input.encode(&mut frame).unwrap();
+    let mut req = request(
+        "/lore.revision.v1.RevisionService/BranchGet",
+        REPO,
+        Value::Null,
+    );
+    *req.body_mut() = Body::from(frame.freeze());
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut data = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(data.get_u8(), 0);
+    let len = data.get_u32();
+    BranchGetResponse::decode(data.split_to(len as usize))
+        .unwrap()
+        .branch
+        .unwrap()
 }
 // Two messages on each stream exercise the binary adapter in both directions.
 #[tokio::test]
@@ -252,7 +308,7 @@ async fn storage_stream_round_trip() {
     let app = router(REPO.into(), url).unwrap();
     let mut put = BytesMut::new();
     let mut get = BytesMut::new();
-    for value in [b'a', b'b'] {
+    for value in *b"ab" {
         let payload = Bytes::from(vec![value; 32]);
         let address = Address {
             hash: Bytes::copy_from_slice(blake3::hash(&payload).as_bytes()),
@@ -302,4 +358,45 @@ async fn storage_stream_round_trip() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn container_entry_point_serves_ready_without_local_configuration() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_loreserver"))
+        .args(["--config", "/etc/lore/config"])
+        .env("LORE_EDGE_REPOSITORY", REPO)
+        .env("LORE_EDGE_STORE", "http://127.0.0.1:1")
+        .env("LORE_EDGE_PORT", port.to_string())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let response = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            assert!(child.try_wait().unwrap().is_none());
+            if let Ok(response) = client.get(format!("{url}/ready")).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let denied = client
+        .post(format!("{url}/edge/list"))
+        .header("x-lore-repo", "foreign")
+        .header("x-lore-actor", "writer")
+        .header("x-lore-call", "synthetic")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    child.kill().await.unwrap();
 }

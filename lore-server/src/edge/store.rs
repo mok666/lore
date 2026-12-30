@@ -10,6 +10,7 @@ use lore_base::error::AddressNotFound;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
+use lore_base::types::FragmentFlags;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_storage::FlushOptions;
@@ -86,10 +87,10 @@ impl Store {
                 )
                 .body(data);
         }
-        let mut res = req.send().await.map_err(|_| failure())?;
+        let mut res = req.send().await.map_err(|_source| failure())?;
         let status = res.status();
         let mut bytes = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| failure())? {
+        while let Some(chunk) = res.chunk().await.map_err(|_source| failure())? {
             if chunk.len() > limit - bytes.len() {
                 return Err(failure());
             }
@@ -115,7 +116,7 @@ impl Store {
         }
         let digest = sha(&data);
         let (status, body) = self.request("blobs", Some(data), 1024).await?;
-        let reply: Value = serde_json::from_slice(&body).map_err(|_| failure())?;
+        let reply: Value = serde_json::from_slice(&body).map_err(|_source| failure())?;
         if status != StatusCode::OK || reply["sha256"] != digest {
             return Err(failure());
         }
@@ -126,7 +127,7 @@ impl Store {
         if status != StatusCode::OK {
             return Err(failure());
         }
-        serde_json::from_slice(&body).map_err(|_| failure())
+        serde_json::from_slice(&body).map_err(|_source| failure())
     }
     pub async fn cas(
         &self,
@@ -158,7 +159,7 @@ impl Store {
             Map::new()
         } else {
             let bytes = self.blob(old.as_str().ok_or_else(failure)?).await?;
-            serde_json::from_slice(&bytes).map_err(|_| failure())?
+            serde_json::from_slice(&bytes).map_err(|_source| failure())?
         };
         Ok((old, map))
     }
@@ -187,8 +188,12 @@ impl Store {
                 Value::Null
             } else {
                 Value::String(
-                    self.upload(serde_json::to_vec(&map).map_err(|_| failure())?.into())
-                        .await?,
+                    self.upload(
+                        serde_json::to_vec(&map)
+                            .map_err(|_source| failure())?
+                            .into(),
+                    )
+                    .await?,
                 )
             };
             if self
@@ -207,7 +212,7 @@ impl Store {
     ) -> Result<Option<(Fragment, String)>, StoreError> {
         self.check(p)?;
         let value = self.state(&fragment_key(a)).await?;
-        serde_json::from_value(value).map_err(|_| failure())
+        serde_json::from_value(value).map_err(|_source| failure())
     }
 }
 
@@ -337,12 +342,15 @@ impl ImmutableStore for Store {
         self: Arc<Self>,
         p: Partition,
         a: Address,
-        f: Fragment,
+        mut f: Fragment,
         payload: Option<Bytes>,
         _: bool,
     ) -> Result<(), StoreError> {
         self.check(p)?;
         let data = payload.ok_or_else(failure)?;
+        // A second write can report the placement learned from the first write.
+        // Placement belongs to this store, not to the immutable representation.
+        f.flags &= !FragmentFlags::PayloadStored.bits();
         if data.len() != f.size_payload as usize {
             return Err(failure());
         }

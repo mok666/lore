@@ -95,10 +95,11 @@ fn reply(message: impl Message) -> Response {
 async fn unary(req: &mut Request) -> Result<Bytes> {
     let bytes = to_bytes(std::mem::take(req.body_mut()), 65536)
         .await
-        .map_err(|_| BAD)?;
+        .map_err(super::malformed)?;
     if bytes.len() < 5
         || bytes[0] != 0
-        || u32::from_be_bytes(bytes[1..5].try_into().map_err(|_| BAD)?) as usize != bytes.len() - 5
+        || u32::from_be_bytes(bytes[1..5].try_into().map_err(super::malformed)?) as usize
+            != bytes.len() - 5
     {
         return Err(BAD);
     }
@@ -133,14 +134,14 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
             | "BranchCreate" | "BranchDelete" | "BranchMetadataSet",
         ) => {
             if method == "BranchCreate" {
-                let mut input =
-                    rev::BranchCreateRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+                let mut input = rev::BranchCreateRequest::decode(unary(&mut req).await?)
+                    .map_err(super::malformed)?;
                 input.creator = Some(s.actor.clone());
                 *req.body_mut() = Body::from(frame(input).freeze());
                 req.headers_mut().remove("content-length");
             }
             let reads = BranchListReads::new(Duration::ZERO, &RevisionServiceInstrumentProvider)
-                .map_err(|_| FAILED)?;
+                .map_err(super::unavailable)?;
             let svc = LoreRevisionV1Service::new(
                 s.clone(),
                 None,
@@ -169,7 +170,7 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
         ("/lore.repository.v1.RepositoryService", "RepositoryGet") => {
             use repo::repository_get_request::Query;
             match repo::RepositoryGetRequest::decode(unary(&mut req).await?)
-                .map_err(|_| BAD)?
+                .map_err(super::malformed)?
                 .query
             {
                 Some(Query::Id(v)) if v == id => (),
@@ -181,14 +182,15 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
             }));
         }
         ("/lore.repository.v1.RepositoryService", "RepositoryList") => {
-            repo::RepositoryListRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+            repo::RepositoryListRequest::decode(unary(&mut req).await?)
+                .map_err(super::malformed)?;
             return Ok(reply(repo::RepositoryListResponse {
                 repository: Some(record(&s, name).await?),
             }));
         }
         ("/lore.repository.v1.RepositoryService", "RepositoryMetadataGet") => {
             if repo::RepositoryMetadataGetRequest::decode(unary(&mut req).await?)
-                .map_err(|_| BAD)?
+                .map_err(super::malformed)?
                 .id
                 != id
             {
@@ -199,7 +201,8 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
             }));
         }
         ("/lore.user.v1.RepositoryRegistryService", "RepositoryList") => {
-            user::RepositoryListRequest::decode(unary(&mut req).await?).map_err(|_| BAD)?;
+            user::RepositoryListRequest::decode(unary(&mut req).await?)
+                .map_err(super::malformed)?;
             return Ok(reply(user::RepositoryListResponse {
                 id,
                 permission: vec!["read".into()],
@@ -209,11 +212,11 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
             let body = unary(&mut req).await?;
             let partition = if method == "UserGet" {
                 user::UserGetRequest::decode(body)
-                    .map_err(|_| BAD)?
+                    .map_err(super::malformed)?
                     .partition
             } else {
                 user::UserFindRequest::decode(body)
-                    .map_err(|_| BAD)?
+                    .map_err(super::malformed)?
                     .partition
             };
             if !partition.is_empty() && partition != id {
@@ -234,7 +237,7 @@ pub(super) async fn dispatch(s: Arc<Store>, name: &str, mut req: Request) -> Res
         _ => return Err(DENIED),
     };
     let web = tonic_web::GrpcWebLayer::new().layer(routes);
-    let response = web.oneshot(req).await.map_err(|_| FAILED)?;
+    let response = web.oneshot(req).await.map_err(super::unavailable)?;
     Ok(response.map(Body::new))
 }
 

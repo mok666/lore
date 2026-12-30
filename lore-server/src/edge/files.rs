@@ -85,7 +85,9 @@ async fn tree(r: &Arc<RepositoryContext>, rev: Hash) -> Result<Arc<State>> {
     if rev.is_zero() {
         return Ok(State::new());
     }
-    State::deserialize(r.clone(), rev).await.map_err(|_| FAILED)
+    State::deserialize(r.clone(), rev)
+        .await
+        .map_err(super::unavailable)
 }
 
 async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: u64) -> Result<()> {
@@ -98,7 +100,11 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         if depth > 16 || start != offset {
             return Err(FAILED);
         }
-        let data = s.clone().get(s.partition, a).await.map_err(|_| FAILED)?;
+        let data = s
+            .clone()
+            .get(s.partition, a)
+            .await
+            .map_err(super::unavailable)?;
         let f = data.fragment;
         let payload = data.payload.ok_or(FAILED)?;
         if f.flags & FragmentFlags::PayloadFragmented != 0 {
@@ -126,7 +132,7 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         }
         let plain = if f.flags & FragmentFlags::PayloadCompressed != 0 {
             lore_storage::decompress(f, &payload)
-                .map_err(|_| FAILED)?
+                .map_err(super::unavailable)?
                 .1
                 .freeze()
         } else {
@@ -140,7 +146,7 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         if !s
             .insert(&format!("{key}:{count}"), &leaf)
             .await
-            .map_err(|_| FAILED)?
+            .map_err(super::unavailable)?
         {
             return Err(CONFLICT);
         }
@@ -151,7 +157,7 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         return Err(FAILED);
     }
     let summary = json!({"hash":hash.finalize().to_hex().to_string(),"size":size,"count":count});
-    if !s.insert(&key, &summary).await.map_err(|_| FAILED)? {
+    if !s.insert(&key, &summary).await.map_err(super::unavailable)? {
         return Err(CONFLICT);
     }
     Ok(())
@@ -166,9 +172,12 @@ pub(super) async fn index(s: Arc<Store>, rev: Hash, cursor: Option<&str>) -> Res
         for id in state
             .node_children(r.clone(), parent)
             .await
-            .map_err(|_| FAILED)?
+            .map_err(super::unavailable)?
         {
-            let node = state.node(r.clone(), id).await.map_err(|_| FAILED)?;
+            let node = state
+                .node(r.clone(), id)
+                .await
+                .map_err(super::unavailable)?;
             if node.is_deleted() {
                 continue;
             }
@@ -179,7 +188,10 @@ pub(super) async fn index(s: Arc<Store>, rev: Hash, cursor: Option<&str>) -> Res
                 pending.push(id);
                 continue;
             }
-            let path = state.node_path(r.clone(), id).await.map_err(|_| FAILED)?;
+            let path = state
+                .node_path(r.clone(), id)
+                .await
+                .map_err(super::unavailable)?;
             if cursor.is_some_and(|c| path.as_str() <= c) {
                 continue;
             }
@@ -189,7 +201,7 @@ pub(super) async fn index(s: Arc<Store>, rev: Hash, cursor: Option<&str>) -> Res
                 let file = s
                     .state(&format!("file:{rev}:{}", sha(path.as_bytes())))
                     .await
-                    .map_err(|_| FAILED)?;
+                    .map_err(super::unavailable)?;
                 if file.is_null() {
                     return Err(FAILED);
                 }
@@ -223,7 +235,7 @@ async fn commit(
         let file = s
             .state(&format!("file:{parent}:{}", sha(path.as_bytes())))
             .await
-            .map_err(|_| FAILED)?;
+            .map_err(super::unavailable)?;
         if file.is_null() {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -257,7 +269,7 @@ async fn commit(
             false,
         )
         .await
-        .map_err(|_| CONFLICT)?;
+        .map_err(|_source| CONFLICT)?;
         id
     };
     let mut dir = ROOT_NODE;
@@ -267,13 +279,13 @@ async fn commit(
         let existing = state
             .find_live_subnode_if_present(r.clone(), dir, name_hash)
             .await
-            .map_err(|_| FAILED)?;
+            .map_err(super::unavailable)?;
         if segments.peek().is_some() {
             dir = if let Some((id, _)) = existing {
                 if !state
                     .node(r.clone(), id)
                     .await
-                    .map_err(|_| FAILED)?
+                    .map_err(super::unavailable)?
                     .is_directory()
                 {
                     return Err(CONFLICT);
@@ -291,13 +303,16 @@ async fn commit(
                         name,
                     )
                     .await
-                    .map_err(|_| FAILED)?
+                    .map_err(super::unavailable)?
             };
             continue;
         }
         let size = bytes.len() as u64;
         let context = if let Some((id, _)) = existing {
-            let node = state.node(r.clone(), id).await.map_err(|_| FAILED)?;
+            let node = state
+                .node(r.clone(), id)
+                .await
+                .map_err(super::unavailable)?;
             if !node.is_file() {
                 return Err(CONFLICT);
             }
@@ -307,7 +322,7 @@ async fn commit(
         };
         let address = immutable::write(r.clone(), context, bytes.clone(), WriteOptions::default())
             .await
-            .map_err(|_| FAILED)?;
+            .map_err(super::unavailable)?;
         if let Some((id, _)) = existing {
             state
                 .node_modify_staged(
@@ -320,7 +335,7 @@ async fn commit(
                     },
                 )
                 .await
-                .map_err(|_| FAILED)?;
+                .map_err(super::unavailable)?;
         } else {
             state
                 .node_add_staged(
@@ -337,28 +352,28 @@ async fn commit(
                     name,
                 )
                 .await
-                .map_err(|_| FAILED)?;
+                .map_err(super::unavailable)?;
         }
     }
     let mut metadata = Metadata::new();
-    metadata.set_branch(branch).map_err(|_| FAILED)?;
+    metadata.set_branch(branch).map_err(super::unavailable)?;
     metadata
         .set_timestamp(lore_revision::util::time::timestamp())
-        .map_err(|_| FAILED)?;
+        .map_err(super::unavailable)?;
     metadata
         .set_string(CREATED_BY, &s.actor)
-        .map_err(|_| FAILED)?;
+        .map_err(super::unavailable)?;
     commit_in_memory_revision(r, &token, state, metadata, parent, Hash::default(), branch)
         .await
-        .map_err(|_| CONFLICT)
+        .map_err(|_source| CONFLICT)
 }
 
 pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
     let op = req.uri().path().to_owned();
     let body = to_bytes(req.into_body(), 8 << 20)
         .await
-        .map_err(|_| LARGE)?;
-    let v: Value = serde_json::from_slice(&body).map_err(|_| BAD)?;
+        .map_err(|_source| LARGE)?;
+    let v: Value = serde_json::from_slice(&body).map_err(super::malformed)?;
     if op == "/edge/list" {
         let name = field(&v, "ref")?;
         let (_, rev) = head(&repo(&s), name).await?.ok_or(StatusCode::NOT_FOUND)?;
@@ -373,13 +388,13 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
         if content.len() > 4 << 20 {
             return Err(LARGE);
         }
-        let base = field(&v, "base")?.parse().map_err(|_| BAD)?;
+        let base = field(&v, "base")?.parse().map_err(super::malformed)?;
         let hash = Hash::hash_buffer(content.as_bytes());
         let operation = sha(json!([s.actor, p, base, hash]).to_string().as_bytes());
         let key = format!("state:diagram:{operation}");
-        let saved = s.state(&key).await.map_err(|_| FAILED)?;
+        let saved = s.state(&key).await.map_err(super::unavailable)?;
         let rev = if let Some(previous) = saved.as_str() {
-            let previous = previous.parse().map_err(|_| FAILED)?;
+            let previous = previous.parse().map_err(super::unavailable)?;
             if head(&repo(&s), EDIT).await?.map(|(_, tip)| tip) != Some(previous) {
                 return Err(CONFLICT);
             }
@@ -393,7 +408,11 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
                 true,
             )
             .await?;
-            if !s.insert(&key, &json!(rev)).await.map_err(|_| FAILED)? {
+            if !s
+                .insert(&key, &json!(rev))
+                .await
+                .map_err(super::unavailable)?
+            {
                 return Err(CONFLICT);
             }
             rev
@@ -422,18 +441,18 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
         if !s
             .insert(&key, &json!({"path":path(&v)?,"parts":parts}))
             .await
-            .map_err(|_| FAILED)?
+            .map_err(super::unavailable)?
         {
             return Err(CONFLICT);
         }
         return Ok(Json(json!({})).into_response());
     }
-    let upload = s.state(&key).await.map_err(|_| FAILED)?;
+    let upload = s.state(&key).await.map_err(super::unavailable)?;
     let parts = upload["parts"].as_u64().ok_or(CONFLICT)?;
     if op == "/edge/putPart" {
         let seq = v["seq"].as_u64().filter(|n| *n < parts).ok_or(BAD)?;
         let digest = field(&v, "sha256")?;
-        let data = s.blob(digest).await.map_err(|_| BAD)?;
+        let data = s.blob(digest).await.map_err(super::malformed)?;
         if data.is_empty()
             || v["size"] != data.len()
             || v["hash"] != Hash::hash_buffer(&data).to_string()
@@ -443,7 +462,7 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
         if !s
             .insert(&format!("{key}:{seq}"), &json!(digest))
             .await
-            .map_err(|_| FAILED)?
+            .map_err(super::unavailable)?
         {
             return Err(CONFLICT);
         }
@@ -452,17 +471,20 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
     if op != "/edge/finish" {
         return Err(StatusCode::NOT_FOUND);
     }
-    let expected: Hash = field(&v, "expected")?.parse().map_err(|_| BAD)?;
+    let expected: Hash = field(&v, "expected")?.parse().map_err(super::malformed)?;
     let done = format!("{key}:done");
-    let result = s.state(&done).await.map_err(|_| FAILED)?;
+    let result = s.state(&done).await.map_err(super::unavailable)?;
     let rev = if result.is_null() {
         let mut bytes = Vec::new();
         for i in 0..parts {
-            let part = s.state(&format!("{key}:{i}")).await.map_err(|_| FAILED)?;
+            let part = s
+                .state(&format!("{key}:{i}"))
+                .await
+                .map_err(super::unavailable)?;
             let data = s
                 .blob(part.as_str().ok_or(CONFLICT)?)
                 .await
-                .map_err(|_| FAILED)?;
+                .map_err(super::unavailable)?;
             if bytes.len() + data.len() > 8 * LIMIT {
                 return Err(LARGE);
             }
@@ -472,7 +494,7 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
         if !s
             .insert(&done, &json!({"expected":expected,"rev":rev}))
             .await
-            .map_err(|_| FAILED)?
+            .map_err(super::unavailable)?
         {
             return Err(CONFLICT);
         }
@@ -481,7 +503,7 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
         if result["expected"] != expected.to_string() {
             return Err(CONFLICT);
         }
-        field(&result, "rev")?.parse().map_err(|_| FAILED)?
+        field(&result, "rev")?.parse().map_err(super::unavailable)?
     };
     index(s, rev, None).await?;
     Ok(Json(json!({"rev":rev})).into_response())
