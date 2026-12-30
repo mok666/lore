@@ -87,6 +87,9 @@ Exhausting either limit returns 429. A 60-second read timeout returns 408.
 
 Repository discovery reports the live `main` branch or falls back to
 `artifact/edit`. If neither exists, the default ID and name are empty.
+File listings and edits return 409 if a branch name still points to an
+archived or renamed branch. Complete the interrupted branch operation
+before retrying the request.
 Restoring a branch republishes its stored latest revision. A request with
 a nonzero inherited revision can repair a missing pointer when the caller
 and branch point match the stored metadata. A retry with the same ID and

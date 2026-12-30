@@ -72,17 +72,51 @@ pub(super) fn repo(s: &Arc<Store>) -> Arc<RepositoryContext> {
     ))
 }
 
-async fn head(r: &Arc<RepositoryContext>, name: &str) -> Result<Option<(Context, Hash)>> {
+enum Target<'a> {
+    Read(&'a str),
+    Edit,
+}
+
+async fn head(r: &Arc<RepositoryContext>, target: Target<'_>) -> Result<Option<(Context, Hash)>> {
+    let name = match target {
+        Target::Read(name) => name,
+        Target::Edit => EDIT,
+    };
     let id = match branch::load_name_to_id_local(r.clone(), name).await {
         Ok(id) => id,
         Err(e) if e.is_branch_not_found() => return Ok(None),
         Err(_) => return Err(FAILED),
     };
-    match branch::load_latest(r.clone(), id).await {
-        Ok(rev) => Ok(Some((id, rev))),
-        Err(e) if e.is_branch_not_found() => Ok(None),
-        Err(_) => Err(FAILED),
+    // Empty branches lack a latest pointer. Read their metadata only once.
+    let latest = match branch::load_latest_local(r.clone(), id).await {
+        Ok(revision) => revision,
+        Err(e) if e.is_branch_not_found() => Hash::default(),
+        Err(_) => return Err(FAILED),
+    };
+    // Archive stamps the metadata before releasing the name. A stale claim
+    // must not send an edit down the new-branch path.
+    let metadata = match branch::metadata_local(r.clone(), id).await {
+        Ok(metadata) => metadata,
+        Err(e) if e.is_branch_not_found() => return Err(CONFLICT),
+        Err(_) => return Err(FAILED),
+    };
+    if branch::leaves_name(&metadata, name) || branch::name(&metadata).is_err() {
+        return Err(CONFLICT);
     }
+    // Creation records ancestry before installing the inherited latest.
+    // A read-only lookup must leave that pointer untouched.
+    if matches!(target, Target::Edit)
+        && latest.is_zero()
+        && let Some(point) = branch::stack(&metadata).first()
+        && !point.revision.is_zero()
+    {
+        match branch::store_synced_latest(r, id, latest, point.revision).await {
+            Ok(()) => return Ok(Some((id, point.revision))),
+            Err(e) if e.is_branch_advanced() => return Err(CONFLICT),
+            Err(_) => return Err(FAILED),
+        }
+    }
+    Ok(Some((id, latest)))
 }
 
 async fn tree(r: &Arc<RepositoryContext>, rev: Hash) -> Result<Arc<State>> {
@@ -341,28 +375,13 @@ async fn commit(
     operation: &str,
 ) -> Result<(Hash, Hash)> {
     let r = repo(&s);
-    let main = head(&r, "main")
-        .await?
-        .unwrap_or((Context::from(s.partition), Hash::default()));
-    let mut edit = head(&r, EDIT).await?;
-    if let Some((id, latest)) = edit
-        && latest.is_zero()
-    {
-        // Creation writes the name and ancestry before installing the inherited latest.
-        let metadata = branch::metadata_local(r.clone(), id)
-            .await
-            .map_err(super::unavailable)?;
-        if let Some(point) = branch::stack(&metadata).first()
-            && !point.revision.is_zero()
-        {
-            match branch::store_synced_latest(&r, id, latest, point.revision).await {
-                Ok(()) => edit = Some((id, point.revision)),
-                Err(e) if e.is_branch_advanced() => return Err(CONFLICT),
-                Err(_) => return Err(FAILED),
-            }
-        }
-    }
-    let parent = edit.unwrap_or(main).1;
+    let edit = head(&r, Target::Edit).await?;
+    let (source, parent) = match edit {
+        Some(current) => current,
+        None => head(&r, Target::Read("main"))
+            .await?
+            .unwrap_or((Context::from(s.partition), Hash::default())),
+    };
     let state = tree(&r, parent).await?;
     // The tip and its operation record advance atomically. A retry can repair side records.
     if edit.is_some() && !parent.is_zero() {
@@ -399,7 +418,7 @@ async fn commit(
             vec![]
         } else {
             vec![BranchPoint {
-                branch: main.0,
+                branch: source,
                 revision: parent,
             }]
         };
@@ -583,7 +602,9 @@ pub(super) async fn dispatch(
     }
     if op == "/edge/list" {
         let name = field(&v, "ref")?;
-        let (_, rev) = head(&repo(&s), name).await?.ok_or(StatusCode::NOT_FOUND)?;
+        let (_, rev) = head(&repo(&s), Target::Read(name))
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?;
         return Ok(Json(
             index(
                 s,

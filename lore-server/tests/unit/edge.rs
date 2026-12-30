@@ -102,6 +102,7 @@ struct Data {
     fail: Option<&'static str>,
     fail_leaf: Option<u64>,
     fail_latest: bool,
+    metadata_reads: usize,
     reads: usize,
     requests: usize,
     blob_reads: HashMap<String, usize>,
@@ -182,6 +183,9 @@ async fn store(
         {
             db.fail_latest = false;
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if key == format!("state:keys:{}", lore_storage::KeyType::BranchMetadata as u8) {
+            db.metadata_reads += 1;
         }
         db.reads += usize::from(key.starts_with("file:"));
         return Json(current).into_response();
@@ -1403,6 +1407,116 @@ async fn create_checks_and_publishes_inherited_revision() {
                 );
             }
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn empty_branch_listing_checks_metadata_once() {
+    with_repository(async |app, data, _, _| {
+        let before = data.lock().unwrap().metadata_reads;
+        assert_eq!(post(&app, "list", json!({"ref":"main"})).await, json!([]));
+        assert_eq!(data.lock().unwrap().metadata_reads - before, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn file_operations_refuse_stale_edit_mappings() {
+    use lore_proto::lore::revision::v1::BranchDeleteRequest;
+    use lore_revision::branch;
+    with_repository(async |app, _, repo, main| {
+        let name = "artifact/edit";
+        let rev = unpushed(repo.clone(), main, 3, false).await;
+        let (edit, created) = create_branch(
+            &app,
+            name,
+            vec![lore_proto::lore::model::v1::BranchPoint {
+                branch_id: main.into(),
+                revision_signature: rev.into(),
+            }],
+        )
+        .await;
+        assert!(!created.is_empty());
+        let original = post(&app, "list", json!({"ref":name})).await;
+        let update = json!({"path":"file","base":original[0]["hash"],"content":"changed"});
+        assert!(
+            !revision_rpc(
+                &app,
+                "BranchDelete",
+                BranchDeleteRequest { id: edit.into() }
+            )
+            .await
+            .is_empty()
+        );
+        // Without an edit branch, a stale source must also block creation.
+        branch::claim_name(repo.clone(), "main", main, edit)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&app, "drawio", update.clone()).await,
+            StatusCode::CONFLICT
+        );
+        assert!(
+            branch::load_name_to_id_local(repo.clone(), name)
+                .await
+                .unwrap_err()
+                .is_branch_not_found()
+        );
+        branch::claim_name(repo.clone(), "main", edit, main)
+            .await
+            .unwrap();
+
+        // Reproduce an archive interrupted between stamping metadata and releasing the name.
+        branch::claim_name(repo.clone(), name, Default::default(), edit)
+            .await
+            .unwrap();
+        let listing = status(&app, "list", json!({"ref":name})).await;
+        let editing = status(&app, "drawio", update.clone()).await;
+        assert_eq!(
+            (listing, editing),
+            (StatusCode::CONFLICT, StatusCode::CONFLICT)
+        );
+        assert_eq!(branch::load_latest(repo.clone(), edit).await.unwrap(), rev);
+        assert_eq!(
+            branch::load_name_to_id_local(repo.clone(), name)
+                .await
+                .unwrap(),
+            edit
+        );
+
+        // A stale mapping may also point at a live branch under a different name.
+        branch::claim_name(repo.clone(), name, edit, main)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&app, "list", json!({"ref":name})).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(&app, "drawio", update.clone()).await,
+            StatusCode::CONFLICT
+        );
+        assert!(
+            branch::load_latest(repo.clone(), main)
+                .await
+                .unwrap()
+                .is_zero()
+        );
+
+        let missing = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        branch::claim_name(repo.clone(), name, main, missing)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&app, "list", json!({"ref":name})).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(status(&app, "drawio", update).await, StatusCode::CONFLICT);
+        assert_eq!(
+            branch::load_name_to_id_local(repo, name).await.unwrap(),
+            missing
+        );
     })
     .await;
 }
