@@ -87,13 +87,34 @@ pub async fn handler(
 ) -> Result<Response<BranchCreateResponse>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
     let caller_context = CallerContext::from_original_request(&request)?;
+    let publisher = request
+        .extensions()
+        .get::<crate::edge::Publisher>()
+        .cloned();
     let req = request.into_inner();
     if let Some(forwarded_requests) = forwarded_requests
         && forwarded_requests.rpc_flags().revision_branch_create
     {
         forward_branch_create(req, caller_context, forwarded_requests).await
     } else {
-        branch_create_implementation(
+        let inherited = req
+            .stack
+            .first()
+            .cloned()
+            .map(BranchPoint::from)
+            .filter(|point| !point.revision.is_zero());
+        let publication = publisher.zip(inherited).map(|(publisher, revision)| {
+            (
+                publisher,
+                revision,
+                BranchId::from(req.id.clone()),
+                req.name.clone(),
+            )
+        });
+        if let Some((publisher, point, _, _)) = &publication {
+            publisher.validate(point.revision).await?;
+        }
+        let created = branch_create_implementation(
             req,
             caller_context,
             immutable_store,
@@ -102,7 +123,19 @@ pub async fn handler(
             hook_dispatcher,
             instrument_provider,
         )
-        .await
+        .await;
+        if let Some((publisher, point, id, name)) = publication {
+            // Preserve ALREADY_EXISTS on a replay, but finish the original publication.
+            if created.is_ok()
+                || (created
+                    .as_ref()
+                    .is_err_and(|status| status.code() == tonic::Code::AlreadyExists)
+                    && publisher.recover_branch(id, &name, &point).await?)
+            {
+                publisher.publish(point.revision).await?;
+            }
+        }
+        created
     }
 }
 

@@ -145,6 +145,15 @@ where
         }))
     }
 
+    /// Start with an empty read table and keep the same window and instruments.
+    pub(crate) fn isolated(&self) -> Arc<Self> {
+        Arc::new(Self {
+            window: self.window,
+            entries: DashMap::new(),
+            metrics: self.metrics.clone(),
+        })
+    }
+
     /// The read of `key` the caller uses. A new read is the future `start` returns for the read's
     /// id, which identifies the read to its callers.
     ///

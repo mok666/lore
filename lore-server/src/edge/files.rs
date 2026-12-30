@@ -44,7 +44,7 @@ use super::store::LIMIT;
 use super::store::sha;
 use crate::grpc::get_write_token;
 
-const CONFLICT: StatusCode = StatusCode::CONFLICT;
+pub(super) const CONFLICT: StatusCode = StatusCode::CONFLICT;
 const LARGE: StatusCode = StatusCode::PAYLOAD_TOO_LARGE;
 const EDIT: &str = "artifact/edit";
 
@@ -94,9 +94,32 @@ async fn tree(r: &Arc<RepositoryContext>, rev: Hash) -> Result<Arc<State>> {
         .map_err(super::unavailable)
 }
 
-async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: u64) -> Result<()> {
+async fn save_checked(s: &Store, key: &str, previous: &mut Value, offset: u64) -> Result<()> {
+    let next = json!(offset);
+    if !s
+        .cas(key, previous, &next)
+        .await
+        .map_err(super::unavailable)?
+    {
+        let current = s.state(key).await.map_err(super::unavailable)?;
+        if current.as_u64().is_none_or(|stored| stored < offset) {
+            return Err(CONFLICT);
+        }
+    }
+    *previous = next;
+    Ok(())
+}
+
+async fn walk_file(
+    s: &Arc<Store>,
+    rev: Hash,
+    path: &str,
+    address: Address,
+    size: u64,
+    validate: bool,
+) -> Result<()> {
     let key = format!("file:{rev}:{}", sha(path.as_bytes()));
-    if !s.state(&key).await.map_err(super::unavailable)?.is_null() {
+    if !validate && !s.state(&key).await.map_err(super::unavailable)?.is_null() {
         return Ok(());
     }
     let mut stack = Vec::new();
@@ -110,32 +133,53 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         }
         stack.push((address, 0..size, 0usize));
     }
-    let mut count = 0u64;
-    let mut offset = 0u64;
-    let mut hash = blake3::Hasher::new();
+    let mut checkpoint = if validate || size == 0 {
+        Value::Null
+    } else {
+        s.state(&format!("state:progress:{key}"))
+            .await
+            .map_err(super::unavailable)?
+    };
+    let mut progress = super::progress::Progress::load(&checkpoint, size)?;
+    // An immutable revision fixes the file's address and every child window. Keep
+    // validation separate from publication so a checked prefix never exposes a leaf.
+    let checked_key = format!("state:checked:{key}");
+    let mut checked = if validate && size > 0 {
+        s.state(&checked_key).await.map_err(super::unavailable)?
+    } else {
+        Value::Null
+    };
+    let mut offset = if checked.is_null() {
+        progress.offset
+    } else {
+        checked.as_u64().filter(|n| *n <= size).ok_or(FAILED)?
+    };
     while let Some((a, window, depth)) = stack.pop() {
         lore_base::cancellation::check_cancelled().map_err(super::unavailable)?;
-        if depth > MAX_FRAGMENT_TREE_DEPTH || window.start != offset {
+        if window.end <= offset {
+            continue;
+        }
+        if depth > MAX_FRAGMENT_TREE_DEPTH || window.start > offset {
             return Err(FAILED);
         }
         // A hole has no stored payload. Materialize bounded zero leaves for ordinary readers.
         if a.hash.is_zero() {
+            if validate {
+                offset = window.end;
+                save_checked(s, &checked_key, &mut checked, offset).await?;
+                continue;
+            }
             while offset < window.end {
                 lore_base::cancellation::check_cancelled().map_err(super::unavailable)?;
                 let n = (window.end - offset).min(lore_storage::FRAGMENT_SIZE_THRESHOLD as u64);
                 let zeros = Bytes::from(vec![0; n as usize]);
                 let digest = s.upload(zeros.clone()).await.map_err(super::unavailable)?;
-                hash.update(&zeros);
+
                 let leaf = json!({"offset":offset,"size":n,"sha256":digest,"hash":Hash::hash_buffer(&zeros),"meta":format!("0:{n}:{n}")});
-                if !s
-                    .insert(&format!("{key}:{count}"), &leaf)
-                    .await
-                    .map_err(super::unavailable)?
-                {
-                    return Err(CONFLICT);
-                }
-                count += 1;
-                offset += n;
+                progress
+                    .append(s, &key, &mut checkpoint, leaf, &zeros, size)
+                    .await?;
+                offset = progress.offset;
             }
             continue;
         }
@@ -176,8 +220,8 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
             }
             continue;
         }
-        if f.size_content == 0 {
-            continue;
+        if window.start != offset || f.size_content == 0 {
+            return Err(FAILED);
         }
         let plain = if f.flags & FragmentFlags::PayloadCompressed != 0 {
             lore_storage::decompress(f, &payload)
@@ -190,22 +234,25 @@ async fn publish(s: &Arc<Store>, rev: Hash, path: &str, address: Address, size: 
         if plain.len() as u64 != f.size_content || Hash::hash_buffer(&plain) != a.hash {
             return Err(FAILED);
         }
-        hash.update(&plain);
-        let leaf = json!({"offset":offset,"size":f.size_content,"sha256":sha(&payload),"hash":a.hash,"meta":format!("{:x}:{}:{}",f.flags,f.size_payload,f.size_content)});
-        if !s
-            .insert(&format!("{key}:{count}"), &leaf)
-            .await
-            .map_err(super::unavailable)?
-        {
-            return Err(CONFLICT);
+        if validate {
+            offset = window.end;
+            save_checked(s, &checked_key, &mut checked, offset).await?;
+            continue;
         }
-        count += 1;
-        offset += f.size_content;
+        let leaf = json!({"offset":offset,"size":f.size_content,"sha256":sha(&payload),"hash":a.hash,"meta":format!("{:x}:{}:{}",f.flags,f.size_payload,f.size_content)});
+        progress
+            .append(s, &key, &mut checkpoint, leaf, &plain, size)
+            .await?;
+        offset = progress.offset;
     }
     if offset != size {
         return Err(FAILED);
     }
-    let summary = json!({"hash":hash.finalize().to_hex().to_string(),"size":size,"count":count});
+    if validate {
+        return Ok(());
+    }
+    let count = progress.count;
+    let summary = json!({"hash":progress.digest()?.to_string(),"size":size,"count":count});
     if !s.insert(&key, &summary).await.map_err(super::unavailable)? {
         return Err(CONFLICT);
     }
@@ -246,22 +293,29 @@ pub(super) async fn index(s: Arc<Store>, rev: Hash, mode: Walk<'_>) -> Result<Ve
                 pending.push(id);
                 continue;
             }
-            if matches!(mode, Walk::Validate) {
-                continue;
-            }
             let path = state
                 .node_path(r.clone(), id)
                 .await
                 .map_err(super::unavailable)?;
             match mode {
-                Walk::Publish => publish(&s, rev, &path, node.address, node.size).await?,
+                Walk::Publish | Walk::Validate => {
+                    walk_file(
+                        &s,
+                        rev,
+                        &path,
+                        node.address,
+                        node.size,
+                        matches!(mode, Walk::Validate),
+                    )
+                    .await?;
+                }
                 Walk::List(cursor) if path.as_str() > cursor => {
                     page.insert(path, node.size);
                     if page.len() > 100 {
                         page.pop_last();
                     }
                 }
-                Walk::Validate | Walk::List(_) => (),
+                Walk::List(_) => (),
             }
         }
     }
@@ -290,7 +344,24 @@ async fn commit(
     let main = head(&r, "main")
         .await?
         .unwrap_or((Context::from(s.partition), Hash::default()));
-    let edit = head(&r, EDIT).await?;
+    let mut edit = head(&r, EDIT).await?;
+    if let Some((id, latest)) = edit
+        && latest.is_zero()
+    {
+        // Creation writes the name and ancestry before installing the inherited latest.
+        let metadata = branch::metadata_local(r.clone(), id)
+            .await
+            .map_err(super::unavailable)?;
+        if let Some(point) = branch::stack(&metadata).first()
+            && !point.revision.is_zero()
+        {
+            match branch::store_synced_latest(&r, id, latest, point.revision).await {
+                Ok(()) => edit = Some((id, point.revision)),
+                Err(e) if e.is_branch_advanced() => return Err(CONFLICT),
+                Err(_) => return Err(FAILED),
+            }
+        }
+    }
     let parent = edit.unwrap_or(main).1;
     let state = tree(&r, parent).await?;
     // The tip and its operation record advance atomically. A retry can repair side records.
@@ -467,7 +538,11 @@ async fn commit(
         })
 }
 
-pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
+pub(super) async fn dispatch(
+    s: Arc<Store>,
+    req: Request,
+    assemblies: &tokio::sync::Semaphore,
+) -> Result<Response> {
     let op = req.uri().path().to_owned();
     // One byte of drawing text can occupy six bytes in a JSON escape.
     let limit = if op == "/edge/drawio" {
@@ -475,9 +550,23 @@ pub(super) async fn dispatch(s: Arc<Store>, req: Request) -> Result<Response> {
     } else {
         8 << 20
     };
-    let body = to_bytes(req.into_body(), limit)
-        .await
-        .map_err(|_source| LARGE)?;
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        to_bytes(req.into_body(), limit),
+    )
+    .await
+    .map_err(|_elapsed| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_source| LARGE)?;
+    let _permit = if matches!(op.as_str(), "/edge/finish" | "/edge/drawio") {
+        Some(
+            assemblies
+                .try_acquire()
+                .map_err(|_busy| StatusCode::TOO_MANY_REQUESTS)?,
+        )
+    } else {
+        None
+    };
+
     let v: Value = serde_json::from_slice(&body).map_err(super::malformed)?;
     if op == "/edge/list" {
         let name = field(&v, "ref")?;

@@ -30,6 +30,34 @@ and expected revision. Use 64 zeroes for an empty history. The server writes
 `artifact/edit`. Use `/edge/list` with a ref and path cursor, and `/edge/drawio`
 with a path, base content hash and replacement text. A stale base returns 409.
 
+For example, upload the three bytes `abc` to a new repository. Send each body
+as `application/json` with the same actor and upload id.
+
+1. Send `POST /edge/begin`.
+
+   ```json
+   {"id":"upload-1","path":"notes.txt","parts":1}
+   ```
+
+2. Stage the raw bytes through the proxy, then send `POST /edge/putPart`.
+
+   ```json
+   {
+     "id":"upload-1",
+     "seq":0,
+     "size":3,
+     "hash":"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+     "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+   }
+   ```
+
+3. Send `POST /edge/finish`. Both `id` and `expected` are required.
+   For a later upload, use the latest revision in `expected`.
+
+   ```json
+   {"id":"upload-1","expected":"0000000000000000000000000000000000000000000000000000000000000000"}
+   ```
+
 Each blob holds at most 8 MiB. A mutable key type shares one snapshot, so its
 serialized map must fit in one blob. The server assembles at most 64 MiB per
 upload. A successful finish publishes each file summary after its numbered leaves.
@@ -43,19 +71,19 @@ takes `parts` from 1 through 1024. Each part holds up to 8 MiB and the assembled
 upload holds up to 64 MiB. `/edge/list` returns up to 100 files in path order,
 strictly after the optional path cursor. Empty files have no leaves. Sparse
 ranges read as zeros. The server refuses symbolic links and repository links
-before a branch push can advance the tip.
+before a branch push can advance the latest revision.
 
 `/edge/drawio` accepts up to 4 MiB of UTF-8 content, including an empty string.
 It returns the new content hash in `base`, the branch in `ref` and the revision
 in the `x-lore-revision` response header. The listener handles two concurrent
 finish or drawing requests and returns 429 while both slots are busy. A stale base returns 409. Retry an
-interrupted edit with the same actor, path, base and content. The tip records
+interrupted edit with the same actor, path, base and content. The latest revision records
 an operation digest. If it matches, the server repairs the completion record
 and missing indexes and returns the same revision. The parent revision
 distinguishes later repetitions of a previous edit. Uploads use the actor,
 upload id, expected revision, path and content hash for recovery. Retry
 `/edge/finish` with the same id and expected revision. Once its completion
-record exists, a retry can restore the index even after another commit.
+record exists, a retry can restore the index even after another revision.
 
 ## Binary gRPC-Web methods
 

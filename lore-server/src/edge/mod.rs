@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Single-repository listener for an isolated container behind a trusted authentication proxy.
 mod files;
+mod progress;
 mod rpc;
 mod store;
 
@@ -230,16 +231,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             if req.uri().path().starts_with("/edge/") {
-                let _permit = if matches!(req.uri().path(), "/edge/finish" | "/edge/drawio") {
-                    Some(
-                        g.assemblies
-                            .try_acquire()
-                            .map_err(|_busy| StatusCode::TOO_MANY_REQUESTS)?,
-                    )
-                } else {
-                    None
-                };
-                return files::dispatch(store, req).await;
+                return files::dispatch(store, req, &g.assemblies).await;
             }
             if !matches!(
                 single(req.headers(), "content-type")?,
@@ -257,7 +249,11 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
                     user_id: store.actor.clone(),
                     ..Default::default()
                 });
-            if req.uri().path() == "/lore.revision.v1.RevisionService/BranchPush" {
+            if matches!(
+                req.uri().path(),
+                "/lore.revision.v1.RevisionService/BranchPush"
+                    | "/lore.revision.v1.RevisionService/BranchCreate"
+            ) {
                 req.extensions_mut().insert(Publisher(store.clone()));
             }
             rpc::dispatch(store, &g.repo, &g.revisions, req).await
@@ -269,6 +265,44 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
 pub(crate) struct Publisher(Arc<Store>);
 
 impl Publisher {
+    pub(crate) async fn recover_branch(
+        &self,
+        id: lore_base::types::Context,
+        name: &str,
+        inherited: &lore_base::types::BranchPoint,
+    ) -> std::result::Result<bool, tonic::Status> {
+        let repo = files::repo(&self.0);
+        let error = |_| tonic::Status::unavailable("Could not read the created branch");
+        let registered = lore_revision::branch::load_name_to_id_local(repo.clone(), name)
+            .await
+            .map_err(error)?;
+        if registered != id {
+            return Ok(false);
+        }
+        let metadata = lore_revision::branch::metadata_local(repo.clone(), id)
+            .await
+            .map_err(error)?;
+        if lore_revision::branch::creator(&metadata).ok() != Some(self.0.actor.as_str())
+            || !lore_revision::branch::stack(&metadata)
+                .first()
+                .is_some_and(|point| {
+                    point.branch == inherited.branch && point.revision == inherited.revision
+                })
+        {
+            return Ok(false);
+        }
+        let latest = lore_revision::branch::load_latest(repo.clone(), id)
+            .await
+            .map_err(error)?;
+        if latest.is_zero() {
+            lore_revision::branch::store_synced_latest(&repo, id, latest, inherited.revision)
+                .await
+                .map_err(error)?;
+            return Ok(true);
+        }
+        Ok(latest == inherited.revision)
+    }
+
     pub(crate) async fn validate(&self, revision: Hash) -> std::result::Result<(), tonic::Status> {
         files::index(self.0.clone(), revision, files::Walk::Validate)
             .await

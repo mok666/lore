@@ -93,6 +93,8 @@ the delegated actor and rejects administration and copy requests.
 - **Wire format** — Keep Lore protobuf messages. Use binary gRPC-Web framing on the gateway listener.
 - **Client/server protocols** — Port 41339 serves `GET /ready` and `POST /edge` operations for
   list, begin, putPart, finish and drawio. At `LORE_EDGE_STORE`, `POST /blobs` takes up to 8 MiB.
+  Send raw bytes with `Content-Type: application/octet-stream`. Success returns
+  `200 OK` with JSON `{ "sha256": "<lowercase hex>" }` in at most 1,024 bytes.
   `GET /blobs/{sha256}`
   returns bytes. `GET /state/{key}` returns JSON or null. POST compares expected and sets value
   in at most 100,000 bytes. Null deletes. Success returns 204 and conflict returns 409.
@@ -104,7 +106,14 @@ the delegated actor and rejects administration and copy requests.
 - **Concurrency** — Conditional writes arbitrate competing writers.
 - **Memory** — Bound each request, part and store response.
 - **Statelessness** — Keep upload records in the gateway store.
-- **Determinism** — Hash UTF-8 paths with SHA-256 and number leaves in file order.
+- **Determinism** — The same bytes yield the same content hash. Lore hashes UTF-8
+  paths with SHA-256 and numbers leaves in file order. Generated branch and file IDs
+  and creation timestamps can give independent writes different revision IDs and
+  histories. Retries recover the recorded revision instead of regenerating its ID.
+- **Recovery** — Store the offset, ordinal and incremental digest of the completed
+  prefix after each nonfinal leaf. A retry skips that prefix and checks for a leaf
+  whose write succeeded just before interruption. Only a summary makes the file
+  visible. Validate inherited and pushed file trees before changing a branch.
 
 ## Migration Plan
 

@@ -320,8 +320,10 @@ impl ImmutableStore for Store {
         p: Partition,
         a: Address,
     ) -> Result<StoreGetData, StoreError> {
-        let (fragment, _) = self.lookup(p, a).await?.ok_or_else(|| missing(a))?;
+        let (mut fragment, _) = self.lookup(p, a).await?.ok_or_else(|| missing(a))?;
         lore_storage::immutable_store::validate_fragment_size(&fragment)?;
+        // Placement is reported only when describing a held fragment.
+        fragment.flags |= FragmentFlags::PayloadStoredDurable.bits();
         Ok(StoreGetData::metadata(fragment, StoreMatch::MatchFull, p))
     }
     async fn query(

@@ -81,7 +81,10 @@ fn frame(message: impl Message) -> BytesMut {
 }
 
 fn reply(message: impl Message) -> Response {
-    let mut body = frame(message);
+    finish(frame(message))
+}
+
+fn finish(mut body: BytesMut) -> Response {
     let status = b"grpc-status: 0\r\n";
     body.put_u8(128);
     body.put_u32(status.len() as u32);
@@ -93,10 +96,18 @@ fn reply(message: impl Message) -> Response {
         .into_response()
 }
 
+async fn receive(req: &mut Request, limit: usize) -> Result<Bytes> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        to_bytes(std::mem::take(req.body_mut()), limit),
+    )
+    .await
+    .map_err(|_elapsed| http::StatusCode::REQUEST_TIMEOUT)?
+    .map_err(super::malformed)
+}
+
 async fn unary(req: &mut Request) -> Result<Bytes> {
-    let bytes = to_bytes(std::mem::take(req.body_mut()), 65536)
-        .await
-        .map_err(super::malformed)?;
+    let bytes = receive(req, 65536).await?;
     if bytes.len() < 5
         || bytes[0] != 0
         || u32::from_be_bytes(bytes[1..5].try_into().map_err(super::malformed)?) as usize
@@ -192,10 +203,15 @@ pub(super) async fn dispatch(
             }));
         }
         ("/lore.repository.v1.RepositoryService", "RepositoryList") => {
-            repo::RepositoryListRequest::decode(unary(&mut req).await?)
-                .map_err(super::malformed)?;
+            let filter = repo::RepositoryListRequest::decode(unary(&mut req).await?)
+                .map_err(super::malformed)?
+                .creator;
+            let repository = record(&s, name).await?;
+            if filter.is_some_and(|creator| creator != repository.creator) {
+                return Ok(finish(BytesMut::new()));
+            }
             return Ok(reply(repo::RepositoryListResponse {
-                repository: Some(record(&s, name).await?),
+                repository: Some(repository),
             }));
         }
         ("/lore.repository.v1.RepositoryService", "RepositoryMetadataGet") => {
@@ -220,24 +236,30 @@ pub(super) async fn dispatch(
         }
         ("/lore.user.v1.UserService", "UserGet" | "UserFind") => {
             let body = unary(&mut req).await?;
-            let partition = if method == "UserGet" {
-                user::UserGetRequest::decode(body)
-                    .map_err(super::malformed)?
-                    .partition
+            let (partition, matched) = if method == "UserGet" {
+                let req = user::UserGetRequest::decode(body).map_err(super::malformed)?;
+                (req.partition, req.id.contains(&s.actor))
             } else {
-                user::UserFindRequest::decode(body)
-                    .map_err(super::malformed)?
-                    .partition
+                use user::user_find_request::Query;
+                let req = user::UserFindRequest::decode(body).map_err(super::malformed)?;
+                let matched = match req.query {
+                    Some(Query::Username(name) | Query::DisplayName(name)) => name == s.actor,
+                    None => false,
+                };
+                (req.partition, matched)
             };
             if !partition.is_empty() && partition != id {
                 return Err(DENIED);
             }
-            let user = vec![user::User {
-                id: s.actor.clone(),
-                username: s.actor.clone(),
-                display_name: s.actor.clone(),
-                ..Default::default()
-            }];
+            let user = matched
+                .then(|| user::User {
+                    id: s.actor.clone(),
+                    username: s.actor.clone(),
+                    display_name: s.actor.clone(),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect();
             return Ok(if method == "UserGet" {
                 reply(user::UserGetResponse { user })
             } else {
@@ -246,6 +268,15 @@ pub(super) async fn dispatch(
         }
         _ => return Err(DENIED),
     };
+    // Tonic decodes a unary body before starting the handler deadline. Preserve
+    // streaming input and the BranchCreate frame already read and rewritten above.
+    if !matches!(
+        method,
+        "Get" | "GetMetadata" | "GetResolved" | "Put" | "PutResolved" | "BranchCreate"
+    ) {
+        let body = receive(&mut req, (9 << 20) + 5).await?;
+        *req.body_mut() = Body::from(body);
+    }
     let web = tonic_web::GrpcWebLayer::new().layer(routes);
     let response = web.oneshot(req).await.map_err(super::unavailable)?;
     Ok(response.map(Body::new))
