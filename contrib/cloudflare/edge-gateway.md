@@ -26,8 +26,8 @@ The server accepts binary gRPC-Web and rejects Copy and administration methods.
 Use `/edge/list` with a ref and optional path cursor to read file hashes.
 Save files through `/edge/begin`, `/edge/putPart` and `/edge/finish`.
 
-For example, upload the three bytes `abc` to a new repository. Send each body
-as `application/json` with the same actor and upload id.
+For example, upload the three bytes `abc` to a new repository. Send each
+`/edge/` request as `application/json` with the same actor and upload id.
 
 1. Send `POST /edge/begin`.
 
@@ -35,7 +35,12 @@ as `application/json` with the same actor and upload id.
    {"id":"upload-1","path":"notes.txt","parts":1}
    ```
 
-2. Upload the raw bytes through the proxy, then send `POST /edge/putPart`.
+2. Send the raw bytes `abc` to the trusted authentication proxy's upload
+   endpoint. The deployment defines this endpoint. The proxy authorizes the
+   upload and sends the bytes to the internal store with `POST /blobs` and
+   `Content-Type: application/octet-stream`. It then uses the returned
+   `sha256` to call `POST /edge/putPart` as shown below. Keep the store
+   inaccessible to untrusted clients.
 
    ```json
    {
@@ -79,8 +84,8 @@ ranges read as zeros. The server refuses symbolic links and repository links
 before a branch push can advance the latest revision.
 
 All file saves use the same chunk protocol. Start with `POST /edge/begin`
-and a unique upload `id`, `path` and `parts`. For each nonempty chunk, upload
-the bytes in the blob store and send `POST /edge/putPart` with the upload
+and a unique upload `id`, `path` and `parts`. For each nonempty chunk, the
+proxy stores the bytes and sends `POST /edge/putPart` with the upload
 `id`, zero-based `seq`, byte `size`, BLAKE3 `hash` and `sha256`. Finish
 assembles chunks in sequence order. For an empty file use `parts: 0` and
 skip part submission. File requests reject inline `content`.
@@ -94,10 +99,13 @@ the required `ref` field.
 This allows changes to other paths since listing. If both are
 present, both must match. Missing or malformed conditions return 400.
 A stale condition, a missing target under a file condition or a concurrent
-branch update returns 409. Recheck the latest state and start a new upload
-after a conflict. Success returns JSON with `rev`, `base` (BLAKE3 of the
-complete file) and `ref` (`artifact/edit`). The `x-lore-revision` response
-header matches `rev`.
+branch update returns 409. An interrupted `/edge/finish` may have committed
+a revision before recording completion. If another write advances the branch
+before the retry, the retry returns 409. Check revision history before
+starting a new upload to avoid applying the same edit twice.
+
+Success returns JSON with `rev`, `base` (BLAKE3 of the complete file) and
+`ref` (`artifact/edit`). The `x-lore-revision` response header matches `rev`.
 
 The listener reserves one of three 8 MiB file request slots before reading.
 Only a complete finish request acquires one of two assembly slots and

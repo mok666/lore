@@ -75,10 +75,13 @@ the required `ref` field.
 This allows changes to other paths since listing. If both are
 present, both must match. Missing or malformed conditions return 400.
 A stale condition, a missing target under a file condition or a concurrent
-branch update returns 409. Recheck the latest state and start a new upload
-after a conflict. Success returns JSON with `rev`, `base` (BLAKE3 of the
-complete file) and `ref` (`artifact/edit`). The `x-lore-revision` response
-header matches `rev`.
+branch update returns 409. An interrupted `/edge/finish` may have committed
+a revision before recording completion. If another write advances the branch
+before the retry, the retry returns 409. Check revision history before
+starting a new upload to avoid applying the same edit twice.
+
+Success returns JSON with `rev`, `base` (BLAKE3 of the complete file) and
+`ref` (`artifact/edit`). The `x-lore-revision` response header matches `rev`.
 
 The listener reserves one of three 8 MiB file request slots before reading.
 Only a complete finish request acquires one of two assembly slots and
