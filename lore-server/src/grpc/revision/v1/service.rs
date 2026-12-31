@@ -147,6 +147,20 @@ impl LoreRevisionV1Service {
         }
     }
 
+    /// Bind a request's stores while sharing instruments. In-flight reads carry the caller's delegation.
+    pub(crate) fn with_stores(
+        &self,
+        immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: Arc<dyn lore_storage::MutableStore>,
+    ) -> Self {
+        Self {
+            immutable_store,
+            mutable_store,
+            branch_list_reads: self.branch_list_reads.isolated(),
+            ..self.clone()
+        }
+    }
+
     pub fn immutable_store(&self) -> &Arc<dyn lore_storage::ImmutableStore> {
         &self.immutable_store
     }

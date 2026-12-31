@@ -120,6 +120,13 @@ impl BranchListReads {
         }))
     }
 
+    pub(super) fn isolated(&self) -> Arc<Self> {
+        Arc::new(Self {
+            reads: self.reads.isolated(),
+            listed: self.listed.clone(),
+        })
+    }
+
     /// The read of the branch entries of `repository` that a call uses.
     fn read(&self, repository: &Arc<RepositoryContext>) -> SharedRead<Arc<BranchEntries>, Status> {
         let listed = self.listed.clone();

@@ -97,6 +97,10 @@ pub async fn handler(
         let access = PushAccess::of(&authorizer, request.extensions(), repository_id).await?;
 
         let client_ip: Option<String> = extract_client_ip(&request).map(|ip| ip.to_string());
+        let publisher = request
+            .extensions()
+            .get::<crate::edge::Publisher>()
+            .cloned();
         let req = request.into_inner();
         let branch_id = BranchId::from(req.id);
         let revision = Hash::from(req.revision_signature);
@@ -158,6 +162,9 @@ pub async fn handler(
             .await
             .map_err(hook_error_to_status)?;
 
+        if let Some(publisher) = &publisher {
+            publisher.validate(revision).await?;
+        }
         let (pushed, repository_metadata) = tokio::join!(
             async {
                 let pushed = push_loaded(
@@ -252,6 +259,9 @@ pub async fn handler(
             "Branch push response",
         );
 
+        if let Some(publisher) = publisher {
+            publisher.publish(resulting_revision).await?;
+        }
         Ok(Response::new(BranchPushResponse {
             revision_signature: resulting_revision.into(),
             revision_number,

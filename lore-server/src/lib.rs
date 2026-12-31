@@ -27,5 +27,6 @@ pub mod util;
 mod correlation;
 #[cfg(feature = "test-util")]
 pub mod correlation;
+pub mod edge;
 #[cfg(feature = "test-util")]
 pub mod test_util;

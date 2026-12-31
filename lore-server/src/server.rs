@@ -222,6 +222,14 @@ pub fn server_main(config: ServerConfig) -> Result<()> {
     assume_server_policies();
 
     let cli = Cli::parse();
+    if std::env::var_os("LORE_EDGE_REPOSITORY").is_some()
+        || std::env::var_os("LORE_EDGE_STORE").is_some()
+    {
+        return crate::edge::run(
+            std::env::var("LORE_EDGE_REPOSITORY")?,
+            std::env::var("LORE_EDGE_STORE")?,
+        );
+    }
     let (settings, settings_hash) = Settings::load(cli.config.as_deref(), cli.env.as_deref())?;
     let runtime_shutdown_timeout = settings.server.runtime_shutdown_timeout_seconds;
 
@@ -316,7 +324,9 @@ async fn wait_for_shutdown(
     }
 }
 
-async fn listen_for_termination(shutdown_tx: tokio::sync::watch::Sender<bool>) -> Result<()> {
+pub(crate) async fn listen_for_termination(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) -> Result<()> {
     #[cfg(unix)]
     let (mut ctrl_c, mut sigterm) = {
         use tokio::signal::unix::SignalKind;

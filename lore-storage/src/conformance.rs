@@ -339,7 +339,7 @@ fn unique_content() -> (Partition, Address, Bytes, Fragment) {
         size_content: payload.len() as u64,
     };
     (
-        Partition::from(rand::random::<[u8; 16]>()),
+        crate::conformance::fixture_partition(),
         address,
         payload,
         fragment,
@@ -1101,4 +1101,18 @@ async fn batch_results_line_up_with_their_addresses(
     }
 
     Ok(())
+}
+
+#[cfg(feature = "test-util")]
+tokio::task_local! {
+    /// Pin primary fixtures for stores bound to one partition. Foreign probes stay random.
+    pub static FIXTURE_PARTITION: Box<dyn Fn() -> Partition + Send + Sync>;
+}
+
+pub(crate) fn fixture_partition() -> Partition {
+    #[cfg(feature = "test-util")]
+    if let Ok(p) = FIXTURE_PARTITION.try_with(|fresh| fresh()) {
+        return p;
+    }
+    Partition::from(rand::random::<[u8; 16]>())
 }
