@@ -277,7 +277,7 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     post(
         &app,
         "begin",
-        json!({"id":"one","path":"dir/a.drawio","parts":1}),
+        json!({"id":"one","path":"dir/note.txt","parts":1}),
     )
     .await;
     post(
@@ -298,7 +298,7 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
     let result = post(&app, "finish", finish.clone()).await;
     assert_eq!(result["rev"], hex::encode(committed));
     let rev = result["rev"].as_str().unwrap();
-    let key = format!("file:{rev}:{}", sha(b"dir/a.drawio"));
+    let key = format!("file:{rev}:{}", sha(b"dir/note.txt"));
     {
         let db = data.lock().unwrap();
         assert_eq!(db.keys.last(), Some(&key));
@@ -306,11 +306,23 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
         assert!(db.state[&key]["count"].as_u64().unwrap() > 1);
         assert_eq!(db.state[&format!("{key}:0")]["offset"], 0);
     }
+    // Revision-only records from earlier uploads lack the file hash.
+    {
+        let mut db = data.lock().unwrap();
+        let (_, record) = db
+            .state
+            .iter_mut()
+            .find(|(key, _)| key.ends_with(":done"))
+            .unwrap();
+        let fields = record.as_object_mut().unwrap();
+        fields.remove("base");
+        fields.remove("expected_base");
+    }
     let app = router(REPO.into(), url).unwrap();
     assert_eq!(post(&app, "finish", finish).await, result);
     let list = post(&app, "list", json!({"ref":"artifact/edit","cursor":""})).await;
     assert_eq!(list[0]["hash"], hash);
-    assert_eq!(list[0]["path"], "dir/a.drawio");
+    assert_eq!(list[0]["path"], "dir/note.txt");
     let branch = read_edit_branch(&app).await;
     assert_eq!(branch.creator, "writer");
     assert_eq!(hex::encode(branch.latest), rev);
@@ -323,49 +335,218 @@ async fn finish_publishes_leaves_before_summary_and_survives_restart() {
         app.clone().oneshot(stale).await.unwrap().status(),
         StatusCode::CONFLICT
     );
-    let diagram = post(
-        &app,
-        "drawio",
-        json!({"path":"dir/a.drawio","base":hash,"content":"<mxfile/>"}),
+    assert_eq!(result["base"], hash);
+    assert_eq!(result["ref"], "artifact/edit");
+}
+
+async fn stage(app: &Router, data: &Arc<Mutex<Data>>, id: &str, path: &str, parts: &[&[u8]]) {
+    post(
+        app,
+        "begin",
+        json!({"id":id,"path":path,"parts":parts.len()}),
     )
     .await;
-    assert_eq!(diagram["ref"], "artifact/edit");
-    let mut base = diagram["base"].clone();
-    for content in ["<v1/>", "<v2/>", "<v1/>", "<v2/>", ""] {
-        let edit = json!({"path":"dir/a.drawio","base":base,"content":content});
-        data.lock().unwrap().fail = Some("state:diagram:");
-        assert_eq!(
-            status(&app, "drawio", edit.clone()).await,
-            StatusCode::BAD_GATEWAY
-        );
-        let committed = read_edit_branch(&app).await.latest;
-        for _ in 0..2 {
-            let response = app
-                .clone()
-                .oneshot(request("/edge/drawio", REPO, edit.clone()))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "content {content:?}");
-            assert_eq!(
-                response.headers()["x-lore-revision"],
-                hex::encode(&committed)
-            );
-        }
-        base = json!(blake3::hash(content.as_bytes()).to_hex().to_string());
-        assert_eq!(
-            post(&app, "list", json!({"ref":"artifact/edit"})).await[0]["hash"],
-            base
-        );
+    for (seq, part) in parts.iter().enumerate().rev() {
+        let digest = sha(part);
+        data.lock()
+            .unwrap()
+            .blobs
+            .insert(digest.clone(), Bytes::copy_from_slice(part));
+        post(app,"putPart",json!({"id":id,"seq":seq,"size":part.len(),"sha256":digest,"hash":blake3::hash(part).to_string()})).await;
     }
-    let stale = request(
-        "/edge/drawio",
-        REPO,
-        json!({"path":"dir/a.drawio","base":hash,"content":"<mxfile>other</mxfile>"}),
-    );
+}
+
+async fn finish_upload(app: &Router, body: Value) -> Value {
+    let response = app
+        .clone()
+        .oneshot(request("/edge/finish", REPO, body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let revision = response.headers()["x-lore-revision"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(result["rev"], revision);
+    assert_eq!(result["ref"], "artifact/edit");
+    result
+}
+
+#[tokio::test]
+async fn chunks_support_file_preconditions_and_replay() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    stage(&app, &data, "first", "note", &[b"he", b"ll", b"o"]).await;
+    let first = finish_upload(&app, json!({"id":"first","expected":"0".repeat(64)})).await;
+    assert_eq!(first["base"], blake3::hash(b"hello").to_string());
+    stage(&app, &data, "other", "other", &[b"unrelated"]).await;
+    let other = finish_upload(&app, json!({"id":"other","expected":first["rev"]})).await;
+    stage(&app, &data, "next", "note", &[b"world"]).await;
+    for body in [
+        json!({"id":"next","expected":first["rev"],"expected_base":first["base"]}),
+        json!({"id":"next","expected":other["rev"],"expected_base":other["base"]}),
+    ] {
+        assert_eq!(status(&app, "finish", body).await, StatusCode::CONFLICT);
+    }
+    let finish = json!({"id":"next","expected_base":first["base"]});
+    data.lock().unwrap().fail = Some(":done");
     assert_eq!(
-        app.oneshot(stale).await.unwrap().status(),
+        status(&app, "finish", finish.clone()).await,
+        StatusCode::BAD_GATEWAY
+    );
+    let committed = read_edit_branch(&app).await.latest;
+    let app = router(REPO.into(), url).unwrap();
+    let saved = finish_upload(&app, finish.clone()).await;
+    assert_eq!(saved["rev"], hex::encode(committed));
+    assert_eq!(saved["base"], blake3::hash(b"world").to_string());
+    stage(&app, &data, "stale", "note", &[b"stale"]).await;
+    assert_eq!(
+        status(
+            &app,
+            "finish",
+            json!({"id":"stale","expected_base":first["base"]})
+        )
+        .await,
         StatusCode::CONFLICT
     );
+    assert_eq!(
+        status(
+            &app,
+            "finish",
+            json!({"id":"next","expected_base":saved["base"]})
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        finish_upload(
+            &app,
+            json!({"id":"stale","expected":saved["rev"],"expected_base":saved["base"]})
+        )
+        .await["base"],
+        blake3::hash(b"stale").to_string()
+    );
+    let latest = read_edit_branch(&app).await.latest;
+    let key = format!("file:{}:{}", saved["rev"].as_str().unwrap(), sha(b"note"));
+    assert!(data.lock().unwrap().state.remove(&key).is_some());
+    assert_eq!(finish_upload(&app, finish).await, saved);
+    assert!(data.lock().unwrap().state.contains_key(&key));
+    assert_eq!(read_edit_branch(&app).await.latest, latest);
+}
+
+#[tokio::test]
+async fn finish_returns_the_uploaded_hash_for_case_variants() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    stage(&app, &data, "create", "Dir/Notes", &[b"one"]).await;
+    let first = finish_upload(&app, json!({"id":"create","expected":"0".repeat(64)})).await;
+    stage(&app, &data, "replace", "dir/notes", &[b"two"]).await;
+    let request = json!({"id":"replace","expected":first["rev"]});
+    let result = finish_upload(&app, request.clone()).await;
+    assert_eq!(result["base"], blake3::hash(b"two").to_string());
+    assert_eq!(finish_upload(&app, request.clone()).await, result);
+    let rows = post(&app, "list", json!({"ref":"artifact/edit"})).await;
+    assert_eq!(rows[0]["hash"], result["base"]);
+    assert_eq!(rows[0]["path"], "Dir/Notes");
+    {
+        let mut db = data.lock().unwrap();
+        let (_, done) = db
+            .state
+            .iter_mut()
+            .find(|(key, value)| key.ends_with(":done") && value["rev"] == result["rev"])
+            .unwrap();
+        done.as_object_mut().unwrap().remove("base");
+    }
+    assert_eq!(finish_upload(&app, request).await, result);
+    stage(&app, &data, "again", "dir/notes", &[b"three"]).await;
+    let next = finish_upload(&app, json!({"id":"again","expected_base":result["base"]})).await;
+    assert_eq!(next["base"], blake3::hash(b"three").to_string());
+}
+
+#[tokio::test]
+async fn interrupted_upload_cannot_reapply_after_content_returns() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    stage(&app, &data, "create", "note", &[b"one"]).await;
+    let first = finish_upload(&app, json!({"id":"create","expected":"0".repeat(64)})).await;
+    stage(&app, &data, "change", "note", &[b"two"]).await;
+    let request = json!({"id":"change","expected_base":first["base"]});
+    data.lock().unwrap().fail = Some(":done");
+    assert_eq!(
+        status(&app, "finish", request.clone()).await,
+        StatusCode::BAD_GATEWAY
+    );
+    let committed = hex::encode(read_edit_branch(&app).await.latest);
+    stage(&app, &data, "restore", "note", &[b"one"]).await;
+    let restored = finish_upload(&app, json!({"id":"restore","expected":committed})).await;
+    assert_eq!(restored["base"], first["base"]);
+    assert_eq!(status(&app, "finish", request).await, StatusCode::CONFLICT);
+    assert_eq!(
+        hex::encode(read_edit_branch(&app).await.latest),
+        restored["rev"]
+    );
+}
+
+#[tokio::test]
+async fn empty_upload_has_no_parts_or_leaves() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    stage(&app, &data, "empty", "note", &[]).await;
+    assert_eq!(
+        status(&app, "putPart", json!({"id":"empty","seq":0})).await,
+        StatusCode::BAD_REQUEST
+    );
+    for body in [
+        json!({"id":"empty"}),
+        json!({"id":"empty","expected_base":null}),
+        json!({"id":"empty","expected_base":"bad"}),
+    ] {
+        assert_eq!(status(&app, "finish", body).await, StatusCode::BAD_REQUEST);
+    }
+    let empty = blake3::hash(b"").to_string();
+    assert_eq!(
+        status(&app, "finish", json!({"id":"empty","expected_base":empty})).await,
+        StatusCode::CONFLICT
+    );
+    let saved = finish_upload(&app, json!({"id":"empty","expected":"0".repeat(64)})).await;
+    assert_eq!(saved["base"], empty);
+    let key = format!("file:{}:{}", saved["rev"].as_str().unwrap(), sha(b"note"));
+    assert_eq!(data.lock().unwrap().state[&key]["count"], 0);
+    stage(&app, &data, "fill", "note", &[b"value"]).await;
+    let filled = finish_upload(&app, json!({"id":"fill","expected_base":empty})).await;
+    stage(&app, &data, "truncate", "note", &[]).await;
+    assert_eq!(
+        finish_upload(
+            &app,
+            json!({"id":"truncate","expected_base":filled["base"]})
+        )
+        .await["base"],
+        empty
+    );
+}
+
+#[tokio::test]
+async fn rejects_inline_writes() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    for invalid in [
+        json!({"id":"missing"}),
+        json!({"id":"missing","expected_base":null}),
+    ] {
+        assert_eq!(
+            status(&app, "finish", invalid).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let body = json!({"id":"one","parts":0,"path":"a","content":"text"});
+    assert_eq!(
+        status(&app, "save", body.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(status(&app, "begin", body).await, StatusCode::BAD_REQUEST);
+    assert_eq!(data.lock().unwrap().requests, 0);
 }
 
 async fn read_edit_branch(app: &Router) -> lore_proto::lore::model::v1::Branch {
@@ -907,7 +1088,8 @@ async fn branch_push_publishes_sparse_tree_and_refuses_links() {
                 if link {
                     assert!(result.is_empty());
                     assert_eq!(hex::encode(latest), parent.to_string(), "{result:?}");
-                    post(&app,"drawio",json!({"path":"file000","base":blake3::hash(b"aa\0\0aaaa").to_string(),"content":"changed"})).await;
+                    stage(&app,&data,"mode","file000",&[b"changed"]).await;
+                    finish_upload(&app,json!({"id":"mode","expected_base":blake3::hash(b"aa\0\0aaaa").to_string()})).await;
                     let changed=Hash::from(read_edit_branch(&app).await.latest);
                     let tree=lore_revision::state::State::deserialize(r.clone(),changed).await.unwrap();
                     let (file,_)=tree.find_live_subnode_if_present(r.clone(),ROOT_NODE,lore_storage::hash::hash_string("file000")).await.unwrap().unwrap();
@@ -995,35 +1177,15 @@ async fn allowed_rpc_routes() {
 }
 
 #[tokio::test]
-async fn drawing_limit_counts_decoded_bytes() {
-    let (url, _data) = fixture().await;
+async fn file_request_limit_is_uniform() {
+    let (url, _) = fixture().await;
     let app = router(REPO.into(), url).unwrap();
-    let stalled = || {
-        let mut req = request("/edge/finish", REPO, Value::Null);
-        *req.body_mut() = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
-        Box::pin(app.clone().oneshot(req))
-    };
-    let mut first = stalled();
-    let mut second = stalled();
-    assert!(futures::poll!(&mut first).is_pending());
-    assert!(futures::poll!(&mut second).is_pending());
-    assert_eq!(
-        status(&app, "drawio", Value::Null).await,
-        StatusCode::BAD_REQUEST
-    );
-    drop(first);
-    for (size, expected) in [
-        (4 << 20, StatusCode::NOT_FOUND),
-        ((4 << 20) + 1, StatusCode::PAYLOAD_TOO_LARGE),
-    ] {
+    for route in ["list", "begin", "putPart", "finish"] {
+        let mut req = request(&format!("/edge/{route}"), REPO, Value::Null);
+        *req.body_mut() = Body::from(vec![0; (8 << 20) + 1]);
         assert_eq!(
-            status(
-                &app,
-                "drawio",
-                json!({"path":"missing","base":"0".repeat(64),"content":"\n".repeat(size)})
-            )
-            .await,
-            expected
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
         );
     }
 }
@@ -1425,7 +1587,7 @@ async fn empty_branch_listing_checks_metadata_once() {
 async fn file_operations_refuse_stale_edit_mappings() {
     use lore_proto::lore::revision::v1::BranchDeleteRequest;
     use lore_revision::branch;
-    with_repository(async |app, _, repo, main| {
+    with_repository(async |app, data, repo, main| {
         let name = "artifact/edit";
         let rev = unpushed(repo.clone(), main, 3, false).await;
         let (edit, created) = create_branch(
@@ -1439,7 +1601,8 @@ async fn file_operations_refuse_stale_edit_mappings() {
         .await;
         assert!(!created.is_empty());
         let original = post(&app, "list", json!({"ref":name})).await;
-        let update = json!({"path":"file","base":original[0]["hash"],"content":"changed"});
+        stage(&app, &data, "change", "file", &[b"changed"]).await;
+        let update = json!({"id":"change","expected":rev,"expected_base":original[0]["hash"]});
         assert!(
             !revision_rpc(
                 &app,
@@ -1454,7 +1617,7 @@ async fn file_operations_refuse_stale_edit_mappings() {
             .await
             .unwrap();
         assert_eq!(
-            status(&app, "drawio", update.clone()).await,
+            status(&app, "finish", update.clone()).await,
             StatusCode::CONFLICT
         );
         assert!(
@@ -1472,7 +1635,7 @@ async fn file_operations_refuse_stale_edit_mappings() {
             .await
             .unwrap();
         let listing = status(&app, "list", json!({"ref":name})).await;
-        let editing = status(&app, "drawio", update.clone()).await;
+        let editing = status(&app, "finish", update.clone()).await;
         assert_eq!(
             (listing, editing),
             (StatusCode::CONFLICT, StatusCode::CONFLICT)
@@ -1494,7 +1657,7 @@ async fn file_operations_refuse_stale_edit_mappings() {
             StatusCode::CONFLICT
         );
         assert_eq!(
-            status(&app, "drawio", update.clone()).await,
+            status(&app, "finish", update.clone()).await,
             StatusCode::CONFLICT
         );
         assert!(
@@ -1512,7 +1675,7 @@ async fn file_operations_refuse_stale_edit_mappings() {
             status(&app, "list", json!({"ref":name})).await,
             StatusCode::CONFLICT
         );
-        assert_eq!(status(&app, "drawio", update).await, StatusCode::CONFLICT);
+        assert_eq!(status(&app, "finish", update).await, StatusCode::CONFLICT);
         assert_eq!(
             branch::load_name_to_id_local(repo, name).await.unwrap(),
             missing
@@ -1773,7 +1936,7 @@ async fn unary_body_has_a_deadline() {
 async fn receive_budget_is_shared_and_released() {
     let app = router(REPO.into(), "http://127.0.0.1:1".into()).unwrap();
     let stalled = || {
-        let mut req = request("/edge/drawio", REPO, Value::Null);
+        let mut req = request("/edge/finish", REPO, Value::Null);
         *req.body_mut() = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
         Box::pin(app.clone().oneshot(req))
     };
@@ -1788,7 +1951,7 @@ async fn receive_budget_is_shared_and_released() {
     let [first, second, third] = pending;
     drop(first);
     assert_eq!(
-        status(&app, "drawio", Value::Null).await,
+        status(&app, "finish", Value::Null).await,
         StatusCode::BAD_REQUEST
     );
     for request in [second, third] {
@@ -1804,7 +1967,7 @@ async fn parsed_file_bodies_stay_bounded_during_store_reads() {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url).unwrap();
     data.lock().unwrap().hold = Some(Arc::new(tokio::sync::Notify::new()));
-    let mut requests: Vec<_> = (0..9)
+    let mut requests: Vec<_> = (0..3)
         .map(|_| {
             Box::pin(app.clone().oneshot(request(
                 "/edge/list",
@@ -1833,7 +1996,7 @@ async fn parsed_file_bodies_stay_bounded_during_store_reads() {
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut second).is_pending());
     assert_eq!(
-        status(&app, "drawio", Value::Null).await,
+        status(&app, "finish", Value::Null).await,
         StatusCode::TOO_MANY_REQUESTS
     );
     drop(first);

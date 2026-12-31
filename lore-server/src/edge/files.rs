@@ -24,6 +24,7 @@ use lore_revision::metadata::CREATED_BY;
 use lore_revision::metadata::Metadata;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::Content;
@@ -366,14 +367,86 @@ pub(super) async fn index(s: Arc<Store>, rev: Hash, mode: Walk<'_>) -> Result<Ve
     Ok(rows)
 }
 
+struct Conditions {
+    expected: Option<Hash>,
+    expected_base: Option<Hash>,
+}
+
+impl Conditions {
+    fn parse(body: &Value) -> Result<Self> {
+        let optional = |key: &str| {
+            body.get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or(BAD)?
+                        .parse::<Hash>()
+                        .map_err(super::malformed)
+                })
+                .transpose()
+        };
+        let expected = optional("expected")?;
+        let expected_base = optional("expected_base")?;
+        if expected.is_none() && expected_base.is_none() {
+            return Err(BAD);
+        }
+        Ok(Self {
+            expected,
+            expected_base,
+        })
+    }
+
+    fn operation(&self, key: &str, path: &str, base: Hash) -> String {
+        // Preserve the digest of interrupted revision-only uploads.
+        let input = match self.expected_base {
+            Some(previous) => json!([key, self.expected, path, base, previous]),
+            None => json!([key, self.expected, path, base]),
+        };
+        sha(input.to_string().as_bytes())
+    }
+}
+
+// Name lookup folds case, but the file index uses the spelling in the tree.
+async fn indexed_base(
+    s: &Store,
+    r: &Arc<RepositoryContext>,
+    state: &State,
+    rev: Hash,
+    path: &str,
+) -> Result<(NodeID, Hash)> {
+    let node = match state.locate_node(r.clone(), path).await {
+        Ok(found) if found.is_valid() => found.own_node().ok_or(CONFLICT)?,
+        Ok(_) => return Err(CONFLICT),
+        Err(e) if e.is_node_not_found() => return Err(CONFLICT),
+        Err(_) => return Err(FAILED),
+    };
+    let stored = state
+        .node_path(r.clone(), node)
+        .await
+        .map_err(super::unavailable)?;
+    let summary = s
+        .state(&format!("file:{rev}:{}", sha(stored.as_bytes())))
+        .await
+        .map_err(super::unavailable)?;
+    if summary.is_null() {
+        return Err(CONFLICT);
+    }
+    let base = summary["hash"]
+        .as_str()
+        .ok_or(FAILED)?
+        .parse()
+        .map_err(super::unavailable)?;
+    Ok((node, base))
+}
+
 async fn commit(
     s: Arc<Store>,
     path: &str,
-    expected: Hash,
+    key: &str,
+    conditions: &Conditions,
     bytes: Bytes,
-    diagram: bool,
     operation: &str,
-) -> Result<(Hash, Hash)> {
+) -> Result<Hash> {
     let r = repo(&s);
     let edit = head(&r, Target::Edit).await?;
     let (source, parent) = match edit {
@@ -391,23 +464,35 @@ async fn commit(
         if metadata.get_string("edge-operation").ok() == Some(operation)
             && metadata.get_string(CREATED_BY).ok() == Some(s.actor.as_str())
         {
-            return Ok((parent, state.parent_self()));
+            return Ok(parent);
         }
     }
-    if !diagram && parent != expected {
+    if conditions
+        .expected
+        .is_some_and(|expected| parent != expected)
+    {
         return Err(CONFLICT);
     }
-    if diagram {
-        let file = s
-            .state(&format!("file:{parent}:{}", sha(path.as_bytes())))
-            .await
-            .map_err(super::unavailable)?;
-        if file.is_null() {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        if file["hash"] != expected.to_string() {
+    let checked = if let Some(previous) = conditions.expected_base {
+        if parent.is_zero() {
             return Err(CONFLICT);
         }
+        let (node, base) = indexed_base(&s, &r, &state, parent, path).await?;
+        if base != previous {
+            return Err(CONFLICT);
+        }
+        Some(node)
+    } else {
+        None
+    };
+    // A retry must not apply the same upload to a later revision, even if
+    // the path has since returned to the same content.
+    if !s
+        .insert(&format!("{key}:intent"), &json!([operation, parent]))
+        .await
+        .map_err(super::unavailable)?
+    {
+        return Err(CONFLICT);
     }
     let token = get_write_token();
     let branch = if let Some((id, _)) = edit {
@@ -445,14 +530,18 @@ async fn commit(
         id
     };
     let mut dir = ROOT_NODE;
-    let mut segments = path.split('/').peekable();
-    while let Some(name) = segments.next() {
-        let name_hash = hash_string(name);
-        let existing = state
-            .find_live_subnode_if_present(r.clone(), dir, name_hash)
-            .await
-            .map_err(super::unavailable)?;
-        if segments.peek().is_some() {
+    let mut segments = path.split('/');
+    let name = segments.next_back().ok_or(BAD)?;
+    let name_hash = hash_string(name);
+    let existing = if let Some(id) = checked {
+        Some(id)
+    } else {
+        for name in segments {
+            let name_hash = hash_string(name);
+            let existing = state
+                .find_live_subnode_if_present(r.clone(), dir, name_hash)
+                .await
+                .map_err(super::unavailable)?;
             dir = if let Some((id, _)) = existing {
                 if !state
                     .node(r.clone(), id)
@@ -477,62 +566,66 @@ async fn commit(
                     .await
                     .map_err(super::unavailable)?
             };
-            continue;
         }
-        let size = bytes.len() as u64;
-        let (context, mode) = if let Some((id, _)) = existing {
-            let node = state
-                .node(r.clone(), id)
-                .await
-                .map_err(super::unavailable)?;
-            if !node.is_file() {
-                return Err(CONFLICT);
-            }
-            (node.address.context, node.mode)
-        } else {
-            (Context::from(uuid::Uuid::new_v4()), 0o644)
-        };
-        let address = if bytes.is_empty() {
-            Address {
-                context,
-                hash: Hash::default(),
-            }
-        } else {
-            immutable::write(r.clone(), context, bytes.clone(), WriteOptions::default())
-                .await
-                .map_err(super::unavailable)?
-        };
-        if let Some((id, _)) = existing {
-            state
-                .node_modify_staged(
-                    &r,
-                    id,
-                    &Content {
-                        address,
-                        size,
-                        mode,
-                    },
-                )
-                .await
-                .map_err(super::unavailable)?;
-        } else {
-            state
-                .node_add_staged(
-                    r.clone(),
-                    dir,
-                    Node {
-                        flags: NodeFlags::File.bits(),
-                        name_hash,
-                        mode,
-                        size,
-                        address,
-                        ..Default::default()
-                    },
-                    name,
-                )
-                .await
-                .map_err(super::unavailable)?;
+        state
+            .find_live_subnode_if_present(r.clone(), dir, name_hash)
+            .await
+            .map_err(super::unavailable)?
+            .map(|(id, _)| id)
+    };
+    let size = bytes.len() as u64;
+    let (context, mode) = if let Some(id) = existing {
+        let node = state
+            .node(r.clone(), id)
+            .await
+            .map_err(super::unavailable)?;
+        if !node.is_file() {
+            return Err(CONFLICT);
         }
+        (node.address.context, node.mode)
+    } else {
+        (Context::from(uuid::Uuid::new_v4()), 0o644)
+    };
+    let address = if bytes.is_empty() {
+        Address {
+            context,
+            hash: Hash::default(),
+        }
+    } else {
+        immutable::write(r.clone(), context, bytes, WriteOptions::default())
+            .await
+            .map_err(super::unavailable)?
+    };
+    if let Some(id) = existing {
+        state
+            .node_modify_staged(
+                &r,
+                id,
+                &Content {
+                    address,
+                    size,
+                    mode,
+                },
+            )
+            .await
+            .map_err(super::unavailable)?;
+    } else {
+        state
+            .node_add_staged(
+                r.clone(),
+                dir,
+                Node {
+                    flags: NodeFlags::File.bits(),
+                    name_hash,
+                    mode,
+                    size,
+                    address,
+                    ..Default::default()
+                },
+                name,
+            )
+            .await
+            .map_err(super::unavailable)?;
     }
     let mut metadata = Metadata::new();
     metadata.set_branch(branch).map_err(super::unavailable)?;
@@ -547,7 +640,6 @@ async fn commit(
         .map_err(super::unavailable)?;
     commit_in_memory_revision(r, &token, state, metadata, parent, Hash::default(), branch)
         .await
-        .map(|rev| (rev, parent))
         .map_err(|e| {
             if e.error.is_branch_advanced() {
                 CONFLICT
@@ -557,33 +649,30 @@ async fn commit(
         })
 }
 
-// One byte of drawing text can occupy six bytes in a JSON escape.
-pub(super) const DRAW_BODY: u32 = 6 * (4 << 20) + 16384;
-
 pub(super) async fn dispatch(
     s: Arc<Store>,
     req: Request,
-    receive_bytes: &tokio::sync::Semaphore,
+    receivers: &tokio::sync::Semaphore,
     assemblies: &tokio::sync::Semaphore,
 ) -> Result<Response> {
     let op = req.uri().path().to_owned();
-    let limit = if op == "/edge/drawio" {
-        DRAW_BODY
-    } else {
-        8 << 20
-    };
-    // Reserve the full route limit even for chunked or misreported bodies.
-    let reservation = receive_bytes
-        .try_acquire_many(limit)
+    if !matches!(
+        op.as_str(),
+        "/edge/list" | "/edge/begin" | "/edge/putPart" | "/edge/finish"
+    ) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let reservation = receivers
+        .try_acquire()
         .map_err(|_busy| StatusCode::TOO_MANY_REQUESTS)?;
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        to_bytes(req.into_body(), limit as usize),
+        to_bytes(req.into_body(), LIMIT),
     )
     .await
     .map_err(|_elapsed| StatusCode::REQUEST_TIMEOUT)?
     .map_err(|_source| LARGE)?;
-    let permit = if matches!(op.as_str(), "/edge/finish" | "/edge/drawio") {
+    let permit = if op == "/edge/finish" {
         Some(
             assemblies
                 .try_acquire()
@@ -595,8 +684,10 @@ pub(super) async fn dispatch(
 
     let v: Value = serde_json::from_slice(&body).map_err(super::malformed)?;
     drop(body);
-    // Assembly slots bound the parsed bodies for these two routes. Other
-    // operations retain their reservation while the JSON is in use.
+    if v.get("content").is_some() {
+        return Err(BAD);
+    }
+    // Only finish transfers the parsed body to an assembly slot.
     if permit.is_some() {
         drop(reservation);
     }
@@ -618,39 +709,6 @@ pub(super) async fn dispatch(
         )
         .into_response());
     }
-    if op == "/edge/drawio" {
-        let p = path(&v)?;
-        let content = field(&v, "content")?;
-        if content.len() > 4 << 20 {
-            return Err(LARGE);
-        }
-        let base = field(&v, "base")?.parse().map_err(super::malformed)?;
-        let hash = Hash::hash_buffer(content.as_bytes());
-        let operation = sha(json!([s.actor, p, base, hash]).to_string().as_bytes());
-        let (rev, parent) = commit(
-            s.clone(),
-            p,
-            base,
-            Bytes::copy_from_slice(content.as_bytes()),
-            true,
-            &operation,
-        )
-        .await?;
-        let key = format!("state:diagram:{parent}:{operation}");
-        if !s
-            .insert(&key, &json!(rev))
-            .await
-            .map_err(super::unavailable)?
-        {
-            return Err(CONFLICT);
-        }
-        index(s, rev, Walk::Publish).await?;
-        return Ok((
-            [("x-lore-revision", rev.to_string())],
-            Json(json!({"base":hash,"ref":EDIT})),
-        )
-            .into_response());
-    }
     let id = field(&v, "id")?;
     if id.is_empty() || id.len() > 256 {
         return Err(BAD);
@@ -661,10 +719,7 @@ pub(super) async fn dispatch(
         sha(id.as_bytes())
     );
     if op == "/edge/begin" {
-        let parts = v["parts"]
-            .as_u64()
-            .filter(|n| (1..=1024).contains(n))
-            .ok_or(BAD)?;
+        let parts = v["parts"].as_u64().filter(|n| *n <= 1024).ok_or(BAD)?;
         if !s
             .insert(&key, &json!({"path":path(&v)?,"parts":parts}))
             .await
@@ -674,9 +729,12 @@ pub(super) async fn dispatch(
         }
         return Ok(Json(json!({})).into_response());
     }
+    let conditions = (op == "/edge/finish")
+        .then(|| Conditions::parse(&v))
+        .transpose()?;
     let upload = s.state(&key).await.map_err(super::unavailable)?;
     let parts = upload["parts"].as_u64().ok_or(CONFLICT)?;
-    if op == "/edge/putPart" {
+    let Some(conditions) = conditions else {
         let seq = v["seq"].as_u64().filter(|n| *n < parts).ok_or(BAD)?;
         let digest = field(&v, "sha256")?;
         if !super::store::valid_digest(digest) {
@@ -697,14 +755,11 @@ pub(super) async fn dispatch(
             return Err(CONFLICT);
         }
         return Ok(Json(json!({})).into_response());
-    }
-    if op != "/edge/finish" {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let expected: Hash = field(&v, "expected")?.parse().map_err(super::malformed)?;
+    };
+    let path = path(&upload)?;
     let done = format!("{key}:done");
     let result = s.state(&done).await.map_err(super::unavailable)?;
-    let rev = if result.is_null() {
+    let (rev, base) = if result.is_null() {
         let mut bytes = Vec::new();
         for i in 0..parts {
             lore_base::cancellation::check_cancelled().map_err(super::unavailable)?;
@@ -721,34 +776,62 @@ pub(super) async fn dispatch(
             }
             bytes.extend_from_slice(&data);
         }
-        let operation = sha(
-            json!([key, expected, path(&upload)?, Hash::hash_buffer(&bytes)])
-                .to_string()
-                .as_bytes(),
-        );
-        let (rev, _parent) = commit(
+        let base = Hash::hash_buffer(&bytes);
+        let operation = conditions.operation(&key, path, base);
+        let rev = commit(
             s.clone(),
-            path(&upload)?,
-            expected,
-            bytes.into(),
-            false,
+            path,
+            &key,
+            &conditions,
+            Bytes::from(bytes),
             &operation,
         )
         .await?;
+        let completion = json!({
+            "expected":conditions.expected,
+            "expected_base":conditions.expected_base,
+            "rev":rev,
+            "base":base
+        });
         if !s
-            .insert(&done, &json!({"expected":expected,"rev":rev}))
+            .insert(&done, &completion)
             .await
             .map_err(super::unavailable)?
         {
             return Err(CONFLICT);
         }
-        rev
+        (rev, Some(base))
     } else {
-        if result["expected"] != expected.to_string() {
+        if result["expected"] != json!(conditions.expected)
+            || result["expected_base"] != json!(conditions.expected_base)
+        {
             return Err(CONFLICT);
         }
-        field(&result, "rev")?.parse().map_err(super::unavailable)?
+        let rev = field(&result, "rev")?.parse().map_err(super::unavailable)?;
+        let base = result
+            .get("base")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or(FAILED)?
+                    .parse::<Hash>()
+                    .map_err(super::unavailable)
+            })
+            .transpose()?;
+        (rev, base)
     };
-    index(s, rev, Walk::Publish).await?;
-    Ok(Json(json!({"rev":rev})).into_response())
+    index(s.clone(), rev, Walk::Publish).await?;
+    // Older completion records only stored the revision and its precondition.
+    let base = if let Some(base) = base {
+        base
+    } else {
+        let r = repo(&s);
+        let state = tree(&r, rev).await?;
+        indexed_base(&s, &r, &state, rev, path).await?.1
+    };
+    Ok((
+        [("x-lore-revision", rev.to_string())],
+        Json(json!({"rev":rev,"base":base,"ref":EDIT})),
+    )
+        .into_response())
 }

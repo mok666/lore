@@ -43,7 +43,7 @@ struct Gateway {
     partition: Partition,
     url: String,
     client: reqwest::Client,
-    receive_bytes: Arc<tokio::sync::Semaphore>,
+    receivers: Arc<tokio::sync::Semaphore>,
     assemblies: Arc<tokio::sync::Semaphore>,
     revisions: Arc<crate::grpc::revision::v1::service::LoreRevisionV1Service>,
 }
@@ -160,7 +160,7 @@ fn router(repo: String, url: String) -> anyhow::Result<Router> {
         call: None,
     });
     let gateway = Gateway {
-        receive_bytes: Arc::new(tokio::sync::Semaphore::new(3 * files::DRAW_BODY as usize)),
+        receivers: Arc::new(tokio::sync::Semaphore::new(3)),
         assemblies: Arc::new(tokio::sync::Semaphore::new(2)),
         revisions: Arc::new(rpc::revisions(unbound)?),
         repo,
@@ -233,7 +233,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             if req.uri().path().starts_with("/edge/") {
-                return files::dispatch(store, req, &g.receive_bytes, &g.assemblies).await;
+                return files::dispatch(store, req, &g.receivers, &g.assemblies).await;
             }
             if !matches!(
                 single(req.headers(), "content-type")?,
