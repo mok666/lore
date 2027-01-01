@@ -23,6 +23,17 @@ does not parse as a UUID, the server takes the first 16 bytes of its UTF-8 BLAKE
 digest. Both binary repository headers, when present, must encode that identifier.
 The server accepts binary gRPC-Web and rejects Copy and administration methods.
 
+Before you clone an empty repository, have the trusted proxy send
+`POST /edge/bootstrap` with write permission and an empty body or `{}` (up to
+1024 bytes). Other bodies return 400. The server creates the missing `main`
+branch and repository metadata without creating a revision. It uses the delegated
+actor as the creator. Retry an interrupted request with the same headers and
+a fresh call handle. Existing branches and metadata stay unchanged.
+
+On success, HTTP 200 returns JSON with the hexadecimal branch ID in
+`default_branch`, the hexadecimal metadata hash in `metadata` and a Boolean
+`initialized` that is true if this call created either record.
+
 Use `/edge/list` with a ref and optional path cursor to read file hashes.
 Save files through `/edge/begin`, `/edge/putPart` and `/edge/finish`.
 

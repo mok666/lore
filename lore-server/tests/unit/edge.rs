@@ -111,6 +111,8 @@ struct Data {
     entered: Arc<tokio::sync::Notify>,
     second_calls: usize,
     redirect: bool,
+    read_only: bool,
+    lose_main_reply: bool,
     reached: usize,
     leaked: bool,
 }
@@ -153,6 +155,9 @@ async fn store(
         return (StatusCode::FOUND, [("location", "/destination")]).into_response();
     }
     if h.get("x-lore-call").and_then(|v| v.to_str().ok()) != Some("temporary") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if db.read_only && method == Method::POST {
         return StatusCode::FORBIDDEN.into_response();
     }
     if uri.path() == "/blobs" {
@@ -214,6 +219,11 @@ async fn store(
     } else {
         db.state.insert(key.into(), change["value"].clone());
     }
+    if db.lose_main_reply && key == format!("state:keys:{}", lore_storage::KeyType::BranchId as u8)
+    {
+        db.lose_main_reply = false;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -232,12 +242,12 @@ async fn fixture() -> (String, Arc<Mutex<Data>>) {
 }
 
 async fn post(app: &Router, op: &str, body: Value) -> Value {
-    let res = app
-        .clone()
-        .oneshot(request(&format!("/edge/{op}"), REPO, body))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "{op}");
+    post_request(app, request(&format!("/edge/{op}"), REPO, body)).await
+}
+
+async fn post_request(app: &Router, req: Request<Body>) -> Value {
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
     serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
 }
 
@@ -1376,16 +1386,7 @@ async fn with_repository<
 ) {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url.clone()).unwrap();
-    let id = lore_base::types::Partition::from([17; 16]);
-    let (a, b) = lore_server::edge::test_stores(url, id);
-    let repo = Arc::new(
-        lore_revision::repository::RepositoryContext::new_server_context(
-            a,
-            b,
-            id,
-            lore_revision::state::no_link_traversal(),
-        ),
-    );
+    let repo = repository_context(url);
     let (branch, response) = create_branch(&app, "main", vec![]).await;
     assert_eq!(response[0], 0);
     let execution = lore_server::util::setup_execution("test", String::new(), "writer".into());
@@ -2017,11 +2018,20 @@ async fn discovery_skips_a_stale_name_mapping() {
         lore_revision::branch::claim_name(repo.clone(), "main", main, other)
             .await
             .unwrap();
+        assert_eq!(
+            status(&app, "bootstrap", json!({})).await,
+            StatusCode::CONFLICT
+        );
         assert_eq!(default_branch(&app).await.id, Bytes::from(edit));
         let absent = lore_base::types::Context::from(uuid::Uuid::now_v7());
         lore_revision::branch::claim_name(repo, "main", other, absent)
             .await
             .unwrap();
+        assert_eq!(
+            status(&app, "bootstrap", json!({})).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(repository_record(&app).await.metadata.as_ref(), &[0; 32]);
         assert_eq!(default_branch(&app).await.id, Bytes::from(edit));
     })
     .await;
@@ -2068,6 +2078,157 @@ async fn empty_repository_has_no_default_and_metadata_reads_skip_branch_lookups(
         repository::RepositoryMetadataGetResponse::decode(frame.split_to(len as usize)).unwrap();
     assert_eq!(result.metadata, record.metadata);
     assert_eq!(data.lock().unwrap().requests - before, 1);
+}
+
+fn repository_context(url: String) -> Arc<lore_revision::repository::RepositoryContext> {
+    let id = lore_base::types::Partition::from([17; 16]);
+    let (a, b) = lore_server::edge::test_stores(url, id);
+    Arc::new(
+        lore_revision::repository::RepositoryContext::new_server_context(
+            a,
+            b,
+            id,
+            lore_revision::state::no_link_traversal(),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn bootstrap_supplies_clone_metadata_and_main() {
+    use bytes::Buf;
+    use lore_base::types::Hash;
+    use lore_proto::lore::revision::v1 as revision;
+    use lore_revision::repository;
+    use prost::Message;
+
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    let repo = repository_context(url);
+    let execution = lore_server::util::setup_execution("test", String::new(), "writer".into());
+    lore_base::runtime::LORE_CONTEXT
+        .scope(execution, async {
+            let before = repository_record(&app).await;
+            let missing = repository::metadata(repo.clone(), Hash::from(before.metadata)).await;
+            assert!(missing.unwrap_err().is_file_not_found());
+            let mut req = request("/edge/bootstrap", REPO, json!({}));
+            *req.body_mut() = Body::empty();
+            let first = post_request(&app, req).await;
+            let record = repository_record(&app).await;
+            let id = lore_storage::hash::hash_slice(b"main").to_context();
+            assert_eq!(record.default_branch_id.as_ref(), id.data());
+            assert_eq!(record.default_branch_name, "main");
+            assert_eq!(
+                first,
+                json!({
+                    "initialized": true,
+                    "default_branch": hex::encode(id.data()),
+                    "metadata": hex::encode(&record.metadata),
+                })
+            );
+            let metadata = repository::metadata(repo, Hash::from(record.metadata.clone()))
+                .await
+                .unwrap();
+            assert_eq!(metadata.name, REPO);
+            assert_eq!(metadata.default_branch, id);
+            assert_eq!(metadata.default_branch_name, "main");
+            assert_eq!(metadata.creator, "writer");
+            assert_ne!(metadata.created, 0);
+            assert_eq!(record.creator, metadata.creator);
+            assert_eq!(record.created, metadata.created);
+            let branch = default_branch(&app).await;
+            let mut frame =
+                revision_rpc(&app, "BranchList", revision::BranchListRequest::default()).await;
+            assert_eq!(frame.get_u8(), 0);
+            let len = frame.get_u32();
+            let listed =
+                revision::BranchListResponse::decode(frame.split_to(len as usize)).unwrap();
+            assert_eq!(listed.branch.unwrap().id, branch.id);
+
+            data.lock().unwrap().read_only = true;
+            let again = post(&app, "bootstrap", json!({})).await;
+            assert_eq!(again["initialized"], false);
+            assert_eq!(again["metadata"], first["metadata"]);
+            assert_eq!(again["default_branch"], first["default_branch"]);
+            assert_eq!(repository_record(&app).await, record);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn bootstrap_converges_across_gateways() {
+    let (url, _) = fixture().await;
+    let a = router(REPO.into(), url.clone()).unwrap();
+    let b = router(REPO.into(), url).unwrap();
+    let other = || {
+        let mut req = request("/edge/bootstrap", REPO, json!({}));
+        req.headers_mut()
+            .insert("x-lore-actor", "other".parse().unwrap());
+        post_request(&b, req)
+    };
+    let (left, right) = tokio::join!(post(&a, "bootstrap", json!({})), other());
+    assert!(left["initialized"] == true || right["initialized"] == true);
+    let record = repository_record(&a).await;
+    assert!(matches!(record.creator.as_str(), "writer" | "other"));
+    assert_ne!(record.created, 0);
+    for result in [left, right] {
+        assert_eq!(result["metadata"], hex::encode(&record.metadata));
+        assert_eq!(
+            result["default_branch"],
+            hex::encode(&record.default_branch_id)
+        );
+    }
+    let (left, right) = tokio::join!(post(&a, "bootstrap", json!({})), other());
+    assert_eq!(left, right);
+    assert_eq!(left["initialized"], false);
+    assert_eq!(repository_record(&b).await, record);
+}
+
+#[tokio::test]
+async fn bootstrap_retries_after_losing_the_name_claim_reply() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    data.lock().unwrap().lose_main_reply = true;
+    assert_eq!(
+        status(&app, "bootstrap", json!({})).await,
+        StatusCode::BAD_GATEWAY
+    );
+    let result = post(&app, "bootstrap", json!({})).await;
+    assert_eq!(result["initialized"], true);
+    assert_eq!(default_branch(&app).await.name, "main");
+}
+
+#[tokio::test]
+async fn bootstrap_preserves_existing_main() {
+    with_repository(async |app, _, _, id| {
+        let before = default_branch(&app).await;
+        let result = post(&app, "bootstrap", json!({})).await;
+        assert_eq!(result["initialized"], true);
+        assert_eq!(result["default_branch"], hex::encode(id.data()));
+        assert_eq!(default_branch(&app).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_invalid_bodies_and_denied_writes() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let oversized = format!("{}{{}}", " ".repeat(1023));
+    for body in ["{", "null", "[]", r#"{"name":"other"}"#, &oversized] {
+        let mut req = request("/edge/bootstrap", REPO, json!({}));
+        *req.body_mut() = Body::from(body.to_owned());
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(data.lock().unwrap().requests, 0);
+    data.lock().unwrap().read_only = true;
+    assert_eq!(
+        status(&app, "bootstrap", json!({})).await,
+        StatusCode::BAD_GATEWAY
+    );
+    assert!(repository_record(&app).await.default_branch_id.is_empty());
 }
 
 async fn repository_record(app: &Router) -> lore_proto::lore::model::v1::Repository {

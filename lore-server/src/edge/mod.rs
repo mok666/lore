@@ -1,6 +1,7 @@
 // Copyright 2026 Lore contributors
 // SPDX-License-Identifier: MIT
 //! Single-repository listener for an isolated container behind a trusted authentication proxy.
+mod bootstrap;
 mod files;
 mod progress;
 mod rpc;
@@ -232,6 +233,9 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
         crate::util::setup_execution(module_path!(), String::new(), store.actor.clone());
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
+            if req.uri().path() == "/edge/bootstrap" {
+                return bootstrap::bootstrap(&store, &g.repo, req).await;
+            }
             if req.uri().path().starts_with("/edge/") {
                 return files::dispatch(store, req, &g.receivers, &g.assemblies).await;
             }

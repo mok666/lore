@@ -94,16 +94,7 @@ async fn head(r: &Arc<RepositoryContext>, target: Target<'_>) -> Result<Option<(
         Err(e) if e.is_branch_not_found() => Hash::default(),
         Err(_) => return Err(FAILED),
     };
-    // Archive stamps the metadata before releasing the name. A stale claim
-    // must not send an edit down the new-branch path.
-    let metadata = match branch::metadata_local(r.clone(), id).await {
-        Ok(metadata) => metadata,
-        Err(e) if e.is_branch_not_found() => return Err(CONFLICT),
-        Err(_) => return Err(FAILED),
-    };
-    if branch::leaves_name(&metadata, name) || branch::name(&metadata).is_err() {
-        return Err(CONFLICT);
-    }
+    let metadata = live_metadata(r, id, name).await?;
     // Creation records ancestry before installing the inherited latest.
     // A read-only lookup must leave that pointer untouched.
     if matches!(target, Target::Edit)
@@ -118,6 +109,24 @@ async fn head(r: &Arc<RepositoryContext>, target: Target<'_>) -> Result<Option<(
         }
     }
     Ok(Some((id, latest)))
+}
+
+// Archive stamps the metadata before releasing the name. A stale claim
+// must not send a writer down the new-branch path.
+pub(super) async fn live_metadata(
+    r: &Arc<RepositoryContext>,
+    id: Context,
+    name: &str,
+) -> Result<Metadata> {
+    let metadata = match branch::metadata_local(r.clone(), id).await {
+        Ok(metadata) => metadata,
+        Err(e) if e.is_branch_not_found() => return Err(CONFLICT),
+        Err(_) => return Err(FAILED),
+    };
+    if branch::leaves_name(&metadata, name) || branch::name(&metadata).is_err() {
+        return Err(CONFLICT);
+    }
+    Ok(metadata)
 }
 
 async fn tree(r: &Arc<RepositoryContext>, rev: Hash) -> Result<Arc<State>> {

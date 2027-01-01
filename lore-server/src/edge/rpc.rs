@@ -12,6 +12,7 @@ use axum::response::Response;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
+use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_proto::lore::environment::v1::environment_service_server::EnvironmentServiceServer;
 use lore_proto::lore::model::v1::Repository;
@@ -19,6 +20,9 @@ use lore_proto::lore::repository::v1 as repo;
 use lore_proto::lore::revision::v1 as rev;
 use lore_proto::lore::storage::v1::storage_service_server::StorageServiceServer;
 use lore_proto::lore::user::v1 as user;
+use lore_revision::branch;
+use lore_revision::repository;
+use lore_revision::repository::RepositoryContext;
 use prost::Message;
 use tonic::service::Routes;
 use tower::Layer;
@@ -223,7 +227,7 @@ pub(super) async fn dispatch(
                 return Err(DENIED);
             }
             return Ok(reply(repo::RepositoryMetadataGetResponse {
-                metadata: repository_metadata(super::files::repo(&s)).await?,
+                metadata: repository_metadata(super::files::repo(&s)).await?.into(),
             }));
         }
         ("/lore.user.v1.RepositoryRegistryService", "RepositoryList") => {
@@ -282,49 +286,59 @@ pub(super) async fn dispatch(
     Ok(response.map(Body::new))
 }
 
-async fn repository_metadata(
-    repository: Arc<lore_revision::repository::RepositoryContext>,
-) -> Result<Bytes> {
-    match lore_revision::repository::metadata_hash(repository).await {
-        Ok(hash) => Ok(hash.into()),
-        Err(e) if e.is_address_not_found() => Ok(Bytes::from_static(&[0; 32])),
+async fn repository_metadata(repository: Arc<RepositoryContext>) -> Result<Hash> {
+    match repository::metadata_hash(repository).await {
+        Ok(hash) => Ok(hash),
+        Err(e) if e.is_address_not_found() => Ok(Hash::default()),
         Err(_) => Err(FAILED),
     }
 }
 
-async fn record(s: &Arc<Store>, name: &str) -> Result<Repository> {
-    let repository = super::files::repo(s);
-    let mut default_branch_id = Bytes::new();
-    let mut default_branch_name = String::new();
-    for candidate in ["main", super::files::EDIT] {
-        match lore_revision::branch::load_name_to_id_local(repository.clone(), candidate).await {
+async fn default_branch(repository: &Arc<RepositoryContext>) -> Result<(Bytes, String)> {
+    for candidate in [branch::DEFAULT_DEFAULT_NAME, super::files::EDIT] {
+        match branch::load_name_to_id_local(repository.clone(), candidate).await {
             Ok(branch) => {
                 let metadata =
-                    match lore_revision::branch::metadata_local(repository.clone(), branch).await {
+                    match super::files::live_metadata(repository, branch, candidate).await {
                         Ok(metadata) => metadata,
-                        Err(e) if e.is_branch_not_found() => continue,
-                        Err(_) => return Err(FAILED),
+                        Err(super::files::CONFLICT) => continue,
+                        Err(error) => return Err(error),
                     };
-                if lore_revision::branch::leaves_name(&metadata, candidate) {
-                    continue;
-                }
-                default_branch_id = branch.into();
-                default_branch_name = lore_revision::branch::name(&metadata)
-                    .map_err(super::unavailable)?
-                    .into();
-                break;
+                return Ok((
+                    branch.into(),
+                    branch::name(&metadata).map_err(super::unavailable)?.into(),
+                ));
             }
             Err(e) if e.is_branch_not_found() => (),
             Err(_) => return Err(FAILED),
         }
     }
-    let metadata = repository_metadata(repository).await?;
+    Ok((Bytes::new(), String::new()))
+}
+
+async fn record(s: &Arc<Store>, name: &str) -> Result<Repository> {
+    let repository = super::files::repo(s);
+    let attributes = async {
+        let hash = repository_metadata(repository.clone()).await?;
+        let fields = if hash.is_zero() {
+            repository::RepositoryMetadata::default()
+        } else {
+            repository::metadata(repository.clone(), hash)
+                .await
+                .map_err(super::unavailable)?
+        };
+        Ok((hash, fields))
+    };
+    let ((default_branch_id, default_branch_name), (metadata, attributes)) =
+        tokio::try_join!(default_branch(&repository), attributes)?;
     Ok(Repository {
         id: Bytes::copy_from_slice(s.partition.data()),
         name: name.into(),
         default_branch_id,
         default_branch_name,
-        metadata,
-        ..Default::default()
+        metadata: metadata.into(),
+        creator: attributes.creator,
+        created: attributes.created,
+        description: attributes.description,
     })
 }
