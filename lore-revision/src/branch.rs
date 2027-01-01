@@ -2996,7 +2996,7 @@ fn restore_existing_branch(
                     .to_context();
                 claimed_name(name, name_expected, held)?;
                 if resume_child && let Some(parent) = requested.first() {
-                    finish_child_create(repository, branch, name, parent.revision).await?;
+                    finish_child_create(repository, branch, name, read, parent.revision).await?;
                 }
                 return Ok(true);
             }
@@ -3642,31 +3642,51 @@ pub fn create_record(
         crate::test_util::branch_step(crate::test_util::BranchStep::CreateNameClaimed).await;
 
         if resumable {
-            return finish_child_create(repository, branch, name, latest).await;
+            return finish_child_create(repository, branch, name, metadata_hash, latest).await;
         }
         store_latest(repository, branch, Hash::default(), latest, status).await
     }
 }
 
-/// Installs the inherited revision on the server. A concurrent create that
-/// already installed it may also have archived the branch before this claim.
-/// Release a claim the metadata no longer holds and let a replay publish the
-/// current revision of a live branch.
-async fn finish_child_create(
+/// Installs the inherited revision only while the metadata holds the claimed name.
+/// A concurrent archive can release the name before this claim even when no
+/// writer has stored a latest revision. In either conflict, release a claim
+/// the metadata no longer holds and let a replay publish a live branch.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn finish_child_create(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     name: &str,
+    original: Hash,
     latest: Hash,
-) -> Result<(), BranchError> {
-    let held =
-        mutable_try_store(repository.clone(), LATEST, branch, Hash::default(), latest).await?;
-    if held.is_zero() {
-        return Ok(());
+) -> impl Future<Output = Result<(), BranchError>> {
+    async move {
+        // Both callers already checked or wrote the original name. Only a changed
+        // pointer needs another blob read to distinguish an archive from an edit.
+        let checked = match metadata_hash(repository.clone(), branch).await {
+            Ok(current) if current == original => Ok(true),
+            Ok(current) => load_metadata(repository.clone(), current)
+                .await
+                .map(|metadata| holds_name(&metadata, name)),
+            Err(err) => Err(err),
+        };
+        if let Ok(true) = checked {
+            let held =
+                mutable_try_store(repository.clone(), LATEST, branch, Hash::default(), latest)
+                    .await?;
+            if held.is_zero() {
+                return Ok(());
+            }
+        }
+        // The release checks the metadata again even if the first read failed.
+        record::release_unrecorded_claim::<Branches>(repository, branch, name, ()).await;
+        checked?;
+        Err(BranchError::from(BranchAlreadyExists {
+            branch: name.to_string(),
+        }))
     }
-    record::release_unrecorded_claim::<Branches>(repository, branch, name, ()).await;
-    Err(BranchError::from(BranchAlreadyExists {
-        branch: name.to_string(),
-    }))
 }
 
 /// A link row the cascade repins, held by the staged state or the current one.

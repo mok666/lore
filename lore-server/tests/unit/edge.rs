@@ -102,6 +102,8 @@ struct Data {
     fail: Option<&'static str>,
     fail_leaf: Option<u64>,
     fail_latest: bool,
+    fail_latest_write: bool,
+    fail_metadata_read: bool,
     metadata_reads: usize,
     latest_reads: usize,
     reads: usize,
@@ -257,11 +259,24 @@ fn store_response(db: &mut Data, method: Method, uri: Uri, h: HeaderMap, body: B
         }
         if key == format!("state:keys:{}", lore_storage::KeyType::BranchMetadata as u8) {
             db.metadata_reads += 1;
+            if std::mem::take(&mut db.fail_metadata_read) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
         }
         db.reads += usize::from(key.starts_with("file:"));
         return Json(current).into_response();
     }
     db.attempts.push(key.into());
+    if db.fail_latest_write
+        && key
+            == format!(
+                "state:keys:{}",
+                lore_storage::KeyType::BranchLatestPointer as u8
+            )
+    {
+        db.fail_latest_write = false;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if key.starts_with("file:")
         && db
             .fail_leaf
@@ -2460,12 +2475,22 @@ async fn branch_create_retry_survives_a_delayed_name_conflict() {
 
 #[tokio::test]
 async fn a_delayed_child_claim_releases_the_name_after_archive() {
-    concurrent_child_create(true).await;
+    concurrent_child_create(ChildRace::Archive).await;
+}
+
+#[tokio::test]
+async fn a_delayed_child_claim_releases_the_name_after_archive_without_latest() {
+    concurrent_child_create(ChildRace::ArchiveWithoutLatest).await;
+}
+
+#[tokio::test]
+async fn a_delayed_child_claim_checks_again_after_a_metadata_read_error() {
+    concurrent_child_create(ChildRace::ArchiveReadError).await;
 }
 
 #[tokio::test]
 async fn a_delayed_child_latest_returns_already_exists_after_another_writer_finishes() {
-    concurrent_child_create(false).await;
+    concurrent_child_create(ChildRace::Complete).await;
 }
 
 fn child_request(
@@ -2485,10 +2510,60 @@ fn child_request(
     }
 }
 
-async fn concurrent_child_create(archive: bool) {
+#[tokio::test]
+async fn a_delayed_child_claim_preserves_a_concurrent_metadata_edit() {
+    use lore_revision::branch;
+
+    with_repository(async |app, data, repo, parent| {
+        let rev = unpushed(repo.clone(), parent, 3, false).await;
+        let id = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchId);
+        let create = revision_rpc(&app, "BranchCreate", child_request(id, parent, rev));
+        let edit = async {
+            entered.notified().await;
+            let original = branch::metadata_hash(repo.clone(), id).await.unwrap();
+            let mut metadata = branch::load_metadata(repo.clone(), original).await.unwrap();
+            metadata.set_bool(branch::PROTECT, true).unwrap();
+            let edited = metadata.serialize(repo.clone()).await.unwrap();
+            let held =
+                branch::mutable_try_store(repo.clone(), branch::METADATA, id, original, edited)
+                    .await
+                    .unwrap();
+            assert_eq!(held, original);
+            release.notify_one();
+            edited
+        };
+        let (created, edited) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(create, edit)
+        })
+        .await
+        .unwrap();
+        assert_eq!(created.first(), Some(&0));
+        assert_eq!(
+            branch::metadata_hash(repo.clone(), id).await.unwrap(),
+            edited
+        );
+        assert_eq!(branch::load_latest(repo, id).await.unwrap(), rev);
+    })
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChildRace {
+    Complete,
+    Archive,
+    ArchiveWithoutLatest,
+    ArchiveReadError,
+}
+
+async fn concurrent_child_create(race: ChildRace) {
     use lore_proto::lore::revision::v1::BranchDeleteRequest;
+    use lore_revision::branch;
     use lore_storage::KeyType;
 
+    let archive = race != ChildRace::Complete;
+    let read_error = race == ChildRace::ArchiveReadError;
+    let interrupted = race == ChildRace::ArchiveWithoutLatest || read_error;
     with_repository(async |app, data, repo, parent| {
         let rev = unpushed(repo.clone(), parent, 3, false).await;
         let id = lore_base::types::Context::from(uuid::Uuid::now_v7());
@@ -2507,13 +2582,26 @@ async fn concurrent_child_create(archive: bool) {
         ));
         let finish = async {
             entered.notified().await;
+            data.lock().unwrap().fail_latest_write = interrupted;
             let created = revision_rpc(&app, "BranchCreate", input).await;
-            assert_eq!(created.first(), Some(&0));
+            if interrupted {
+                assert!(!data.lock().unwrap().fail_latest_write);
+                assert!(created.is_empty());
+                assert!(
+                    branch::load_latest(repo.clone(), id)
+                        .await
+                        .unwrap()
+                        .is_zero()
+                );
+            } else {
+                assert_eq!(created.first(), Some(&0));
+            }
             if archive {
                 let deleted =
                     revision_rpc(&app, "BranchDelete", BranchDeleteRequest { id: id.into() }).await;
                 assert_eq!(deleted.first(), Some(&0));
             }
+            data.lock().unwrap().fail_metadata_read = read_error;
             release.notify_one();
         };
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2521,20 +2609,38 @@ async fn concurrent_child_create(archive: bool) {
         })
         .await
         .unwrap();
+        let response = response.unwrap();
+        if read_error {
+            assert!(!data.lock().unwrap().fail_metadata_read);
+            assert_eq!(response.headers()["grpc-status"], "13");
+        } else {
+            assert_eq!(response.headers()["grpc-status"], "6");
+        }
         if archive {
+            let metadata = branch::metadata_local(repo.clone(), id).await.unwrap();
+            assert!(metadata.get_u64(branch::ARCHIVED).is_ok());
+            let latest = branch::load_latest(repo.clone(), id).await.unwrap();
+            assert_eq!(latest, if interrupted { Default::default() } else { rev });
             assert!(
-                lore_revision::branch::load_name_to_id_local(repo, "child")
+                branch::load_name_to_id_local(repo, "child")
                     .await
                     .unwrap_err()
                     .is_branch_not_found()
             );
+            let replacement = lore_base::types::Context::from(uuid::Uuid::now_v7());
+            let created = revision_rpc(
+                &app,
+                "BranchCreate",
+                child_request(replacement, parent, rev),
+            )
+            .await;
+            assert_eq!(created.first(), Some(&0));
         } else {
             assert_eq!(
                 post(&app, "list", json!({"ref":"child"})).await[0]["size"],
                 3
             );
         }
-        assert_eq!(response.unwrap().headers()["grpc-status"], "6");
     })
     .await;
 }
