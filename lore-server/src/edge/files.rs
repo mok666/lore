@@ -118,15 +118,27 @@ pub(super) async fn live_metadata(
     id: Context,
     name: &str,
 ) -> Result<Metadata> {
-    let metadata = match branch::metadata_local(r.clone(), id).await {
-        Ok(metadata) => metadata,
-        Err(e) if e.is_branch_not_found() => return Err(CONFLICT),
+    live_metadata_if_present(r, id, name).await?.ok_or(CONFLICT)
+}
+
+/// Only a missing pointer permits bootstrap to repair an old name claim.
+pub(super) async fn live_metadata_if_present(
+    r: &Arc<RepositoryContext>,
+    id: Context,
+    name: &str,
+) -> Result<Option<Metadata>> {
+    let hash = match branch::metadata_hash(r.clone(), id).await {
+        Ok(hash) => hash,
+        Err(e) if e.is_branch_not_found() => return Ok(None),
         Err(_) => return Err(FAILED),
     };
+    let metadata = branch::load_metadata(r.clone(), hash)
+        .await
+        .map_err(super::unavailable)?;
     if branch::leaves_name(&metadata, name) || branch::name(&metadata).is_err() {
         return Err(CONFLICT);
     }
-    Ok(metadata)
+    Ok(Some(metadata))
 }
 
 async fn tree(r: &Arc<RepositoryContext>, rev: Hash) -> Result<Arc<State>> {

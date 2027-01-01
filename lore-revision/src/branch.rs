@@ -3498,11 +3498,11 @@ async fn local_metadata_expected(
 /// writing no latest revision.
 ///
 /// `name_expected` is the value the caller read from the mapping: zero for none, or the id of a
-/// stale mapping, whose branch has no metadata. A failed claim swaps the metadata key back to zero,
-/// which removes it, writes no latest revision, and fails with the claim's error:
-/// [`BranchAlreadyExists`] where the mapping holds another value. A claim that landed before its
-/// error is left as a stale mapping, to a branch without metadata. A zero `branch` fails with
-/// [`InvalidArguments`] and writes nothing.
+/// stale mapping, whose branch has no metadata. A refused claim swaps the metadata key back to
+/// zero and fails with the claim's error. After a store error, continue if the mapping confirms
+/// the claim. Otherwise keep an empty branch's metadata for a retry. A branch with a revision
+/// still needs a fresh create to install `latest`. A zero `branch` fails with [`InvalidArguments`]
+/// and writes nothing.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -3556,9 +3556,21 @@ pub fn create_record(
         crate::test_util::branch_step(crate::test_util::BranchStep::CreateMetadataStored).await;
 
         if let Err(err) = claim_name(repository.clone(), name, name_expected, branch).await {
-            record::revert_metadata::<Branches>(repository, branch, metadata_hash, Hash::default())
-                .await;
-            return Err(err);
+            let refused = err.is_branch_already_exists();
+            if refused || local_name_mapping(repository.clone(), name).await.ok() != Some(branch) {
+                // A retry can claim an empty branch after an empty read. A
+                // restore only claims the name, so it cannot install a nonzero latest.
+                if refused || !latest.is_zero() {
+                    record::revert_metadata::<Branches>(
+                        repository,
+                        branch,
+                        metadata_hash,
+                        Hash::default(),
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
         }
         #[cfg(feature = "test-util")]
         crate::test_util::branch_step(crate::test_util::BranchStep::CreateNameClaimed).await;

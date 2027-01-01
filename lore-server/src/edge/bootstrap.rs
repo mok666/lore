@@ -106,17 +106,11 @@ async fn mapped_main(repo: &Arc<RepositoryContext>) -> Result<Option<(Context, S
         Err(e) if e.is_branch_not_found() => return Ok(None),
         Err(_) => return Err(FAILED),
     };
-    let metadata = match super::files::live_metadata(repo, id, MAIN).await {
-        Ok(metadata) => metadata,
+    let metadata = match super::files::live_metadata_if_present(repo, id, MAIN).await? {
+        Some(metadata) => metadata,
         // Older servers could leave just the mapping after a lost claim reply.
-        Err(CONFLICT) if id == main_id() => {
-            return match branch::metadata_hash(repo.clone(), id).await {
-                Err(e) if e.is_branch_not_found() => Ok(None),
-                Err(_) => Err(FAILED),
-                Ok(_) => Err(CONFLICT),
-            };
-        }
-        Err(error) => return Err(error),
+        None if id == main_id() => return Ok(None),
+        None => return Err(CONFLICT),
     };
     // Only a root branch is protected from deletion before the repository
     // pointer exists. A child can have an archive already in flight.
