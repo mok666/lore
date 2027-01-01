@@ -30,6 +30,13 @@ branch and repository metadata without creating a revision. It uses the delegate
 actor as the creator. Retry an interrupted request with the same headers and
 a fresh call handle. Existing branches and metadata stay unchanged.
 
+If the repository already has metadata, bootstrap checks that its name and
+default branch match repository discovery. It returns 409 for a mismatch
+and 502 if it cannot read the metadata. Bootstrap never restores an archived
+branch. Without repository metadata, bootstrap returns 409 if an archived
+branch occupies the initial `main` ID or if `main` has a parent. A child
+branch can be deleted while bootstrap is in progress.
+
 On success, HTTP 200 returns JSON with the hexadecimal branch ID in
 `default_branch`, the hexadecimal metadata hash in `metadata` and a Boolean
 `initialized` that is true if this call created either record.

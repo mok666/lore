@@ -207,11 +207,22 @@ impl Store {
                     .await?,
                 )
             };
-            if self
+            match self
                 .cas(&format!("state:keys:{}", t as u8), &old, &next)
-                .await?
+                .await
             {
-                return Ok(current);
+                Ok(true) => return Ok(current),
+                Ok(false) => (),
+                // BranchCreate rolls back its metadata on a failed claim. A lost
+                // reply can follow a claim that bootstrap has already observed.
+                Err(error) if t == KeyType::BranchId && expected.is_some() && !value.is_zero() => {
+                    let (_, observed) = self.snapshot(t).await?;
+                    if observed.get(&key) == Some(&value) {
+                        return Ok(current);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
         }
         Err(failure())

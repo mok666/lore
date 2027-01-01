@@ -113,6 +113,9 @@ struct Data {
     redirect: bool,
     read_only: bool,
     lose_main_reply: bool,
+    after_claim: Option<Arc<tokio::sync::Notify>>,
+    before_write: Option<(String, Arc<tokio::sync::Notify>)>,
+    pointer_reads: usize,
     reached: usize,
     leaked: bool,
 }
@@ -144,7 +147,44 @@ async fn store(
     if let Some(wait) = wait {
         wait.notified().await;
     }
-    let mut db = data.lock().unwrap();
+    let pointer = uri.path()
+        == format!(
+            "/state/state:keys:{}",
+            lore_storage::KeyType::RepositoryMetadata as u8
+        );
+    if method == Method::POST {
+        let pause = data
+            .lock()
+            .unwrap()
+            .before_write
+            .take_if(|(path, _)| uri.path() == path.as_str());
+        if let Some((_, release)) = pause {
+            data.lock().unwrap().entered.notify_one();
+            release.notified().await;
+        }
+    }
+    let (response, pause) = {
+        let mut db = data.lock().unwrap();
+        if pointer && method == Method::GET {
+            db.pointer_reads += 1;
+        }
+        let response = store_response(&mut db, method, uri, h, body);
+        let pause = if db.lose_main_reply && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            db.lose_main_reply = false;
+            db.entered.notify_one();
+            db.after_claim.take()
+        } else {
+            None
+        };
+        (response, pause)
+    };
+    if let Some(release) = pause {
+        release.notified().await;
+    }
+    response
+}
+
+fn store_response(db: &mut Data, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
     db.requests += 1;
     if uri.path() == "/destination" {
         db.reached += 1;
@@ -221,7 +261,6 @@ async fn store(
     }
     if db.lose_main_reply && key == format!("state:keys:{}", lore_storage::KeyType::BranchId as u8)
     {
-        db.lose_main_reply = false;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -1384,10 +1423,22 @@ async fn with_repository<
 >(
     run: F,
 ) {
+    with_branch("main", run).await;
+}
+
+async fn with_branch(
+    name: &str,
+    run: impl AsyncFnOnce(
+        Router,
+        Arc<Mutex<Data>>,
+        Arc<lore_revision::repository::RepositoryContext>,
+        lore_base::types::Context,
+    ),
+) {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url.clone()).unwrap();
     let repo = repository_context(url);
-    let (branch, response) = create_branch(&app, "main", vec![]).await;
+    let (branch, response) = create_branch(&app, name, vec![]).await;
     assert_eq!(response[0], 0);
     let execution = lore_server::util::setup_execution("test", String::new(), "writer".into());
     lore_base::runtime::LORE_CONTEXT
@@ -2184,16 +2235,266 @@ async fn bootstrap_converges_across_gateways() {
 }
 
 #[tokio::test]
+async fn bootstrap_never_restores_archived_main() {
+    use lore_proto::lore::revision::v1 as revision;
+    use lore_revision::repository;
+
+    with_branch("artifact/edit", async |app, data, repo, parent| {
+        let rev = unpushed(repo.clone(), parent, 3, false).await;
+        let id = lore_storage::hash::hash_slice(b"main").to_context();
+        let created = revision_rpc(
+            &app,
+            "BranchCreate",
+            revision::BranchCreateRequest {
+                id: id.into(),
+                name: "main".into(),
+                category: lore_revision::branch::default_category().into(),
+                stack: vec![lore_proto::lore::model::v1::BranchPoint {
+                    branch_id: parent.into(),
+                    revision_signature: rev.into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(created[0], 0);
+        let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchMetadata);
+        let bootstrap = async {
+            entered.notified().await;
+            let initial = status(&app, "bootstrap", json!({})).await;
+            release.notify_one();
+            initial
+        };
+        let (initial, deleted) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                bootstrap,
+                revision_rpc(
+                    &app,
+                    "BranchDelete",
+                    revision::BranchDeleteRequest { id: id.into() }
+                )
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!deleted.is_empty());
+        assert_eq!(initial, StatusCode::CONFLICT);
+        assert!(
+            repository::metadata_hash(repo.clone())
+                .await
+                .unwrap_err()
+                .is_address_not_found()
+        );
+        assert_eq!(default_branch(&app).await.id, Bytes::from(parent));
+        let before = data.lock().unwrap().state.clone();
+        assert_eq!(
+            status(&app, "bootstrap", json!({})).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(data.lock().unwrap().state, before);
+
+        let metadata = repository::RepositoryMetadata {
+            name: REPO.into(),
+            default_branch: parent,
+            default_branch_name: "artifact/edit".into(),
+            creator: "original".into(),
+            created: 123,
+            ..Default::default()
+        };
+        let hash = repository::metadata_store(repo.clone(), metadata)
+            .await
+            .unwrap();
+        repository::metadata_store_hash(repo, hash).await.unwrap();
+        let before = data.lock().unwrap().state.clone();
+        let answer = post(&app, "bootstrap", json!({})).await;
+        assert_eq!(answer["initialized"], false);
+        assert_eq!(answer["default_branch"], hex::encode(parent.data()));
+        assert_eq!(data.lock().unwrap().state, before);
+        assert_eq!(default_branch(&app).await.id, Bytes::from(parent));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_preserves_a_concurrent_success_after_lost_claim_reply() {
+    lost_claim_reply(false).await;
+}
+
+#[tokio::test]
+async fn bootstrap_keeps_main_after_branch_create_loses_its_reply() {
+    lost_claim_reply(true).await;
+}
+
+async fn lost_claim_reply(via_rpc: bool) {
+    let (url, data) = fixture().await;
+    let a = router(REPO.into(), url.clone()).unwrap();
+    let b = router(REPO.into(), url).unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = {
+        let mut db = data.lock().unwrap();
+        db.lose_main_reply = true;
+        db.after_claim = Some(release.clone());
+        db.entered.clone()
+    };
+    let second = async {
+        entered.notified().await;
+        let result = post(&b, "bootstrap", json!({})).await;
+        let branch = default_branch(&b).await;
+        let record = repository_record(&b).await;
+        release.notify_one();
+        (result, branch, record)
+    };
+    let first = async {
+        if via_rpc {
+            let (_, frame) = create_branch(&a, "main", vec![]).await;
+            !frame.is_empty() && frame[0] == 0
+        } else {
+            status(&a, "bootstrap", json!({})).await == StatusCode::OK
+        }
+    };
+    let (succeeded, (result, branch, record)) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .unwrap();
+    assert_eq!(repository_record(&b).await, record);
+    assert_eq!(default_branch(&b).await, branch);
+    assert_eq!(hex::encode(record.metadata), result["metadata"]);
+    assert!(succeeded);
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_unreadable_metadata() {
+    with_repository(async |app, data, repo, _| {
+        lore_revision::repository::metadata_store_hash(
+            repo,
+            lore_base::types::Hash::hash_buffer(b"missing"),
+        )
+        .await
+        .unwrap();
+        let before = data.lock().unwrap().state.clone();
+        assert_eq!(
+            status(&app, "bootstrap", json!({})).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(data.lock().unwrap().state, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_refuses_inconsistent_defaults_without_writes() {
+    use lore_revision::repository;
+    with_repository(async |app, data, repo, id| {
+        for (name, branch, branch_name) in [
+            ("other", id, "main"),
+            (REPO, Default::default(), "main"),
+            (REPO, id, "artifact/edit"),
+        ] {
+            let metadata = repository::RepositoryMetadata {
+                name: name.into(),
+                default_branch: branch,
+                default_branch_name: branch_name.into(),
+                creator: "original".into(),
+                created: 123,
+                ..Default::default()
+            };
+            let hash = repository::metadata_store(repo.clone(), metadata)
+                .await
+                .unwrap();
+            repository::metadata_store_hash(repo.clone(), hash)
+                .await
+                .unwrap();
+            let before = data.lock().unwrap().state.clone();
+            assert_eq!(
+                status(&app, "bootstrap", json!({})).await,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(data.lock().unwrap().state, before);
+        }
+    })
+    .await;
+}
+
+fn pause_write(
+    data: &Mutex<Data>,
+    key: lore_storage::KeyType,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut db = data.lock().unwrap();
+    db.before_write = Some((format!("/state/state:keys:{}", key as u8), release.clone()));
+    (db.entered.clone(), release)
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_an_unreadable_cas_winner() {
+    with_repository(async |app, data, repo, _| {
+        let (entered, release) = pause_write(&data, lore_storage::KeyType::RepositoryMetadata);
+        let missing = lore_base::types::Hash::hash_buffer(b"missing");
+        let winner = async {
+            entered.notified().await;
+            lore_revision::repository::metadata_store_hash(repo.clone(), missing)
+                .await
+                .unwrap();
+            release.notify_one();
+        };
+        let (loser, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(status(&app, "bootstrap", json!({})), winner)
+        })
+        .await
+        .unwrap();
+        assert_eq!(loser, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            lore_revision::repository::metadata_hash(repo)
+                .await
+                .unwrap(),
+            missing
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_checks_the_cas_winner_without_reloading_the_pointer() {
+    with_repository(async |app, data, _, _| {
+        let (entered, release) = pause_write(&data, lore_storage::KeyType::RepositoryMetadata);
+        let winner = async {
+            entered.notified().await;
+            let mut req = request("/edge/bootstrap", REPO, json!({}));
+            req.headers_mut()
+                .insert("x-lore-actor", "winner".parse().unwrap());
+            let answer = post_request(&app, req).await;
+            data.lock().unwrap().pointer_reads = 0;
+            release.notify_one();
+            answer
+        };
+        let (loser, winner) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(post(&app, "bootstrap", json!({})), winner)
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner["initialized"], true);
+        assert_eq!(loser["initialized"], false);
+        assert_eq!(loser["metadata"], winner["metadata"]);
+        // The store refreshes its snapshot once after the rejected CAS.
+        assert_eq!(data.lock().unwrap().pointer_reads, 1);
+        assert_eq!(repository_record(&app).await.creator, "winner");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn bootstrap_retries_after_losing_the_name_claim_reply() {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url).unwrap();
     data.lock().unwrap().lose_main_reply = true;
     assert_eq!(
-        status(&app, "bootstrap", json!({})).await,
-        StatusCode::BAD_GATEWAY
+        post(&app, "bootstrap", json!({})).await["initialized"],
+        true
     );
     let result = post(&app, "bootstrap", json!({})).await;
-    assert_eq!(result["initialized"], true);
+    assert_eq!(result["initialized"], false);
     assert_eq!(default_branch(&app).await.name, "main");
 }
 

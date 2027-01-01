@@ -294,7 +294,7 @@ async fn repository_metadata(repository: Arc<RepositoryContext>) -> Result<Hash>
     }
 }
 
-async fn default_branch(repository: &Arc<RepositoryContext>) -> Result<(Bytes, String)> {
+pub(super) async fn default_branch(repository: &Arc<RepositoryContext>) -> Result<(Bytes, String)> {
     for candidate in [branch::DEFAULT_DEFAULT_NAME, super::files::EDIT] {
         match branch::load_name_to_id_local(repository.clone(), candidate).await {
             Ok(branch) => {
