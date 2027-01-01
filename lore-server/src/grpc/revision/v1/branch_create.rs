@@ -145,11 +145,10 @@ pub async fn handler(
                     }
                     Some(latest)
                 }
-                // Preserve ALREADY_EXISTS on replay while finishing interrupted publication.
+                // A refused request may republish the current revision, but
+                // cannot supply a missing branch point after validation failed.
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                    publisher
-                        .recover_branch(id, &name, inherited.as_ref())
-                        .await?
+                    publisher.recover_branch(id, &name, None).await?
                 }
                 Err(_) => None,
             };

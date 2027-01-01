@@ -2587,6 +2587,7 @@ pub async fn create_at(
         category,
         creator,
         created,
+        &stack,
         scope,
         dry_run,
     )
@@ -2831,8 +2832,9 @@ fn check_name_replacement(
 
 /// The value a create claims `name` from: the value of the name's mapping in the local store, zero
 /// for none. A branch the name names with metadata fails with [`BranchAlreadyExists`], unless it is
-/// `adoptable`, the branch a dry-run restore reads as freeing the name; zero for none. One without
-/// metadata is a stale mapping, which the claim swaps from.
+/// `adoptable`, the branch a dry-run restore reads as freeing the name or an interrupted
+/// child create resumes, zero for none. One without metadata is a stale mapping, which
+/// the claim swaps from.
 ///
 /// The mapping is read once, and a read that fails other than as not found fails. Where it holds
 /// none, the name is looked up at the remote, then as the derived id (`load_name_to_id_unmapped`).
@@ -2925,11 +2927,11 @@ async fn has_value(
 /// [`BranchAlreadyExists`] naming `name`, and the first swap is set back. One that finds the
 /// mapping naming the branch keeps it: once a restore has recorded itself no other can finish, so
 /// that mapping is a claim a settled restore made after its settle, and the recorded restore takes
-/// it as its own. A branch without a latest revision is restored by the claim alone, so a restore
-/// of one that names another scope than the branch's fails with [`BranchAlreadyExists`] naming the
-/// branch, as one that renames it does. A swap or claim that fails other than as described may have
-/// landed, and is left for a later restore or archive to settle. A dry run makes the checks alone,
-/// and stores nothing.
+/// it as its own. A branch without a latest revision keeps its scope and name. An interrupted
+/// server create with an inherited revision also installs that revision after the matching
+/// creator reclaims the name with the original branch point. A swap or claim that fails other
+/// than as described may have landed, and is left for a later restore or archive to settle.
+/// A dry run makes the checks alone, and stores nothing.
 ///
 /// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's.
 ///
@@ -2942,6 +2944,7 @@ fn restore_existing_branch(
     category: &str,
     creator: &str,
     created: u64,
+    requested: &[BranchPoint],
     scope: CreateScope,
     dry_run: bool,
 ) -> impl Future<Output = Result<bool, BranchError>> {
@@ -2963,6 +2966,16 @@ fn restore_existing_branch(
                     branch: branch.to_string(),
                 }));
             }
+            if plan.resume_child
+                && (self::id(&plan.metadata).ok() != Some(branch)
+                    || self::creator(&plan.metadata).ok() != Some(creator)
+                    || self::category(&plan.metadata).ok() != Some(category)
+                    || plan.metadata.get_binary(STACK).ok() != Some(requested.as_bytes()))
+            {
+                return Err(BranchError::from(BranchAlreadyExists {
+                    branch: name.to_string(),
+                }));
+            }
             if dry_run {
                 return Ok(true);
             }
@@ -2974,13 +2987,18 @@ fn restore_existing_branch(
                 mut metadata,
                 name_expected,
                 latest,
+                resume_child,
                 renamed,
             } = plan;
             if !latest {
-                let held = swap_claim(repository, name, name_expected, branch)?
+                let held = swap_claim(repository.clone(), name, name_expected, branch)?
                     .await?
                     .to_context();
-                return claimed_name(name, name_expected, held).map(|()| true);
+                claimed_name(name, name_expected, held)?;
+                if resume_child && let Some(parent) = requested.first() {
+                    finish_child_create(repository, branch, name, parent.revision).await?;
+                }
+                return Ok(true);
             }
 
             let expected =
@@ -3059,6 +3077,8 @@ struct RestorePlan {
     name_expected: Context,
     /// Whether the branch has a latest revision, or its metadata records an archive or a restore.
     latest: bool,
+    /// The server stored a child branch before its first latest revision.
+    resume_child: bool,
     /// Whether the metadata names the branch other than the name it is restored under.
     renamed: bool,
 }
@@ -3144,11 +3164,6 @@ fn check_restore(
             }
         }
         let freed_name = |held: &str| freed.as_deref().is_some_and(|freed| fold_eq(freed, held));
-        let adoptable = if freed_name(name) {
-            branch
-        } else {
-            BranchId::default()
-        };
         let existing_name = branch::name(&metadata).unwrap_or("").to_string();
         let stamped = metadata.get_u64(ARCHIVED).is_ok() || metadata.get_u64(RESTORED).is_ok();
         let live = stamped && !is_archived(&metadata);
@@ -3156,8 +3171,23 @@ fn check_restore(
             refuse_live_old_name(repository.clone(), branch, &existing_name).await?;
             lore_debug!("Branch {branch} reads as live, but an older version archived it");
         }
-        let name_expected = name_claim_expected(repository.clone(), name, adoptable).await?;
         let latest = stamped || has_value(repository.clone(), BranchValue::Latest, branch).await?;
+        let resume_child = !latest
+            && matches!(
+                repository.try_write_token(),
+                Some(RepositoryWriteToken::Server)
+            )
+            && metadata
+                .get_binary(STACK)
+                .ok()
+                .and_then(|bytes| BranchPoint::read_from_prefix(bytes).ok())
+                .is_some_and(|(point, _)| !point.revision.is_zero());
+        let adoptable = if freed_name(name) || resume_child {
+            branch
+        } else {
+            BranchId::default()
+        };
+        let name_expected = name_claim_expected(repository.clone(), name, adoptable).await?;
 
         let renamed = existing_name != name;
         match existing_name.as_str() {
@@ -3182,6 +3212,7 @@ fn check_restore(
             metadata,
             name_expected,
             latest,
+            resume_child,
             renamed,
         }))
     }
@@ -3523,10 +3554,10 @@ async fn local_metadata_expected(
 ///
 /// `name_expected` is the value the caller read from the mapping: zero for none, or the id of a
 /// stale mapping, whose branch has no metadata. A server rejects reuse of that ID with
-/// [`BranchAlreadyExists`] before writing metadata. A refused claim swaps the metadata key back to
-/// zero and fails with the claim's error. After a store error, continue if the mapping confirms
-/// the claim. Otherwise keep an empty branch's metadata for a retry. A branch with a revision
-/// still needs a fresh create to install `latest`. A zero `branch` fails with [`InvalidArguments`]
+/// [`BranchAlreadyExists`] before writing metadata. After a store error, continue if the mapping
+/// confirms the claim. Otherwise return the claim error and undo the metadata, except for
+/// server branches inheriting their first revision and empty branches without a definite
+/// refusal. Those keep the metadata for a retry. A zero `branch` fails with [`InvalidArguments`]
 /// and writes nothing.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
@@ -3547,6 +3578,14 @@ pub fn create_record(
     async move {
         check_new_branch_id(branch, name)?;
         check_name_replacement(&repository, branch, name, name_expected)?;
+        let resumable = !latest.is_zero()
+            && matches!(
+                repository.try_write_token(),
+                Some(RepositoryWriteToken::Server)
+            )
+            && stack
+                .first()
+                .is_some_and(|parent| parent.revision == latest);
         let metadata_hash = {
             let mut metadata = Metadata::new();
             metadata_populate(
@@ -3584,9 +3623,10 @@ pub fn create_record(
         if let Err(err) = claim_name(repository.clone(), name, name_expected, branch).await {
             let refused = err.is_branch_already_exists();
             if refused || local_name_mapping(repository.clone(), name).await.ok() != Some(branch) {
-                // A retry can claim an empty branch after an empty read. A
-                // restore only claims the name, so it cannot install a nonzero latest.
-                if refused || !latest.is_zero() {
+                // A delayed conflict or empty read can predate a successful child
+                // retry. Its metadata is still the original hash, so undoing that
+                // hash would remove the branch after publication.
+                if !resumable && (refused || !latest.is_zero()) {
                     record::revert_metadata::<Branches>(
                         repository,
                         branch,
@@ -3601,8 +3641,32 @@ pub fn create_record(
         #[cfg(feature = "test-util")]
         crate::test_util::branch_step(crate::test_util::BranchStep::CreateNameClaimed).await;
 
+        if resumable {
+            return finish_child_create(repository, branch, name, latest).await;
+        }
         store_latest(repository, branch, Hash::default(), latest, status).await
     }
+}
+
+/// Installs the inherited revision on the server. A concurrent create that
+/// already installed it may also have archived the branch before this claim.
+/// Release a claim the metadata no longer holds and let a replay publish the
+/// current revision of a live branch.
+async fn finish_child_create(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    name: &str,
+    latest: Hash,
+) -> Result<(), BranchError> {
+    let held =
+        mutable_try_store(repository.clone(), LATEST, branch, Hash::default(), latest).await?;
+    if held.is_zero() {
+        return Ok(());
+    }
+    record::release_unrecorded_claim::<Branches>(repository, branch, name, ()).await;
+    Err(BranchError::from(BranchAlreadyExists {
+        branch: name.to_string(),
+    }))
 }
 
 /// A link row the cascade repins, held by the staged state or the current one.

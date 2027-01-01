@@ -138,11 +138,13 @@ Repository discovery reports the live `main` branch or falls back to
 File listings and edits return 409 if a branch name still points to an
 archived or renamed branch. Complete the interrupted branch operation
 before retrying the request.
-Restoring a branch republishes its stored latest revision. A request with
-a nonzero inherited revision can repair a missing pointer when the caller
-and branch point match the stored metadata. A retry with the same ID and
-name repairs publication of the current revision before returning
-`ALREADY_EXISTS`.
+Restoring a branch republishes its stored latest revision. If a child branch
+creation stops after claiming the name but before storing the inherited
+revision, retry the original request with the same ID and actor. The server
+checks the name, creator, category, scope and branch points before it installs
+the missing revision and publishes the index. This retry returns success.
+Once the branch has a latest revision, a replay with the same ID and name
+repairs publication of the current revision before returning `ALREADY_EXISTS`.
 
 Retry an interrupted finish with the same actor, upload ID and conditions.
 The upload records the selected parent revision and operation digest before

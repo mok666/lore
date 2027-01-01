@@ -1,6 +1,6 @@
 ---
-status: accepted
-date: 2026-11-23
+status: superseded by [ADR-00064](00064-retrying-a-branch-name-claim.md)
+date: 2027-01-02
 ---
 
 # ADR-00046: Records named like branches share the branch name-claim protocol

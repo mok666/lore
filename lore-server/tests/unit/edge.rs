@@ -1927,6 +1927,16 @@ async fn repeated_create_repairs_interrupted_index() {
         )
         .await
         .unwrap();
+        // Completing a missing inherited revision succeeds. Once the branch
+        // is complete a replay only repairs the missing index.
+        assert_eq!(
+            revision_rpc(&app, "BranchCreate", req.clone())
+                .await
+                .first(),
+            Some(&0)
+        );
+        let key = format!("file:{rev}:{}", sha(b"file"));
+        assert!(data.lock().unwrap().state.remove(&key).is_some());
         let retry = rpc_request("/lore.revision.v1.RevisionService/BranchCreate", req);
         let response = app.clone().oneshot(retry).await.unwrap();
         assert_eq!(response.headers()["grpc-status"], "6");
@@ -2420,33 +2430,254 @@ async fn empty_claim_read(retry: bool) {
 
 #[tokio::test]
 async fn branch_create_retry_keeps_the_parent_revision_after_a_failed_claim() {
+    retry_child_create(ChildFailure::BeforeWrite).await;
+}
+
+#[tokio::test]
+async fn branch_create_retry_recovers_an_inherited_revision_after_losing_both_replies() {
+    retry_child_create(ChildFailure::LostReply).await;
+}
+
+#[tokio::test]
+async fn branch_create_retry_checks_the_interrupted_child_identity() {
+    retry_child_create(ChildFailure::CheckIdentity).await;
+}
+
+#[tokio::test]
+async fn branch_create_retry_survives_a_delayed_empty_read() {
+    retry_child_create(ChildFailure::DelayedRead).await;
+}
+
+#[tokio::test]
+async fn branch_create_retry_replaces_a_stale_name_after_a_store_error() {
+    retry_child_create(ChildFailure::StaleName).await;
+}
+
+#[tokio::test]
+async fn branch_create_retry_survives_a_delayed_name_conflict() {
+    retry_child_create(ChildFailure::DelayedConflict).await;
+}
+
+#[tokio::test]
+async fn a_delayed_child_claim_releases_the_name_after_archive() {
+    concurrent_child_create(true).await;
+}
+
+#[tokio::test]
+async fn a_delayed_child_latest_returns_already_exists_after_another_writer_finishes() {
+    concurrent_child_create(false).await;
+}
+
+fn child_request(
+    id: lore_base::types::Context,
+    parent: lore_base::types::Context,
+    rev: lore_base::types::Hash,
+) -> lore_proto::lore::revision::v1::BranchCreateRequest {
+    lore_proto::lore::revision::v1::BranchCreateRequest {
+        id: id.into(),
+        name: "child".into(),
+        category: lore_revision::branch::default_category().into(),
+        stack: vec![lore_proto::lore::model::v1::BranchPoint {
+            branch_id: parent.into(),
+            revision_signature: rev.into(),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn concurrent_child_create(archive: bool) {
+    use lore_proto::lore::revision::v1::BranchDeleteRequest;
+    use lore_storage::KeyType;
+
     with_repository(async |app, data, repo, parent| {
         let rev = unpushed(repo.clone(), parent, 3, false).await;
         let id = lore_base::types::Context::from(uuid::Uuid::now_v7());
-        let input = lore_proto::lore::revision::v1::BranchCreateRequest {
-            id: id.into(),
-            name: "child".into(),
-            category: lore_revision::branch::default_category().into(),
-            stack: vec![lore_proto::lore::model::v1::BranchPoint {
-                branch_id: parent.into(),
-                revision_signature: rev.into(),
-            }],
-            ..Default::default()
+        let input = child_request(id, parent, rev);
+        let (entered, release) = pause_write(
+            &data,
+            if archive {
+                KeyType::BranchId
+            } else {
+                KeyType::BranchLatestPointer
+            },
+        );
+        let first = app.clone().oneshot(rpc_request(
+            "/lore.revision.v1.RevisionService/BranchCreate",
+            input.clone(),
+        ));
+        let finish = async {
+            entered.notified().await;
+            let created = revision_rpc(&app, "BranchCreate", input).await;
+            assert_eq!(created.first(), Some(&0));
+            if archive {
+                let deleted =
+                    revision_rpc(&app, "BranchDelete", BranchDeleteRequest { id: id.into() }).await;
+                assert_eq!(deleted.first(), Some(&0));
+            }
+            release.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(first, finish)
+        })
+        .await
+        .unwrap();
+        if archive {
+            assert!(
+                lore_revision::branch::load_name_to_id_local(repo, "child")
+                    .await
+                    .unwrap_err()
+                    .is_branch_not_found()
+            );
+        } else {
+            assert_eq!(
+                post(&app, "list", json!({"ref":"child"})).await[0]["size"],
+                3
+            );
+        }
+        assert_eq!(response.unwrap().headers()["grpc-status"], "6");
+    })
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChildFailure {
+    DelayedConflict,
+    BeforeWrite,
+    LostReply,
+    CheckIdentity,
+    DelayedRead,
+    StaleName,
+}
+
+async fn retry_child_create(failure: ChildFailure) {
+    use bytes::Buf;
+    use prost::Message;
+
+    with_repository(async |app, data, repo, parent| {
+        let rev = unpushed(repo.clone(), parent, 3, false).await;
+        let id = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        let input = child_request(id, parent, rev);
+        if failure == ChildFailure::StaleName {
+            let stale = lore_base::types::Context::from(uuid::Uuid::now_v7());
+            lore_revision::branch::claim_name(repo.clone(), "child", Default::default(), stale)
+                .await
+                .unwrap();
+        }
+        let retry = || {
+            app.clone().oneshot(rpc_request(
+                "/lore.revision.v1.RevisionService/BranchCreate",
+                input.clone(),
+            ))
         };
         let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchId);
         let fail = async {
             entered.notified().await;
-            data.lock().unwrap().fail = Some("state:keys:");
+            let delayed = matches!(
+                failure,
+                ChildFailure::DelayedRead | ChildFailure::DelayedConflict
+            );
+            if failure == ChildFailure::DelayedConflict {
+                // Change the expected mapping while the original CAS is in flight.
+                let stale = lore_base::types::Context::from(uuid::Uuid::now_v7());
+                lore_revision::branch::claim_name(repo.clone(), "child", Default::default(), stale)
+                    .await
+                    .unwrap();
+            }
+            let resume = Arc::new(tokio::sync::Notify::new());
+            {
+                let mut db = data.lock().unwrap();
+                if matches!(
+                    failure,
+                    ChildFailure::LostReply | ChildFailure::CheckIdentity
+                ) {
+                    db.lose_main_reply = true;
+                    db.fail_claim_read = true;
+                } else {
+                    db.fail = (failure != ChildFailure::DelayedConflict).then_some("state:keys:");
+                    db.fail_claim_read = failure == ChildFailure::StaleName;
+                    if delayed {
+                        db.after_claim_read = Some(resume.clone());
+                    }
+                }
+            }
             release.notify_one();
+            if delayed {
+                entered.notified().await;
+                let response = retry().await.unwrap();
+                resume.notify_one();
+                Some(response)
+            } else {
+                None
+            }
         };
-        let (frame, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (frame, concurrent) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(revision_rpc(&app, "BranchCreate", input.clone()), fail)
         })
         .await
         .unwrap();
         assert_ne!(frame.first(), Some(&0));
-        let retried = revision_rpc(&app, "BranchCreate", input).await;
-        assert_eq!(retried.first(), Some(&0));
+        if failure == ChildFailure::CheckIdentity {
+            let before = data.lock().unwrap().state.clone();
+            let mut wrong_parent = input.clone();
+            wrong_parent.stack[0].branch_id = id.into();
+            let mut wrong_category = input.clone();
+            wrong_category.category = "other".into();
+            let mut wrong_name = input.clone();
+            wrong_name.name = "other".into();
+            for (actor, request) in [
+                ("other", input.clone()),
+                ("writer", wrong_parent),
+                ("writer", wrong_name),
+                ("writer", wrong_category),
+            ] {
+                let mut request =
+                    rpc_request("/lore.revision.v1.RevisionService/BranchCreate", request);
+                request
+                    .headers_mut()
+                    .insert("x-lore-actor", actor.parse().unwrap());
+                let rejected = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(rejected.headers()["grpc-status"], "6");
+                assert_eq!(data.lock().unwrap().state, before);
+            }
+        }
+        let original = if failure == ChildFailure::CheckIdentity {
+            Some(
+                lore_revision::branch::metadata_hash(repo.clone(), id)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let response = match concurrent {
+            Some(response) => response,
+            None => retry().await.unwrap(),
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("grpc-status"), None);
+        let mut frame = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert_eq!(frame.get_u8(), 0);
+        let len = frame.get_u32();
+        let created = lore_proto::lore::revision::v1::BranchCreateResponse::decode(
+            frame.split_to(len as usize),
+        )
+        .unwrap()
+        .branch
+        .unwrap();
+        assert_eq!(created.id.as_ref(), id.data());
+        if let Some(original) = original {
+            assert_eq!(
+                original,
+                lore_revision::branch::metadata_hash(repo.clone(), id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(created.latest, Bytes::from(rev));
+        assert_eq!(
+            post(&app, "list", json!({"ref":"child"})).await[0]["size"],
+            3
+        );
         assert_eq!(
             lore_revision::branch::load_latest_local(repo, id)
                 .await
