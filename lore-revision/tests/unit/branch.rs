@@ -3393,6 +3393,18 @@ async fn create_over_a_stale_mapping_claims_the_name() {
         .await
         .expect("an absent mapping is claimed");
 
+        let same = create_root(&repository, branch_id(1), CLAIMED_NAME).await;
+        assert!(same.is_err_and(|err| err.is_branch_already_exists()));
+        let direct = write_record(
+            &repository,
+            branch_id(1),
+            BranchLatestStatus::Divergent,
+            branch_id(1),
+        )
+        .await;
+        assert!(direct.is_err_and(|err| err.is_branch_already_exists()));
+        assert_no_record(&repository, branch_id(1)).await;
+
         create_root(&repository, branch_id(2), CLAIMED_NAME)
             .await
             .expect("a mapping to a branch with no metadata leaves the name unclaimed");

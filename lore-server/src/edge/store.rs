@@ -170,6 +170,19 @@ impl Store {
         };
         Ok((old, map))
     }
+    /// Check several keys against one snapshot, without downloading it for each key.
+    pub(super) async fn contains_any(
+        &self,
+        t: KeyType,
+        mut keys: impl Iterator<Item = Hash>,
+    ) -> Result<bool, StoreError> {
+        let (_, map) = self.snapshot(t).await?;
+        Ok(keys.any(|key| {
+            map.get(&self.stored_typed_key(key, t))
+                .is_some_and(|value| !value.is_zero())
+        }))
+    }
+
     async fn change(
         &self,
         p: Partition,

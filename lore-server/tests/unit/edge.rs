@@ -103,6 +103,7 @@ struct Data {
     fail_leaf: Option<u64>,
     fail_latest: bool,
     metadata_reads: usize,
+    latest_reads: usize,
     reads: usize,
     requests: usize,
     blob_reads: HashMap<String, usize>,
@@ -234,6 +235,14 @@ fn store_response(db: &mut Data, method: Method, uri: Uri, h: HeaderMap, body: B
         {
             db.fail_claim_read = false;
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if key
+            == format!(
+                "state:keys:{}",
+                lore_storage::KeyType::BranchLatestPointer as u8
+            )
+        {
+            db.latest_reads += 1;
         }
         if db.fail_latest
             && !db.keys.is_empty()
@@ -2448,18 +2457,168 @@ async fn branch_create_retry_keeps_the_parent_revision_after_a_failed_claim() {
     .await;
 }
 
+async fn name_only_main(url: String) -> Arc<lore_revision::repository::RepositoryContext> {
+    let repo = repository_context(url);
+    let id = lore_storage::hash::hash_slice(b"main").to_context();
+    lore_revision::branch::claim_name(repo.clone(), "main", Default::default(), id)
+        .await
+        .unwrap();
+    repo
+}
+
 #[tokio::test]
 async fn bootstrap_recovers_a_name_without_reading_the_missing_pointer_twice() {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url.clone()).unwrap();
     let id = lore_storage::hash::hash_slice(b"main").to_context();
-    lore_revision::branch::claim_name(repository_context(url), "main", Default::default(), id)
-        .await
-        .unwrap();
+    name_only_main(url).await;
     let result = post(&app, "bootstrap", json!({})).await;
-    assert_eq!(result["default_branch"], hex::encode(id.data()));
+    assert_ne!(result["default_branch"], hex::encode(id.data()));
     // One lookup and one compare-and-swap.
     assert_eq!(data.lock().unwrap().metadata_reads, 2);
+    assert_eq!(data.lock().unwrap().latest_reads, 1);
+}
+
+#[tokio::test]
+async fn bootstrap_recovery_rejects_history_on_either_id() {
+    use lore_base::types::Hash;
+    use lore_revision::branch;
+
+    for seed in [b"main".as_slice(), b"edge/bootstrap\xffmain"] {
+        let (url, data) = fixture().await;
+        let app = router(REPO.into(), url.clone()).unwrap();
+        let repo = name_only_main(url).await;
+        let id = lore_storage::hash::hash_slice(seed).to_context();
+        branch::mutable_try_store(repo, branch::LATEST, id, Hash::default(), Hash::from_u64(1))
+            .await
+            .unwrap();
+        let before = data.lock().unwrap().state.clone();
+        assert_eq!(
+            status(&app, "bootstrap", json!({})).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(data.lock().unwrap().state, before);
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_recovery_fences_a_stale_branch_create() {
+    stale_branch_create(false).await;
+}
+
+#[tokio::test]
+async fn bootstrap_recovery_prevents_refilling_the_stale_id() {
+    stale_branch_create(true).await;
+}
+
+async fn stale_branch_create(refill: bool) {
+    use lore_base::types::Hash;
+    use lore_revision::repository;
+
+    let (url, data) = fixture().await;
+    let a = router(REPO.into(), url.clone()).unwrap();
+    let b = router(REPO.into(), url.clone()).unwrap();
+    let repo = name_only_main(url).await;
+
+    let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchId);
+    let recover = async {
+        entered.notified().await;
+        if refill {
+            let frame = revision_rpc(
+                &b,
+                "BranchCreate",
+                lore_proto::lore::revision::v1::BranchCreateRequest {
+                    id: lore_storage::hash::hash_slice(b"main").to_context().into(),
+                    name: "main".into(),
+                    category: lore_revision::branch::default_category().into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_ne!(frame.first(), Some(&0));
+        }
+        let result = post(&b, "bootstrap", json!({})).await;
+        assert_eq!(result["initialized"], true);
+        let branch = default_branch(&b).await;
+        assert_eq!(result["default_branch"], hex::encode(&branch.id));
+        release.notify_one();
+        (result, branch)
+    };
+    let ((other, frame), (result, branch)) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(create_branch(&a, "main", vec![]), recover)
+        })
+        .await
+        .unwrap();
+
+    let record = repository_record(&b).await;
+    let execution = lore_server::util::setup_execution("test", String::new(), "writer".into());
+    let saved = lore_base::runtime::LORE_CONTEXT
+        .scope(
+            execution,
+            repository::metadata(repo, Hash::from(record.metadata.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.default_branch.data(), branch.id.as_ref());
+    assert_eq!(record.default_branch_id, branch.id);
+    assert_eq!(saved.default_branch_name, record.default_branch_name);
+    assert_ne!(saved.default_branch, other);
+    assert_ne!(frame.first(), Some(&0));
+    assert_eq!(default_branch(&b).await, branch);
+    let retry = post(&b, "bootstrap", json!({})).await;
+    assert_eq!(retry["initialized"], false);
+    assert_eq!(retry["default_branch"], result["default_branch"]);
+    assert_eq!(retry["metadata"], result["metadata"]);
+}
+
+#[tokio::test]
+async fn bootstrap_recovery_adopts_a_branch_create_that_won_the_claim() {
+    let (url, data) = fixture().await;
+    let a = router(REPO.into(), url.clone()).unwrap();
+    let b = router(REPO.into(), url.clone()).unwrap();
+    name_only_main(url).await;
+    let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchId);
+    let create = async {
+        entered.notified().await;
+        let (winner, frame) = create_branch(&a, "main", vec![]).await;
+        assert_eq!(frame.first(), Some(&0));
+        release.notify_one();
+        winner
+    };
+    let (winner, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(create, post(&b, "bootstrap", json!({})))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["default_branch"], hex::encode(winner.data()));
+    assert_eq!(default_branch(&b).await.id.as_ref(), winner.data());
+    assert_eq!(post(&b, "bootstrap", json!({})).await["initialized"], false);
+}
+
+#[tokio::test]
+async fn bootstrap_reuses_recovery_metadata_after_a_failed_name_write() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    name_only_main(url).await;
+    let (entered, release) = pause_write(&data, lore_storage::KeyType::BranchId);
+    let fail = async {
+        entered.notified().await;
+        data.lock().unwrap().fail = Some("state:keys:");
+        release.notify_one();
+    };
+    let (status, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(status(&app, "bootstrap", json!({})), fail)
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let key = format!("state:keys:{}", lore_storage::KeyType::BranchMetadata as u8);
+    let before = data.lock().unwrap().state[&key].clone();
+    let result = post(&app, "bootstrap", json!({})).await;
+    assert_eq!(result["initialized"], true);
+    assert_eq!(data.lock().unwrap().state[&key], before);
+    assert_eq!(default_branch(&app).await.name, "main");
 }
 
 async fn lost_claim_reply(via_rpc: bool, fail_confirmation: bool) {

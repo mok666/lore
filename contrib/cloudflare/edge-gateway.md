@@ -29,6 +29,8 @@ Before you clone an empty repository, have the trusted proxy send
 branch and repository metadata without creating a revision. It uses the delegated
 actor as the creator. Retry an interrupted request with the same headers and
 a fresh call handle. Existing branches and metadata stay unchanged.
+If only the original `main` name mapping remains, bootstrap claims the name
+with a stable recovery ID so an older request cannot replace the recovered branch.
 
 If the repository already has metadata, bootstrap checks that its name and
 default branch match repository discovery. It returns 409 for a mismatch

@@ -2551,7 +2551,8 @@ pub struct CreatedBranch {
 ///    its claim of `name` swaps from itself, and may settle a pending restore of the branch, or
 ///    release a name its metadata marks released, before a check refuses it.
 /// 2. Otherwise find the value the claim of `name` swaps from (`name_claim_expected`). A branch the
-///    name names with metadata refuses the create.
+///    name names with metadata refuses the create. A server must replace a stale mapping
+///    with a different ID ([`check_name_replacement`]).
 /// 3. Check the parent, create the linked branches (`create_linked_branches`), and outside a dry
 ///    run write the record (`create_record`), claiming the name from that value. A record that
 ///    fails to write deletes the linked branches.
@@ -2600,6 +2601,7 @@ pub async fn create_at(
     }
 
     let name_expected = name_claim_expected(repository.clone(), name, BranchId::default()).await?;
+    check_name_replacement(&repository, branch, name, name_expected)?;
     #[cfg(feature = "test-util")]
     crate::test_util::branch_step(crate::test_util::BranchStep::CreateNameRead).await;
 
@@ -2800,6 +2802,28 @@ fn check_new_branch_id(branch: BranchId, name: &str) -> Result<(), BranchError> 
     if branch.is_zero() {
         return Err(BranchError::from(InvalidArguments {
             reason: format!("the id of the new branch {name} is zero"),
+        }));
+    }
+    Ok(())
+}
+
+/// A server must change a stale mapping's value. Otherwise a pending claim
+/// can still swap it away after the create has published the branch. A
+/// client can have cached the ID from the remote during its lookup.
+fn check_name_replacement(
+    repository: &RepositoryContext,
+    branch: BranchId,
+    name: &str,
+    expected: Context,
+) -> Result<(), BranchError> {
+    if expected == branch
+        && matches!(
+            repository.try_write_token(),
+            Some(RepositoryWriteToken::Server)
+        )
+    {
+        return Err(BranchError::from(BranchAlreadyExists {
+            branch: name.to_string(),
         }));
     }
     Ok(())
@@ -3498,7 +3522,8 @@ async fn local_metadata_expected(
 /// writing no latest revision.
 ///
 /// `name_expected` is the value the caller read from the mapping: zero for none, or the id of a
-/// stale mapping, whose branch has no metadata. A refused claim swaps the metadata key back to
+/// stale mapping, whose branch has no metadata. A server rejects reuse of that ID with
+/// [`BranchAlreadyExists`] before writing metadata. A refused claim swaps the metadata key back to
 /// zero and fails with the claim's error. After a store error, continue if the mapping confirms
 /// the claim. Otherwise keep an empty branch's metadata for a retry. A branch with a revision
 /// still needs a fresh create to install `latest`. A zero `branch` fails with [`InvalidArguments`]
@@ -3521,6 +3546,7 @@ pub fn create_record(
 ) -> impl Future<Output = Result<(), BranchError>> {
     async move {
         check_new_branch_id(branch, name)?;
+        check_name_replacement(&repository, branch, name, name_expected)?;
         let metadata_hash = {
             let mut metadata = Metadata::new();
             metadata_populate(

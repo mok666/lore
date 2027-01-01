@@ -41,7 +41,7 @@ pub(super) async fn bootstrap(s: &Arc<Store>, name: &str, req: Request) -> Resul
     let repo = super::files::repo(s);
     let (id, hash, initialized) = match repository::metadata_hash(repo.clone()).await {
         Ok(hash) => (validated_default(&repo, name, hash).await?, hash, false),
-        Err(e) if e.is_address_not_found() => initialize(&repo, name, &s.actor).await?,
+        Err(e) if e.is_address_not_found() => initialize(&repo, name, s).await?,
         Err(_) => return Err(FAILED),
     };
     Ok(Json(json!({
@@ -76,15 +76,15 @@ async fn validated_default(
 async fn initialize(
     repo: &Arc<RepositoryContext>,
     name: &str,
-    actor: &str,
+    store: &Store,
 ) -> Result<(Context, Hash, bool)> {
     let created = lore_revision::util::time::timestamp();
-    let (id, branch_name, new_branch) = ensure_main(repo, actor, created).await?;
+    let (id, branch_name, new_branch) = ensure_main(repo, store, created).await?;
     let metadata = RepositoryMetadata {
         name: name.into(),
         default_branch: id,
         default_branch_name: branch_name,
-        creator: actor.into(),
+        creator: store.actor.clone(),
         created,
         ..Default::default()
     };
@@ -100,16 +100,25 @@ async fn initialize(
     Ok((validated_default(repo, name, held).await?, held, new_branch))
 }
 
-async fn mapped_main(repo: &Arc<RepositoryContext>) -> Result<Option<(Context, String)>> {
+enum Main {
+    Live(Context, String),
+    Vacant { expected: Context },
+}
+
+async fn mapped_main(repo: &Arc<RepositoryContext>) -> Result<Main> {
     let id = match branch::load_name_to_id_local(repo.clone(), MAIN).await {
         Ok(id) => id,
-        Err(e) if e.is_branch_not_found() => return Ok(None),
+        Err(e) if e.is_branch_not_found() => {
+            return Ok(Main::Vacant {
+                expected: Context::default(),
+            });
+        }
         Err(_) => return Err(FAILED),
     };
     let metadata = match super::files::live_metadata_if_present(repo, id, MAIN).await? {
         Some(metadata) => metadata,
         // Older servers could leave just the mapping after a lost claim reply.
-        None if id == main_id() => return Ok(None),
+        None if id == main_id() => return Ok(Main::Vacant { expected: id }),
         None => return Err(CONFLICT),
     };
     // Only a root branch is protected from deletion before the repository
@@ -117,10 +126,10 @@ async fn mapped_main(repo: &Arc<RepositoryContext>) -> Result<Option<(Context, S
     if !branch::stack(&metadata).is_empty() || branch::holds_pending_name(&metadata) {
         return Err(CONFLICT);
     }
-    Ok(Some((
+    Ok(Main::Live(
         id,
         branch::name(&metadata).map_err(unavailable)?.into(),
-    )))
+    ))
 }
 
 fn main_id() -> Context {
@@ -129,18 +138,32 @@ fn main_id() -> Context {
 
 async fn ensure_main(
     repo: &Arc<RepositoryContext>,
-    actor: &str,
+    store: &Store,
     created: u64,
 ) -> Result<(Context, String, bool)> {
-    if let Some((mapped, name)) = mapped_main(repo).await? {
-        return Ok((mapped, name, false));
-    }
-    let id = main_id();
-    // Never adopt an existing history or restore a branch under the deterministic ID.
-    match branch::load_latest_local(repo.clone(), id).await {
-        Ok(latest) if !latest.is_zero() => return Err(CONFLICT),
-        Err(e) if !e.is_branch_not_found() => return Err(FAILED),
-        _ => (),
+    let expected = match mapped_main(repo).await? {
+        Main::Live(id, name) => return Ok((id, name, false)),
+        Main::Vacant { expected } => expected,
+    };
+    // A create that saw the missing metadata can still swap the stale ID
+    // away. Change the mapping in the same CAS as an ordinary create. Use
+    // a stable ID outside the branch name space so retries can reuse it.
+    let id = if expected.is_zero() {
+        main_id()
+    } else {
+        lore_storage::hash::hash_slice(b"edge/bootstrap\xffmain").to_context()
+    };
+    // Neither the old ID nor its replacement may have an existing history.
+    let keys = [id, expected]
+        .into_iter()
+        .filter(|id| !id.is_zero())
+        .map(|id| branch::mutable_key(repo.salt(), branch::LATEST, repo.id, id).0);
+    if store
+        .contains_any(lore_storage::KeyType::BranchLatestPointer, keys)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(CONFLICT);
     }
     let mut metadata = Metadata::new();
     branch::metadata_populate(
@@ -148,7 +171,7 @@ async fn ensure_main(
         id,
         MAIN,
         branch::default_category(),
-        actor,
+        &store.actor,
         created,
         vec![],
     )
@@ -171,7 +194,7 @@ async fn ensure_main(
             return Err(CONFLICT);
         }
     }
-    if let Err(error) = branch::claim_name(repo.clone(), MAIN, Context::default(), id).await {
+    if let Err(error) = branch::claim_name(repo.clone(), MAIN, expected, id).await {
         // Only a definite refusal permits rollback. A lost reply can follow a
         // successful claim that a second bootstrap has already published.
         if error.is_branch_already_exists() && held.is_zero() {
@@ -179,7 +202,7 @@ async fn ensure_main(
                 .await
                 .map_err(unavailable)?;
         }
-        let Some((owner, name)) = mapped_main(repo).await? else {
+        let Main::Live(owner, name) = mapped_main(repo).await? else {
             return Err(FAILED);
         };
         return Ok((owner, name, owner == id && held.is_zero()));
