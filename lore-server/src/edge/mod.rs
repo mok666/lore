@@ -116,6 +116,7 @@ pub fn test_stores(
     Arc<dyn lore_storage::MutableStore>,
 ) {
     let store = Arc::new(Store {
+        uncertain_claim: None,
         url,
         partition,
         client: client().unwrap(),
@@ -153,6 +154,7 @@ fn router(repo: String, url: String) -> anyhow::Result<Router> {
     let client = client()?;
     // The prototype has no delegation. Each RPC binds both stores to its own handle.
     let unbound = Arc::new(Store {
+        uncertain_claim: None,
         partition,
         client: client.clone(),
         url: url.clone(),
@@ -221,6 +223,9 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Result<Response
         }
     }
     let store = Arc::new(Store {
+        uncertain_claim: (req.uri().path()
+            == "/lore.repository.v1.RepositoryService/RepositoryCreate")
+            .then(Default::default),
         partition: g.partition,
         client: g.client,
         url: g.url,

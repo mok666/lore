@@ -18,6 +18,7 @@ use http::Method;
 use http::Request;
 use http::StatusCode;
 use http::Uri;
+use lore_proto::lore::repository::v1::RepositoryCreateRequest;
 use lore_server::edge::router;
 use serde_json::Value;
 use serde_json::json;
@@ -102,6 +103,8 @@ struct Data {
     fail: Option<&'static str>,
     fail_leaf: Option<u64>,
     fail_latest: bool,
+    fail_repository: bool,
+    lost_claim: Option<Arc<tokio::sync::Notify>>,
     metadata_reads: usize,
     reads: usize,
     requests: usize,
@@ -142,6 +145,37 @@ async fn store(
     if let Some(wait) = wait {
         wait.notified().await;
     }
+    let response = apply_store(&data, method, uri.clone(), &h, body);
+    if response.status() == StatusCode::NO_CONTENT
+        && uri.path()
+            == format!(
+                "/state/state:keys:{}",
+                lore_storage::KeyType::BranchId as u8
+            )
+    {
+        let lost = {
+            let mut db = data.lock().unwrap();
+            db.lost_claim
+                .take()
+                .map(|release| (db.entered.clone(), release))
+        };
+        if let Some((entered, release)) = lost {
+            entered.notify_one();
+            release.notified().await;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    response
+}
+
+fn apply_store(
+    data: &Mutex<Data>,
+    method: Method,
+    uri: Uri,
+    h: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let call = h.get("x-lore-call").and_then(|v| v.to_str().ok());
     let mut db = data.lock().unwrap();
     db.requests += 1;
     if uri.path() == "/destination" {
@@ -152,7 +186,7 @@ async fn store(
     if db.redirect {
         return (StatusCode::FOUND, [("location", "/destination")]).into_response();
     }
-    if h.get("x-lore-call").and_then(|v| v.to_str().ok()) != Some("temporary") {
+    if call != Some("temporary") && !(call == Some("reader") && method == Method::GET) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if uri.path() == "/blobs" {
@@ -191,6 +225,16 @@ async fn store(
         return Json(current).into_response();
     }
     db.attempts.push(key.into());
+    if db.fail_repository
+        && key
+            == format!(
+                "state:keys:{}",
+                lore_storage::KeyType::RepositoryMetadata as u8
+            )
+    {
+        db.fail_repository = false;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if key.starts_with("file:")
         && db
             .fail_leaf
@@ -2220,4 +2264,274 @@ async fn restore_branch(partial: bool, fail_latest: bool) {
         }
     })
     .await;
+}
+
+const CREATE: &str = "/lore.repository.v1.RepositoryService/RepositoryCreate";
+
+fn create_input() -> RepositoryCreateRequest {
+    RepositoryCreateRequest {
+        id: Bytes::from_static(&[17; 16]),
+        name: REPO.into(),
+        description: String::new(),
+        default_branch_id: Bytes::from_static(&[42; 16]),
+        default_branch_name: "main".into(),
+        creator: Some("forged".into()),
+    }
+}
+
+async fn create_repository(
+    app: &Router,
+    input: RepositoryCreateRequest,
+) -> lore_proto::lore::model::v1::Repository {
+    use bytes::Buf;
+    use lore_proto::lore::repository::v1::RepositoryCreateResponse;
+    use prost::Message;
+    let response = app
+        .clone()
+        .oneshot(rpc_request(CREATE, input))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/grpc-web+proto"
+    );
+    let mut frame = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(frame.get_u8(), 0);
+    let len = frame.get_u32();
+    let result = RepositoryCreateResponse::decode(frame.split_to(len as usize)).unwrap();
+    assert_eq!(frame.get_u8(), 128);
+    assert_eq!(frame.get_u32() as usize, frame.len());
+    assert_eq!(frame.as_ref(), b"grpc-status: 0\r\n");
+    result.repository.unwrap()
+}
+
+#[tokio::test]
+async fn repository_create_round_trip() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    let input = create_input();
+    let record = create_repository(&app, input.clone()).await;
+    assert_eq!(record.id, input.id);
+    assert_eq!(record.name, REPO);
+    assert_eq!(record.description, input.description);
+    assert_eq!(record.creator, "writer");
+    assert_ne!(record.created, 0);
+    assert_eq!(record.metadata.len(), 32);
+    assert_ne!(record.metadata.as_ref(), &[0; 32]);
+    assert_eq!(record.default_branch_id, input.default_branch_id);
+    assert_eq!(record.default_branch_name, "main");
+    let app = router(REPO.into(), url).unwrap();
+    assert_eq!(repository_record(&app).await, record);
+    assert_eq!(default_branch(&app).await.creator, "writer");
+    let writes = data.lock().unwrap().attempts.len();
+    assert_eq!(create_repository(&app, input).await, record);
+    assert_eq!(data.lock().unwrap().attempts.len(), writes);
+}
+
+#[tokio::test]
+async fn repository_create_races() {
+    for _ in 0..20 {
+        let (url, _) = fixture().await;
+        let a = router(REPO.into(), url.clone()).unwrap();
+        let b = router(REPO.into(), url).unwrap();
+        let (first, second) = tokio::join!(
+            create_repository(&a, create_input()),
+            create_repository(&b, create_input())
+        );
+        assert_eq!(first, second);
+        assert_eq!(repository_record(&a).await, first);
+        assert_eq!(default_branch(&b).await.id, first.default_branch_id);
+    }
+}
+
+#[tokio::test]
+async fn twenty_concurrent_repository_creates_return_the_same_record() {
+    let (url, _) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let requests = (0..20).map(|_| create_repository(&app, create_input()));
+    let records = futures::future::join_all(requests).await;
+    let stored = repository_record(&app).await;
+    assert!(records.iter().all(|record| record == &stored));
+    assert_eq!(default_branch(&app).await.id, stored.default_branch_id);
+}
+
+#[tokio::test]
+async fn repository_create_rejects_invalid_scope_and_branch() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    for id in [vec![], vec![17; 15], vec![17; 17], vec![18; 16]] {
+        let input = RepositoryCreateRequest {
+            id: id.into(),
+            ..create_input()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(rpc_request(CREATE, input))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut name = create_input();
+    name.name = "another".into();
+    let mut foreign = rpc_request(CREATE, create_input());
+    foreign
+        .headers_mut()
+        .insert("x-lore-repo", "another".parse().unwrap());
+    for req in [foreign, rpc_request(CREATE, name)] {
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for id in [vec![], vec![0; 16], vec![42; 15], vec![42; 17]] {
+        let input = RepositoryCreateRequest {
+            default_branch_id: id.into(),
+            ..create_input()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(rpc_request(CREATE, input))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut empty = create_input();
+    empty.default_branch_name.clear();
+    assert_eq!(
+        app.clone()
+            .oneshot(rpc_request(CREATE, empty))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(data.lock().unwrap().requests, 0);
+    let mut read_only = rpc_request(CREATE, create_input());
+    read_only
+        .headers_mut()
+        .insert("x-lore-call", "reader".parse().unwrap());
+    assert_eq!(
+        app.oneshot(read_only).await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+    let db = data.lock().unwrap();
+    assert!(db.blobs.is_empty() && db.state.is_empty());
+}
+
+#[tokio::test]
+async fn repository_create_preserves_edit_history() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    stage(&app, &data, "first", "note", &[b"hello"]).await;
+    finish_upload(&app, json!({"id":"first","expected":"0".repeat(64)})).await;
+    let edit = read_edit_branch(&app).await;
+    let mut conflict = create_input();
+    conflict.default_branch_id = edit.id.clone();
+    assert_eq!(
+        app.clone()
+            .oneshot(rpc_request(CREATE, conflict))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    create_repository(&app, create_input()).await;
+    assert_eq!(read_edit_branch(&app).await, edit);
+    assert_eq!(default_branch(&app).await.name, "main");
+}
+
+#[tokio::test]
+async fn repository_create_requires_matching_main() {
+    with_repository(async |app, data, _, main| {
+        let before = default_branch(&app).await;
+        let state = data.lock().unwrap().state.clone();
+        let mut input = create_input();
+        input.default_branch_id = Bytes::copy_from_slice(&blake3::hash(b"main").as_bytes()[..16]);
+        assert_eq!(
+            app.clone()
+                .oneshot(rpc_request(CREATE, input.clone()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(data.lock().unwrap().state, state);
+        let discovered = repository_record(&app).await;
+        assert_eq!(discovered.default_branch_name, "main");
+        assert_eq!(discovered.default_branch_id, Bytes::from(main));
+        input.default_branch_id = discovered.default_branch_id;
+        let created = create_repository(&app, input).await;
+        assert_eq!(created.default_branch_id, before.id);
+        assert_eq!(default_branch(&app).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repository_create_resumes_after_failed_publication() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url.clone()).unwrap();
+    data.lock().unwrap().fail_repository = true;
+    let response = app
+        .clone()
+        .oneshot(rpc_request(CREATE, create_input()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let main = default_branch(&app).await;
+    assert_eq!(repository_record(&app).await.metadata.as_ref(), &[0; 32]);
+    let app = router(REPO.into(), url).unwrap();
+    let record = create_repository(&app, create_input()).await;
+    assert_eq!(repository_record(&app).await, record);
+    assert_eq!(default_branch(&app).await, main);
+}
+
+#[tokio::test]
+async fn repository_create_refuses_competing_defaults() {
+    let (url, _) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let other = RepositoryCreateRequest {
+        default_branch_id: Bytes::from_static(&[43; 16]),
+        default_branch_name: "other".into(),
+        ..create_input()
+    };
+    let (record, refused) = tokio::join!(
+        create_repository(&app, create_input()),
+        app.clone().oneshot(rpc_request(CREATE, other))
+    );
+    assert_eq!(refused.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(repository_record(&app).await, record);
+}
+
+#[tokio::test]
+async fn repository_create_survives_lost_claim_response() {
+    let (url, data) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = {
+        let mut db = data.lock().unwrap();
+        db.lost_claim = Some(release.clone());
+        db.entered.clone()
+    };
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            app.clone().oneshot(rpc_request(CREATE, create_input())),
+            async {
+                entered.notified().await;
+                let record = create_repository(&app, create_input()).await;
+                release.notify_one();
+                record
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.unwrap().status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(create_repository(&app, create_input()).await, b);
+    assert_eq!(default_branch(&app).await.id, b.default_branch_id);
 }

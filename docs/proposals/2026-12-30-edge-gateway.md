@@ -5,7 +5,7 @@ authors:
   - Lore contributors
 status: Draft
 created: 2026-12-30
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 
 <!-- Copyright 2026 Lore contributors -->
@@ -33,7 +33,7 @@ also need to locate the leaves of a committed file without running a Lore client
 
 ### Non-Goals
 
-- Repository administration, replication and cross-repository copies.
+- Administration beyond initializing the configured repository, replication and cross-repository copies.
 - Authenticating public traffic in the container.
 
 ## Proposed Design
@@ -89,7 +89,7 @@ releases its receive slot after parsing. Other requests retain their slot
 while holding the parsed body. Exhausting either limit returns 429.
 A 60-second read timeout returns 408.
 
-Repository discovery reports the live `main` branch or falls back to
+Without repository metadata, discovery reports the live `main` branch or falls back to
 `artifact/edit`. If neither exists, the default ID and name are empty.
 Restoring a branch republishes its stored latest revision. A request with
 a nonzero inherited revision can repair a missing pointer when the caller
@@ -104,9 +104,24 @@ A matching latest revision lets a retry repair the completion record without
 creating another revision. Once that record exists, retries can repair missing indexes
 and return the same result even after the branch advances.
 
+### Initialize the configured repository
+
+The gateway authorizes `RepositoryCreate` as a write and supplies the configured
+name and partition ID. The [v1 handler](../../lore-server/src/grpc/repository/v1/repository_create.rs)
+creates the default branch and publishes the repository metadata by conditional
+write. The listener resolves the name from configuration, so it needs no access
+to the global name table. A retry reads the winning metadata from the partition.
+
+Before initialization, a live `main` with a different ID causes HTTP 409.
+The listener preserves the branch. A caller using the first 16 bytes of
+`BLAKE3("main")` should call `RepositoryGet` by repository name, verify that
+the returned default is `main`, then retry `RepositoryCreate` with its
+`default_branch_id`. Follow the [recovery steps](../../contrib/cloudflare/edge-gateway.md)
+if the default differs or the conflict persists.
+
 ### Binary gRPC-Web methods
 
-The listener accepts only these methods. It replaces the branch creator with
+The listener accepts only these methods. It replaces the repository and branch creators with
 the delegated actor and rejects administration and copy requests.
 
 | Service | Methods |
@@ -114,7 +129,7 @@ the delegated actor and rejects administration and copy requests.
 | StorageService | Get, GetMetadata, GetResolved, Query, Verify, MutableLoad, Put, PutResolved, MutableStore, MutableCompareAndSwap |
 | RevisionService | BranchGet, BranchList, BranchMetadataGet, RevisionList, BranchPush, BranchCreate, BranchDelete, BranchMetadataSet |
 | EnvironmentService | EnvironmentGet |
-| RepositoryService | RepositoryGet, RepositoryList, RepositoryMetadataGet |
+| RepositoryService | RepositoryCreate, RepositoryGet, RepositoryList, RepositoryMetadataGet |
 | RepositoryRegistryService | RepositoryList |
 | UserService | UserGet, UserFind |
 
@@ -125,7 +140,9 @@ the delegated actor and rejects administration and copy requests.
 
 - **Wire format** — Keep Lore protobuf messages. Use binary gRPC-Web framing on the gateway listener.
 - **Client/server protocols** — Port 41339 serves `GET /ready` and `POST /edge` operations for
-  list, begin, putPart and finish. At `LORE_EDGE_STORE`, `POST /blobs` takes up to 8 MiB.
+  list, begin, putPart and finish. Older listeners reject `RepositoryCreate`.
+  After initialization, `RepositoryGet` reports the stored default branch.
+  Existing edits stay on `artifact/edit`. At `LORE_EDGE_STORE`, `POST /blobs` takes up to 8 MiB.
   Send raw bytes with `Content-Type: application/octet-stream`. Success returns
   `200 OK` with JSON `{ "sha256": "<lowercase hex>" }` in at most 1,024 bytes.
   `GET /blobs/{sha256}`
