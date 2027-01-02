@@ -23,6 +23,23 @@ does not parse as a UUID, the server takes the first 16 bytes of its UTF-8 BLAKE
 digest. Both binary repository headers, when present, must encode that identifier.
 The server accepts binary gRPC-Web and rejects Copy and administration methods.
 
+For initialization, use a repository name of ASCII letters, digits, hyphens,
+underscores and dots with no leading dot. A UUID names its own partition.
+Before the first clone, authorize a write and send a binary gRPC-Web request to
+`POST /lore.repository.v1.RepositoryService/RepositoryCreate` with
+`Content-Type: application/grpc-web+proto`. The proxy must deny read-only callers
+even on retries. In the v1 `RepositoryCreateRequest`, set `id` to the 16 bytes
+above, `name` to the exact configured string, `description` to an empty string,
+and `default_branch_name` to `main`. The gateway accepts only `main` so competing
+requests must claim the same branch name. Choose a nonzero 16-byte `default_branch_id`
+and reuse it on retries. For an existing live branch use its ID. The listener
+takes `creator` from `x-lore-actor`.
+
+A successful response carries `RepositoryCreateResponse.repository` and a
+`grpc-status: 0` trailer. Concurrent calls with the same inputs return the same
+32-byte metadata hash, creator and creation time. `RepositoryGet` reads that
+record. Creating the repository leaves existing file edits on `artifact/edit`.
+
 Use `/edge/list` with a ref and optional path cursor to read file hashes.
 Save files through `/edge/begin`, `/edge/putPart` and `/edge/finish`.
 
@@ -113,7 +130,7 @@ releases its receive slot after parsing. Other requests retain their slot
 while holding the parsed body. Exhausting either limit returns 429.
 A 60-second read timeout returns 408.
 
-Repository discovery reports the live `main` branch or falls back to
+Without repository metadata, discovery reports the live `main` branch or falls back to
 `artifact/edit`. If neither exists, the default ID and name are empty.
 File listings and edits return 409 if a branch name still points to an
 archived or renamed branch. Complete the interrupted branch operation
@@ -133,7 +150,7 @@ and return the same result even after the branch advances.
 
 ## Binary gRPC-Web methods
 
-The listener accepts only these methods. It replaces the branch creator with
+The listener accepts only these methods. It replaces the repository and branch creators with
 the delegated actor and rejects administration and copy requests.
 
 | Service | Methods |
@@ -141,6 +158,6 @@ the delegated actor and rejects administration and copy requests.
 | StorageService | Get, GetMetadata, GetResolved, Query, Verify, MutableLoad, Put, PutResolved, MutableStore, MutableCompareAndSwap |
 | RevisionService | BranchGet, BranchList, BranchMetadataGet, RevisionList, BranchPush, BranchCreate, BranchDelete, BranchMetadataSet |
 | EnvironmentService | EnvironmentGet |
-| RepositoryService | RepositoryGet, RepositoryList, RepositoryMetadataGet |
+| RepositoryService | RepositoryCreate, RepositoryGet, RepositoryList, RepositoryMetadataGet |
 | RepositoryRegistryService | RepositoryList |
 | UserService | UserGet, UserFind |

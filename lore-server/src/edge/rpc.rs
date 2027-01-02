@@ -33,6 +33,9 @@ use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::VerifiedToken;
 use crate::grpc::environment::v1::service::LoreEnvironmentV1Service;
+use crate::grpc::handlers::repository_create::partition_metadata;
+use crate::grpc::repository::v1::record::build_repository;
+use crate::grpc::repository::v1::repository_create::create_configured;
 use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision::v1::service::LoreRevisionV1Service;
 use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
@@ -188,6 +191,22 @@ pub(super) async fn dispatch(
         ("/lore.environment.v1.EnvironmentService", "EnvironmentGet") => Routes::new(
             EnvironmentServiceServer::new(LoreEnvironmentV1Service::new(Default::default())),
         ),
+        ("/lore.repository.v1.RepositoryService", "RepositoryCreate") => {
+            let mut input = repo::RepositoryCreateRequest::decode(unary(&mut req).await?)
+                .map_err(super::malformed)?;
+            if input.id != id || input.name != name {
+                return Err(DENIED);
+            }
+            input.creator = Some(s.actor.clone());
+            let response = create_configured(super::files::repo(&s), input)
+                .await
+                .map_err(|status| match status.code() {
+                    tonic::Code::InvalidArgument => BAD,
+                    tonic::Code::AlreadyExists => http::StatusCode::CONFLICT,
+                    _ => FAILED,
+                })?;
+            return Ok(reply(response));
+        }
         ("/lore.repository.v1.RepositoryService", "RepositoryGet") => {
             use repo::repository_get_request::Query;
             match repo::RepositoryGetRequest::decode(unary(&mut req).await?)
@@ -294,6 +313,12 @@ async fn repository_metadata(
 
 async fn record(s: &Arc<Store>, name: &str) -> Result<Repository> {
     let repository = super::files::repo(s);
+    if let Some((metadata, hash)) = partition_metadata(repository.clone(), name)
+        .await
+        .map_err(super::unavailable)?
+    {
+        return Ok(build_repository(repository.id, &metadata, hash));
+    }
     let mut default_branch_id = Bytes::new();
     let mut default_branch_name = String::new();
     for candidate in ["main", super::files::EDIT] {
@@ -318,13 +343,12 @@ async fn record(s: &Arc<Store>, name: &str) -> Result<Repository> {
             Err(_) => return Err(FAILED),
         }
     }
-    let metadata = repository_metadata(repository).await?;
     Ok(Repository {
         id: Bytes::copy_from_slice(s.partition.data()),
         name: name.into(),
         default_branch_id,
         default_branch_name,
-        metadata,
+        metadata: Bytes::from_static(&[0; 32]),
         ..Default::default()
     })
 }

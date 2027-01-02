@@ -290,20 +290,9 @@ pub(crate) async fn existing_repository_metadata(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> Result<Option<(RepositoryMetadata, Hash)>, Status> {
-    let held = match repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()?
-    {
-        Err(err) if err.is_address_not_found() => return Ok(None),
-        Ok(held) if held.is_zero() => return Ok(None),
-        held => held.warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to read the metadata hash of {}: {err}",
-                repository.id
-            ))
-        })?,
+    let Some((metadata, held)) = partition_metadata(repository.clone(), name).await? else {
+        return Ok(None);
     };
-    let (metadata, held) = held_metadata_named(repository.clone(), name, held).await?;
     match none_or_status(
         repository_query_name(
             repository.clone(),
@@ -323,6 +312,27 @@ pub(crate) async fn existing_repository_metadata(
         repository.id
     );
     Ok(Some((metadata, held)))
+}
+
+/// Reads the repository by ID and checks its name without consulting the global name table.
+pub(crate) async fn partition_metadata(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> Result<Option<(RepositoryMetadata, Hash)>, Status> {
+    let held = match repository::metadata_hash(repository.clone())
+        .await
+        .filter_slow_down()?
+    {
+        Err(err) if err.is_address_not_found() => return Ok(None),
+        Ok(held) if held.is_zero() => return Ok(None),
+        held => held.warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to read the metadata hash of {}: {err}",
+                repository.id
+            ))
+        })?,
+    };
+    held_metadata_named(repository, name, held).await.map(Some)
 }
 
 /// Points the metadata pointer of the repository a create stores at the blob `metadata`, only

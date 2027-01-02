@@ -13,5 +13,5 @@ pub mod scope_get;
 pub mod scope_rename;
 pub mod service;
 
-mod record;
+pub(crate) mod record;
 pub(crate) mod scope;

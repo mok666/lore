@@ -11,7 +11,7 @@ use lore_revision::repository::RepositoryMetadata;
 /// that have just performed a mutation pass the new pointer, callers
 /// returning a "what was here" record (e.g. `RepositoryDelete`) pass the
 /// pre-mutation pointer.
-pub(super) fn build_repository(
+pub(crate) fn build_repository(
     id: RepositoryId,
     metadata: &RepositoryMetadata,
     metadata_hash: Hash,

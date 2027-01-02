@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -44,6 +46,8 @@ pub(super) fn sha(bytes: &[u8]) -> String {
 }
 
 pub(super) struct Store {
+    // Only RepositoryCreate can share its in-progress default branch with a retry.
+    pub uncertain_claim: Option<AtomicBool>,
     pub partition: Partition,
     pub actor: String,
     pub client: Client,
@@ -266,7 +270,25 @@ impl MutableStore for Store {
         v: Hash,
         t: KeyType,
     ) -> Result<Hash, StoreError> {
-        self.change(p, k, t, Some(e), v).await
+        // A retry may already have published this branch. Only a definite
+        // conflict allows create_record to undo its metadata after a failed claim.
+        if t == KeyType::BranchMetadata
+            && v.is_zero()
+            && self
+                .uncertain_claim
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(failure());
+        }
+        let result = self.change(p, k, t, Some(e), v).await;
+        if t == KeyType::BranchId
+            && result.is_err()
+            && let Some(flag) = &self.uncertain_claim
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        result
     }
     async fn list(
         self: Arc<Self>,

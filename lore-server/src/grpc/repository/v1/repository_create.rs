@@ -37,6 +37,7 @@ use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::handlers::repository_create::bind_created_name;
 use crate::grpc::handlers::repository_create::existing_repository_metadata;
+use crate::grpc::handlers::repository_create::partition_metadata;
 use crate::grpc::handlers::repository_create::store_created_metadata;
 use crate::grpc::hook_error_to_status;
 use crate::grpc::none_or_status;
@@ -179,6 +180,7 @@ pub async fn repository_create_implementation(
                 created,
                 registry,
                 authorization,
+                NameIndex::Global,
             )
             .await
             .inspect_err(|err| warn!(error = ?err, "Repository create failed"))?;
@@ -246,6 +248,48 @@ pub(super) fn check_name(name: &str, id: RepositoryId) -> Result<(), Status> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameIndex {
+    Global,
+    Configured,
+}
+
+/// Creates the one repository whose ID, name and actor the edge listener verified.
+pub(crate) async fn create_configured(
+    repository: Arc<RepositoryContext>,
+    req: RepositoryCreateRequest,
+) -> Result<RepositoryCreateResponse, Status> {
+    if req.default_branch_id.len() != 16 {
+        return Err(Status::invalid_argument("Invalid default branch ID"));
+    }
+    let branch = Context::from(req.default_branch_id);
+    branch::check_create_arguments(branch, &req.default_branch_name)
+        .map_err(|_err| Status::invalid_argument("Invalid default branch"))?;
+    // Competing initializations must claim the same name before publishing metadata.
+    if req.default_branch_name != "main" {
+        return Err(Status::invalid_argument(
+            "Expected main as the default branch",
+        ));
+    }
+    let id = repository.id;
+    let (metadata, hash) = repository_create_inner(
+        repository,
+        &req.name,
+        &req.description,
+        branch,
+        &req.default_branch_name,
+        req.creator.as_deref().unwrap_or_default(),
+        util::time::timestamp(),
+        &RepositoryRegistry::Unregistered,
+        None,
+        NameIndex::Configured,
+    )
+    .await?;
+    Ok(RepositoryCreateResponse {
+        repository: Some(build_repository(id, &metadata, hash)),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repository_create_inner(
     repository: Arc<RepositoryContext>,
@@ -257,19 +301,26 @@ async fn repository_create_inner(
     created: u64,
     registry: &RepositoryRegistry,
     authorization: Option<String>,
+    index: NameIndex,
 ) -> Result<(RepositoryMetadata, lore_storage::Hash), Status> {
     validate_create_input(name, description, default_branch_name, creator)?;
     check_name(name, repository.id)?;
 
-    if let Some(held) = existing_repository_metadata(repository.clone(), name).await? {
+    let existing = match index {
+        NameIndex::Global => existing_repository_metadata(repository.clone(), name).await?,
+        NameIndex::Configured => partition_metadata(repository.clone(), name).await?,
+    };
+    if let Some(held) = existing {
         return Ok(held);
     }
     // Name-collision guard: its absent path lets the create below rebind the
     // name, so an unreadable answer must not be read as absence.
-    if let Some((id, metadata, metadata_hash)) = none_or_status(
-        repository_load_name(repository.clone(), name, None, None).await,
-        |err| err.is_address_not_found() || err.is_repository_not_found(),
-    )? {
+    if index == NameIndex::Global
+        && let Some((id, metadata, metadata_hash)) = none_or_status(
+            repository_load_name(repository.clone(), name, None, None).await,
+            |err| err.is_address_not_found() || err.is_repository_not_found(),
+        )?
+    {
         return if id == repository.id {
             info!(
                 "Repository {} already exist with id {}, early out create successful",
@@ -286,6 +337,10 @@ async fn repository_create_inner(
 
     check_request_cancelled()?;
     registry.add(authorization, repository.id, name).await?;
+
+    if index == NameIndex::Configured {
+        check_default_branch(&repository, default_branch_id, default_branch_name).await?;
+    }
 
     let metadata = RepositoryMetadata {
         name: name.to_string(),
@@ -321,7 +376,11 @@ async fn repository_create_inner(
     .filter_slow_down()?
     {
         Ok(_) => {}
-        Err(err) if err.is_branch_already_exists() => {}
+        Err(err) if err.is_branch_already_exists() => {
+            if index == NameIndex::Configured {
+                verify_default_branch(&repository, default_branch_id, default_branch_name).await?;
+            }
+        }
         Err(err) => {
             let response = warn_error_to_status(&err, |err| {
                 Status::internal(format!("Failed to create default branch: {err}"))
@@ -334,9 +393,62 @@ async fn repository_create_inner(
         .await?
         .unwrap_or((metadata, metadata_hash));
 
-    bind_created_name(repository.clone(), name).await?;
+    if index == NameIndex::Global {
+        bind_created_name(repository.clone(), name).await?;
+    }
 
     info!("Created repository {} with ID {}", name, repository.id);
 
     Ok((metadata, metadata_hash))
+}
+
+/// Whether the requested branch has matching live metadata. Refuse to restore
+/// an archived branch, rename a branch or replace an existing mapping.
+async fn check_default_branch(
+    repository: &Arc<RepositoryContext>,
+    id: Context,
+    name: &str,
+) -> Result<bool, Status> {
+    match branch::load_name_to_id_local(repository.clone(), name).await {
+        Ok(held) if held != id => {
+            return Err(Status::already_exists("Default branch name is in use"));
+        }
+        Ok(_) => {}
+        Err(err) if err.is_branch_not_found() => {}
+        Err(err) => return Err(default_branch_error(err)),
+    }
+    match branch::metadata_local(repository.clone(), id).await {
+        Ok(metadata)
+            if branch::leaves_name(&metadata, name)
+                || branch::name(&metadata).ok() != Some(name) =>
+        {
+            Err(Status::already_exists("Default branch ID is in use"))
+        }
+        Ok(_) => Ok(true),
+        Err(err) if err.is_branch_not_found() => Ok(false),
+        Err(err) => Err(default_branch_error(err)),
+    }
+}
+
+fn default_branch_error(err: branch::BranchError) -> Status {
+    warn_error_to_status(&err, |_| Status::internal("Could not read default branch"))
+}
+
+/// A competing create stores metadata before claiming the name. Complete
+/// that claim only for the same live branch, without replacing another ID.
+async fn verify_default_branch(
+    repository: &Arc<RepositoryContext>,
+    id: Context,
+    name: &str,
+) -> Result<(), Status> {
+    if !check_default_branch(repository, id, name).await? {
+        return Err(Status::already_exists("Default branch metadata is missing"));
+    }
+    match branch::claim_name(repository.clone(), name, Context::default(), id).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_branch_already_exists() => {
+            Err(Status::already_exists("Default branch name is in use"))
+        }
+        Err(err) => Err(default_branch_error(err)),
+    }
 }
