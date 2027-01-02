@@ -887,6 +887,8 @@ impl GroupKill {
     }
 
     fn disarm(&mut self) {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = self;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.group = None;
