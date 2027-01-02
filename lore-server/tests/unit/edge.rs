@@ -2346,6 +2346,17 @@ async fn repository_create_races() {
 }
 
 #[tokio::test]
+async fn twenty_concurrent_repository_creates_return_the_same_record() {
+    let (url, _) = fixture().await;
+    let app = router(REPO.into(), url).unwrap();
+    let requests = (0..20).map(|_| create_repository(&app, create_input()));
+    let records = futures::future::join_all(requests).await;
+    let stored = repository_record(&app).await;
+    assert!(records.iter().all(|record| record == &stored));
+    assert_eq!(default_branch(&app).await.id, stored.default_branch_id);
+}
+
+#[tokio::test]
 async fn repository_create_rejects_invalid_scope_and_branch() {
     let (url, data) = fixture().await;
     let app = router(REPO.into(), url).unwrap();
@@ -2439,20 +2450,23 @@ async fn repository_create_requires_matching_main() {
     with_repository(async |app, data, _, main| {
         let before = default_branch(&app).await;
         let state = data.lock().unwrap().state.clone();
+        let mut input = create_input();
+        input.default_branch_id = Bytes::copy_from_slice(&blake3::hash(b"main").as_bytes()[..16]);
         assert_eq!(
             app.clone()
-                .oneshot(rpc_request(CREATE, create_input()))
+                .oneshot(rpc_request(CREATE, input.clone()))
                 .await
                 .unwrap()
                 .status(),
             StatusCode::CONFLICT
         );
         assert_eq!(data.lock().unwrap().state, state);
-        let input = RepositoryCreateRequest {
-            default_branch_id: main.into(),
-            ..create_input()
-        };
-        create_repository(&app, input).await;
+        let discovered = repository_record(&app).await;
+        assert_eq!(discovered.default_branch_name, "main");
+        assert_eq!(discovered.default_branch_id, Bytes::from(main));
+        input.default_branch_id = discovered.default_branch_id;
+        let created = create_repository(&app, input).await;
+        assert_eq!(created.default_branch_id, before.id);
         assert_eq!(default_branch(&app).await, before);
     })
     .await;

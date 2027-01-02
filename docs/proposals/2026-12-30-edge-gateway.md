@@ -112,6 +112,13 @@ creates the default branch and publishes the repository metadata by conditional
 write. The listener resolves the name from configuration, so it needs no access
 to the global name table. A retry reads the winning metadata from the partition.
 
+Before initialization, a live `main` with a different ID causes HTTP 409.
+The listener preserves the branch. A caller using the first 16 bytes of
+`BLAKE3("main")` should call `RepositoryGet` by repository name, verify that
+the returned default is `main`, then retry `RepositoryCreate` with its
+`default_branch_id`. Follow the [recovery steps](../../contrib/cloudflare/edge-gateway.md)
+if the default differs or the conflict persists.
+
 ### Binary gRPC-Web methods
 
 The listener accepts only these methods. It replaces the repository and branch creators with

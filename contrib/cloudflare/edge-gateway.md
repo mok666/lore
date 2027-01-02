@@ -35,6 +35,18 @@ requests must claim the same branch name. Choose a nonzero 16-byte `default_bran
 and reuse it on retries. For an existing live branch use its ID. The listener
 takes `creator` from `x-lore-actor`.
 
+If a caller derives the ID from the first 16 bytes of `BLAKE3("main")`, an
+existing live `main` may have a different ID before repository initialization.
+The listener returns HTTP 409 to preserve that branch and its history.
+Repeating the same request cannot resolve the conflict.
+
+1. Call `RepositoryGet` with the configured repository name.
+2. Check that `default_branch_name` is exactly `main` and `default_branch_id` is
+   a nonzero 16-byte ID. Never substitute the fallback `artifact/edit` ID.
+3. Retry `RepositoryCreate` with that `default_branch_id`, keeping the other
+   fields unchanged. If the checks fail or the retry returns 409, stop and
+   inspect the branch mapping before trying again.
+
 A successful response carries `RepositoryCreateResponse.repository` and a
 `grpc-status: 0` trailer. Concurrent calls with the same inputs return the same
 32-byte metadata hash, creator and creation time. `RepositoryGet` reads that
