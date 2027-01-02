@@ -3240,6 +3240,51 @@ async fn a_record_write_whose_claim_fails_in_the_store_rolls_back_its_metadata()
     .await;
 }
 
+/// The name claim lands but its reply is lost. Edge depends on this sequence
+/// to distinguish the rollback from an unrelated metadata write.
+#[tokio::test]
+async fn a_lost_claim_response_rolls_back_metadata_after_the_name_swap() {
+    Box::pin(with_execution(async {
+        let (calls, record) = recording_hook();
+        let repository = answering_repository(
+            record,
+            answered(|_inner, _partition, call, _key, key_type| {
+                std::future::ready(
+                    if call == StoreCall::CompareAndSwap && key_type == KeyType::BranchId {
+                        Err(StoreError::from(Disconnected))
+                    } else {
+                        Ok(())
+                    },
+                )
+            }),
+        )
+        .await;
+        let id = branch_id(2);
+        let written = write_record(
+            &repository,
+            id,
+            BranchLatestStatus::Divergent,
+            BranchId::default(),
+        )
+        .await;
+        assert!(
+            written.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {written:?}"
+        );
+        assert_eq!(
+            calls.lock().expect("the recorded calls").as_slice(),
+            &[
+                (StoreCall::CompareAndSwap, KeyType::BranchMetadata),
+                (StoreCall::CompareAndSwap, KeyType::BranchId),
+                (StoreCall::CompareAndSwap, KeyType::BranchMetadata),
+            ]
+        );
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(id));
+        assert_no_record(&repository, id).await;
+    }))
+    .await;
+}
+
 /// A record write whose claim fails leaves a metadata value another writer stored after the
 /// record's metadata write.
 #[tokio::test]

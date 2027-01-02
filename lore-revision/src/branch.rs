@@ -3556,6 +3556,9 @@ pub fn create_record(
         crate::test_util::branch_step(crate::test_util::BranchStep::CreateMetadataStored).await;
 
         if let Err(err) = claim_name(repository.clone(), name, name_expected, branch).await {
+            // Edge RepositoryCreate relies on this order. After a BranchId CAS error,
+            // Store::uncertain_claim blocks the BranchMetadata CAS to zero because a
+            // concurrent retry may already have published the branch.
             record::revert_metadata::<Branches>(repository, branch, metadata_hash, Hash::default())
                 .await;
             return Err(err);
